@@ -38,7 +38,7 @@ function comparison(order: any, purchases: any[]) {
   const byProduct = new Map<string, typeof rows[number]>(rows.map((row: any) => [row.medicineId, row]));
   for (const purchase of purchases) for (const line of purchase.lines) {
     const row = byProduct.get(String(line.medicineId)), source = order.lines.find((value: any) => String(value.medicineId) === String(line.medicineId));
-    if (!row || !source || line.unitSnapshot?.version !== source.unitSnapshot.version || line.unitSnapshot.baseUnit !== source.unitSnapshot.baseUnit || line.unitSnapshot.packUnit !== source.unitSnapshot.packUnit || line.unitSnapshot.unitsPerPack !== source.unitSnapshot.unitsPerPack) throw new CommandError(409, "Invoice products/units differ from the exact order; review substituted goods separately");
+    if (!row || !source || line.unitSnapshot?.version !== source.unitSnapshot.version || line.unitSnapshot.baseUnit !== source.unitSnapshot.baseUnit || line.unitSnapshot.packUnit !== source.unitSnapshot.packUnit || line.unitSnapshot.unitsPerPack !== source.unitSnapshot.unitsPerPack || line.unitSnapshot.outerPackUnit !== source.unitSnapshot.outerPackUnit || line.unitSnapshot.packsPerOuter !== source.unitSnapshot.packsPerOuter) throw new CommandError(409, "Invoice products/units differ from the exact order; review substituted goods separately");
     row.invoiced = add(row.invoiced, add(line.billedBaseUnits, line.freeBaseUnits));
     const progress = purchase.receiptProgress?.find((value: any) => value.lineId === line.lineId);
     if (!progress) throw new CommandError(409, "Posted invoice receiving evidence is incomplete");
@@ -145,7 +145,7 @@ export async function savePurchaseOrder(req: FastifyRequest, id?: string) {
       if (line.looseUnits >= unit.unitsPerPack || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1_000_000_000) throw new CommandError(400, "Use positive bounded quantities, with loose units smaller than one pack");
       return { lineId: line.lineId, medicineId: product._id, packs: line.packs, looseUnits: line.looseUnits, quantity,
         medicineSnapshot: { name: product.name, genericName: product.genericName, strength: product.strength, manufacturer: product.manufacturer },
-        unitSnapshot: { version: unit.version, baseUnit: unit.baseUnit, packUnit: unit.packUnit, unitsPerPack: unit.unitsPerPack } };
+        unitSnapshot: normalizeUnitDefinition(unit, unit.version) };
     });
     const resultId = prior?._id || new mongoose.Types.ObjectId(), reference = input.reference || `PO-${resultId}`;
     if (await PharmacyPurchaseOrder.exists({ organizationId: scope.organizationId, locationId: scope.locationId, normalizedReference: reference.normalize("NFKC").toUpperCase(), _id: { $ne: resultId } }).session(session)) throw new CommandError(409, "This order reference already exists at this branch");

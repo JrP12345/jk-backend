@@ -1,3 +1,4 @@
+import { OrgMember } from "../models/OrgMember.ts";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { beforeAll, expect, it, vi } from "vitest";
@@ -85,4 +86,28 @@ it("concurrent opposite actions cannot both overwrite the same sale-control revi
   expect(responses.map(row => row.statusCode).sort()).toEqual([200, 409]);
   expect((await Medicine.findById(f.medicine.id))!.saleControl?.revision).toBe(1);
   expect(await AuditLog.countDocuments({ action: "PHARMACY_SALE_CONTROL_CHANGED", targetId: f.medicine.id })).toBe(1);
+});
+
+it("traces reviewed recall candidates across accessible branches without guessing names or changing stock", async () => {
+  const f = await fixture(), foreign = await fixture();
+  await Medicine.updateOne({ _id: f.medicine.id }, { $set: { barcodes: ["SYNTHETIC-RECALL-001"] } });
+  await Medicine.updateOne({ _id: foreign.medicine.id }, { $set: { barcodes: ["SYNTHETIC-RECALL-001"] } });
+  const branch = await Location.create({ organizationId: f.organizationId, name: "Second pharmacy", city: "Pune" });
+  const linked = await Medicine.create({ locationId: branch.id, name: "Candidate: verify actual pack", genericName: "Synthetic", price: 10, stockQuantity: 0, barcodes: ["SYNTHETIC-RECALL-001"] });
+  const unlinked = await Medicine.create({ locationId: branch.id, name: f.medicine.name, genericName: "Synthetic", price: 10, stockQuantity: 0 });
+  const saved = await save(f); expect(saved.statusCode, saved.body).toBe(201);
+  const read = (extra = "") => app.inject({ method: "GET", url: "/api/pharmacy/medicines/" + f.medicine.id + "/recall-impact?locationId=" + f.locationId + extra, headers: f.headers });
+  const narrow = await read(); expect(narrow.statusCode, narrow.body).toBe(200); expect(narrow.json().data.products).toHaveLength(1);
+  await OrgMember.updateOne({ userId: f.user.id, organizationId: f.organizationId }, { $set: { locationAccess: { mode: "all" } } });
+  const impact = await read(); expect(impact.statusCode, impact.body).toBe(200);
+  expect(impact.json().data.products.map((row: any) => row.medicineId).sort()).toEqual([f.medicine.id, linked.id].sort());
+  expect(impact.json().data.products.find((row: any) => row.medicineId === linked.id).match).toBe("barcode candidate: verify identity");
+  expect(impact.body).not.toContain(unlinked.id); expect(impact.body).not.toContain(foreign.medicine.id);
+  expect(impact.json().data.supplies[0].invoiceId).toBe(saved.json().data.invoiceId);
+  const lot = await MedicineBatch.findOne({ medicineId: f.medicine.id });
+  const exactBatch = await read("&batchId=" + lot!.id); expect(exactBatch.statusCode, exactBatch.body).toBe(200); expect(exactBatch.json().data.supplies[0].lines[0]).toMatchObject({ batchNumber: "ACTUAL-BATCH", quantity: 2 });
+  expect((await Medicine.findById(f.medicine.id))?.stockQuantity).toBe(8); expect((await Medicine.findById(linked.id))?.saleControl).toBeUndefined();
+  await Medicine.updateOne({ _id: linked.id }, { $set: { deletedAt: new Date() } }); // Empty archived identity remains valid recall history.
+  const archivedTrace = await app.inject({ method: "GET", url: "/api/pharmacy/medicines/" + linked.id + "/recall-impact?locationId=" + branch.id, headers: f.headers });
+  expect(archivedTrace.statusCode, archivedTrace.body).toBe(200); expect(archivedTrace.json().data.products.find((row: any) => row.medicineId === linked.id).archived).toBe(true); expect(archivedTrace.json().data.supplies[0].invoiceId).toBe(saved.json().data.invoiceId);
 });

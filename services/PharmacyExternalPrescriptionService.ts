@@ -65,11 +65,16 @@ export async function authorizeExternalSale(req: FastifyRequest, scope: Scope, r
   if (!await pharmacyRequestAllows(req, "externalDispense")) throw new CommandError(403, "Prescribed medicine dispensing permission is required");
   const row = await readExternalPrescription(scope, reference.id), document = externalPrescriptionDocument(row);
   if (row.status !== "approved" || row.revision !== reference.revision || row.validUntil.getTime() < Date.now() || row.supplies.length >= 100) throw new CommandError(409, "Prescription changed, is complete or outside its reviewed supply deadline; reload it");
+  if (!lines.some(line => document.lines.some(allowed => allowed.medicineId === line.medicineId))) throw new CommandError(409, "Include an authorized prescription item in this supply; ordinary-only purchases use the counter");
   for (const line of lines) {
     const allowed = document.lines.find(item => item.medicineId === line.medicineId);
-    if (!allowed || allowed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > allowed.quantity - allowed.supplied) throw new CommandError(409, "Requested supply exceeds this prescription's remaining allowance or its reviewed units");
     const medicine = await Medicine.findOne({ _id: line.medicineId, locationId: scope.locationId, deletedAt: null });
-    if (!reviewedExternalMedicine(medicine) || medicine!.dispensingRevision !== allowed.expectedDispensingRevision) throw new CommandError(409, "Reviewed medicine classification changed; do not supply from this record");
+    if (!allowed) {
+      if (!await pharmacyRequestAllows(req, "sell") || medicine?.scheduleType !== "general" || !reviewedExternalMedicine(medicine) || medicine.unitDefinition?.version !== line.expectedUnitVersion) throw new CommandError(409, "Additional ordinary products require counter-sale permission and current ordinary-product review; prescribed items must be on this prescription");
+    } else {
+      if (allowed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > allowed.quantity - allowed.supplied) throw new CommandError(409, "Requested supply exceeds this prescription's remaining allowance or its reviewed units");
+      if (!reviewedExternalMedicine(medicine) || medicine!.dispensingRevision !== allowed.expectedDispensingRevision) throw new CommandError(409, "Reviewed medicine classification changed; do not supply from this record");
+    }
   }
   const pharmacist = await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, scope.actorId, "pharmacist");
   if (commit) {
@@ -80,6 +85,7 @@ export async function authorizeExternalSale(req: FastifyRequest, scope: Scope, r
   return { row, document, pharmacist };
 }
 export async function completeExternalSupply(authority: Awaited<ReturnType<typeof authorizeExternalSale>>, scope: Scope, invoiceId: mongoose.Types.ObjectId, invoiceNumber: string, dispenseId: mongoose.Types.ObjectId, suppliedAt: Date, lines: Array<{ medicineId: string; quantity: number }>) {
+  lines = lines.filter(line => authority.document.lines.some(allowed => allowed.medicineId === line.medicineId));
   const completed = authority.document.lines.every(line => line.supplied + (lines.find(item => item.medicineId === line.medicineId)?.quantity || 0) === line.quantity);
   const changed = await PharmacyExternalPrescription.updateOne({ _id: authority.row._id, organizationId: scope.organizationId, locationId: scope.locationId, revision: authority.row.revision + 1, status: "approved" }, { $push: { supplies: { invoiceId, invoiceNumber, dispenseId, suppliedAt, suppliedBy: scope.actorId, lines } }, ...(completed ? { $set: { status: "completed" } } : {}) });
   if (changed.modifiedCount !== 1) throw new CommandError(409, "Prescription supply could not be committed");

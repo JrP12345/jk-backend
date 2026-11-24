@@ -4,6 +4,7 @@ import { saleBlocked } from "../utilities/pharmacySaleControl.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { StockMovement } from "../models/StockMovement.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { stockVelocity } from "./PharmacyStockVelocity.ts";
 import { validateCapturedLot, remainingLotCost } from "../utilities/pharmacyLot.ts";
 import { reportColumns, reportDate, reportNumber, requireReportBound, sourcePage, type ReportContext, type ReportResult, type ReportRow } from "./PharmacyReportTypes.ts";
 
@@ -22,10 +23,12 @@ export async function stockReport(ctx: ReportContext): Promise<ReportResult> {
     });
     return { rows, nextCursor, scanned: page.length, columns: reportColumns([["product", "Product"], ["batch", "Batch"], ["units", "On-hand units", "integer"], ["unit", "Base unit"], ["saleable", "Eligible units", "integer"], ["status", "Disposition"], ["printedExpiry", "Printed expiry"], ["expiryCutoff", "Exclusive expiry cutoff", "date"], ...(input.kind === "valuation" ? [["valueFloorPaise", "Remaining cost, floor per lot (INR)", "paise"], ["costNumerator", "Exact cost numerator (paise)"], ["costDenominator", "Exact cost denominator", "integer"]] as Array<[string, string, "paise" | "integer" | undefined]> : []), ["review", "Review"]]), basis: input.kind === "valuation" ? "Current physical on-hand, including expired/quarantined stock. Captured rational acquisition cost; each lot is floored separately to whole paise for display. Unknown costs remain unknown. This is not an accounting valuation policy." : `Positive on-hand lots with exclusive cutoff within ${input.days} elapsed days, including already expired stock. Printed expiry precision is retained; quarantine remains ineligible.` };
   }
-  const sources = await Medicine.find({ locationId: scope.locationId, deletedAt: null, ...after }).select("name stockQuantity reorderLevel unitDefinition createdAt saleControl").sort({ _id: 1 }).limit(input.limit + 1).maxTimeMS(5000).session(session).lean();
+  const sources = await Medicine.find({ locationId: scope.locationId, deletedAt: null, ...after }).select("name stockQuantity stockRevision reorderLevel unitDefinition createdAt saleControl").sort({ _id: 1 }).limit(input.limit + 1).maxTimeMS(5000).session(session).lean();
   const { page, nextCursor } = sourcePage(sources, input);
   // Inspect every related lot, including wrongly located references, without exposing foreign fields.
   const lots = await MedicineBatch.find({ medicineId: { $in: page.map(row => row._id) } }).limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(lots);
+  const history = input.kind === "stock_velocity" ? await StockMovement.find({ organizationId: scope.organizationId, locationId: scope.locationId, medicineId: { $in: page.map(row => row._id) }, createdAt: { $lte: asOf } }).select("medicineId kind revision beforeQuantity afterQuantity quantityDelta createdAt").sort({ medicineId: 1, revision: 1 }).limit(2001).maxTimeMS(5000).session(session).lean() : [];
+  requireReportBound(history);
   const recent = input.kind === "dead_stock" ? await StockMovement.aggregate([{ $match: { organizationId: new mongoose.Types.ObjectId(scope.organizationId), locationId: new mongoose.Types.ObjectId(scope.locationId), medicineId: { $in: page.map(row => row._id) }, kind: "dispense", createdAt: { $gte: cutoff, $lte: asOf } } }, { $group: { _id: "$medicineId" } }]).option({ maxTimeMS: 5000 }).session(session) : [];
   const rows: ReportRow[] = [];
   for (const medicine of page) {
@@ -42,8 +45,15 @@ export async function stockReport(ctx: ReportContext): Promise<ReportResult> {
     const isLow = eligible !== null && !review && eligible <= reorder;
     const oldest = batches.filter(lot => lot.quantity > 0).reduce<Date | null>((old, lot) => lot.receivedAt && (!old || lot.receivedAt < old) ? lot.receivedAt : old, null);
     const noRecent = !recent.some((row: any) => String(row._id) === String(medicine._id)), dormant = medicine.stockQuantity > 0 && oldest !== null && oldest <= cutoff && noRecent;
+    if (input.kind === "stock_velocity") {
+      if (medicine.stockQuantity <= 0 && !review) continue;
+      const velocity = stockVelocity(medicine, history.filter(row => String(row.medicineId) === String(medicine._id)), asOf, input.days, review ? null : eligible, oldest);
+      rows.push({ ...velocity, id: String(medicine._id), product: medicine.name, units: medicine.stockQuantity, eligible, unit: medicine.unitDefinition?.baseUnit || "Unknown", oldestReceipt: reportDate(oldest), review });
+      continue;
+    }
     if (input.kind === "low_stock" && !isLow && !review || input.kind === "dead_stock" && !dormant && !review) continue;
     rows.push({ id: String(medicine._id), product: medicine.name, units: medicine.stockQuantity, eligible, unit: medicine.unitDefinition?.baseUnit || "Unknown", reorder, oldestReceipt: reportDate(oldest), review, ...(input.kind === "dead_stock" ? { movementBasis: noRecent ? `No dispense in ${input.days} days` : "Recent dispense" } : {}) });
   }
+  if (input.kind === "stock_velocity") return { rows, nextCursor, scanned: page.length, columns: reportColumns([["product", "Product"], ["units", "Physical on-hand", "integer"], ["eligible", "Eligible saleable units", "integer"], ["unit", "Base unit"], ["dispensedUnits", "Recorded supply units in window", "integer"], ["estimatedCoverDays", "Estimated cover days, floor", "integer"], ["trackingDays", "Days since tracking began", "integer"], ["oldestStockDays", "Oldest held receipt age, days", "integer"], ["activity", "Activity assessment"], ["oldestReceipt", "Oldest held receipt", "date"], ["review", "Review"]]), basis: `Current positive stock with recorded gross supply over ${input.days} elapsed days. Cover is saleable units × ${input.days} / recorded supplied units, floored to whole days; 90 or more is labelled slow only for stock held at least the selected window. Returns do not erase supply or predict repeat demand. Incomplete movement chains stay unknown; tracking shorter than the selected window has no cover estimate. Counts, receipts, transfers and returns are not sales. This is an observation, not a demand forecast.` };
   return { rows, nextCursor, scanned: page.length, columns: reportColumns([["product", "Product"], ["units", "Physical on-hand", "integer"], ["eligible", "Eligible saleable units", "integer"], ["unit", "Base unit"], ["reorder", "Reorder threshold (base units)", "integer"], ["oldestReceipt", "Oldest held receipt", "date"], ...(input.kind === "dead_stock" ? [["movementBasis", "Activity basis"]] as Array<[string, string]> : []), ["review", "Review"]]), basis: input.kind === "dead_stock" ? `Current positive on-hand with a receipt at least ${input.days} elapsed days old and no recorded pharmacy dispense during that interval. Never-supplied old stock qualifies; new stock does not. Review rows are included separately.` : "Current owned and reconciled captured lots. Saleable units exclude expired, quarantined and depleted lots. Low stock compares eligible base units with the product threshold (default 20 base units). Review rows are included separately; totals never add unlike units." };
 }

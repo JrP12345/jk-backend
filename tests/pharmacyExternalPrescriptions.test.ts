@@ -16,11 +16,32 @@ import { Organization } from "../models/Organization.ts";
 import { Location } from "../models/Location.ts";
 import { InvoiceCollectionReceipt } from "../models/InvoiceCollectionReceipt.ts";
 import { authorizeExternalSale } from "../services/PharmacyExternalPrescriptionService.ts";
+import { receivePharmacyStock } from "../services/PharmacyStockReceiptService.ts";
+import { Role } from "../models/Role.ts";
+import { pharmacyTaxFixture } from "./helpers/pharmacyTaxFixture.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import type { FastifyRequest } from "fastify";
 
 beforeAll(async () => { await app.ready(); await Promise.all(Object.values(mongoose.models).map(model => model.init())); });
 const key = () => crypto.randomUUID();
+
+it("combines an ordinary purchase with a prescription fill only with both permissions, retaining original allowances", async () => {
+  const f = await fixture(), rx = await source(f);
+  const ordinary = await Medicine.create({ ...f.medicine.toObject(), _id: new mongoose.Types.ObjectId(), name: "Additional ordinary item", stockQuantity: 0, stockRevision: 0, stockLedgerStartedAt: null, scheduleType: "general", dispensingReview: { scheduleType: "general", confirmedAt: new Date(), confirmedBy: f.user.id, reviewReference: "Actual ordinary classification" } });
+  await pharmacyTaxFixture(f.locationId, [ordinary.id], f.user.id);
+  await receivePharmacyStock({ organizationId: f.organizationId, locationId: f.locationId, actorId: f.user.id }, key(), { medicineId: ordinary.id, locationId: f.locationId, receiptLineId: key(), kind: "opening", expectedUnitVersion: 1, packs: 1, looseUnits: 0, batchNumber: "ORDINARY-LOT", expiry: { precision: "month", value: "2099-12" }, purchaseTotalPaise: 5000, sellingPricePaise: 1000, mrpPaise: 1200, openingSourceReference: "Synthetic opening" });
+  const payload = { locationId: f.locationId, externalPrescription: { id: rx.id, revision: 0 }, lines: [{ lineId: key(), medicineId: f.medicine.id, quantity: 2, expectedUnitVersion: 1 }, { lineId: key(), medicineId: ordinary.id, quantity: 1, expectedUnitVersion: 1 }] };
+  const quoteMixed = () => app.inject({ method: "POST", url: "/api/pharmacy/external-prescriptions/quote", headers: f.headers, payload });
+  expect((await quoteMixed()).statusCode).toBe(409);
+  await Role.updateOne({ name: f.role, organizationId: f.organizationId }, { $push: { permissions: "PHARMACY_SELL" } });
+  const q = await quoteMixed(); expect(q.statusCode, q.body).toBe(200);
+  const saved = await save(f, q.json().data.issueInput); expect(saved.statusCode, saved.body).toBe(201);
+  expect(saved.json().data.totalPaise).toBe(3000);
+  const progress = (await read(f, rx.id)).json().data;
+  expect(progress.lines).toHaveLength(1); expect(progress.lines[0].supplied).toBe(2);
+  expect(progress.supplies[0].lines).toHaveLength(1);
+  expect((await Medicine.findById(ordinary.id))?.stockQuantity).toBe(9);
+});
 async function fixture(schedule = "schedule_h1", qualified = true, permissions = ["PHARMACY_DISPENSE_RESTRICTED", "PHARMACY_COLLECT_PAYMENT", "PHARMACY_VIEW_STOCK"]) {
   const f = await pharmacyRetailFixture(permissions);
   await Organization.updateOne({ _id: f.organizationId }, { $set: { workspaceProfile: "pharmacy" } });

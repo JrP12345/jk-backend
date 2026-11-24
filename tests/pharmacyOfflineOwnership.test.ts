@@ -23,6 +23,11 @@ import { PHARMACY_CALCULATION_ENGINE_SHA256 } from "../services/InvoiceCalculati
 import { prepareOfflineAuthoritySnapshot, readOfflineSnapshotPage } from "../services/PharmacyOfflineSnapshotService.ts";
 import { PharmacyOfflineSnapshotPage } from "../models/PharmacyOfflineSnapshotPage.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
+import { pharmacyCounterAvailability } from "../services/PharmacyCounterAvailabilityService.ts";
+import { User } from "../models/User.ts";
+import { OrgMember } from "../models/OrgMember.ts";
+import { Role } from "../models/Role.ts";
+import { createAuthSession } from "../utilities/helpers.ts";
 
 beforeAll(async () => { await app.ready(); await Promise.all(Object.values(mongoose.models).map(model => model.init())); });
 afterEach(() => vi.restoreAllMocks());
@@ -50,6 +55,47 @@ it("atomically owns branch and drawer without enabling checkout or changing stoc
   expect((await Location.findById(f.locationId))!.pharmacyOfflineOwner).toBe(f.intent.authorityId);
   expect((await CashierShift.findById(f.drawer.id))!.pharmacyOfflineOwner).toBe(f.intent.authorityId);
   expect((await Medicine.findById(f.medicine.id))!.stockQuantity).toBe(10); expect(await Invoice.countDocuments({ locationId: f.locationId })).toBe(0);
+});
+
+it("shows sanitized branch holds to another permitted cashier without sharing the original checkout authority", async () => {
+  const f = await setup();
+  expect(await pharmacyCounterAvailability(f.req, f.locationId)).toMatchObject({ locationId: f.locationId, mode: "cloud", offline: null });
+  await acquireOfflineAuthority(f.req, f.locationId, f.signed());
+  expect(await pharmacyCounterAvailability(f.req, f.locationId)).toMatchObject({ mode: "offline_preparing", offline: { deviceName: "Synthetic PC", currentOperator: true } });
+  const role = `second_cashier_${crypto.randomUUID()}`; await Role.create({ organizationId: f.organizationId, name: role, permissions: ["PHARMACY_SELL"] });
+  const second = await User.create({ name: "Second cashier", email: `${crypto.randomUUID()}@example.test`, role });
+  await OrgMember.create({ organizationId: f.organizationId, userId: second.id, role, locationAccess: { mode: "selected", locationIds: [f.locationId] } });
+  const session = await createAuthSession({ id: second.id, role, email: second.email!, organization_id: f.organizationId });
+  const result = await app.inject({ method: "GET", url: `/api/pharmacy/locations/${f.locationId}/counter-availability`, headers: { authorization: `Bearer ${session.accessToken}` } });
+  expect(result.statusCode).toBe(200); expect(result.headers["cache-control"]).toContain("no-store");
+  expect(result.json().data).toMatchObject({ mode: "offline_preparing", offline: { currentOperator: false, deviceName: "Synthetic PC" } });
+  expect(Object.keys(result.json().data).sort()).toEqual(["checkedAt", "locationId", "mode", "offline"]);
+  expect(Object.keys(result.json().data.offline).sort()).toEqual(["currentOperator", "deviceName", "validUntil"]);
+  expect(result.body).not.toContain(f.intent.authorityId); expect(result.body).not.toContain(f.user.id);
+  await PharmacyOfflineAuthority.updateOne({ authorityId: f.intent.authorityId }, { $set: { checkoutActivatedAt: new Date() } });
+  expect(await pharmacyCounterAvailability(f.req, f.locationId)).toMatchObject({ mode: "offline_active" });
+  expect(await Invoice.countDocuments({ locationId: f.locationId })).toBe(0); expect((await Medicine.findById(f.medicine.id))!.stockQuantity).toBe(10);
+});
+
+it("keeps an expired offline hold until reconciliation instead of offering a second writer", async () => {
+  const f = await setup(); await acquireOfflineAuthority(f.req, f.locationId, f.signed());
+  const held = (await PharmacyOfflineAuthority.findOne({ authorityId: f.intent.authorityId }))!;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date(held.validUntil.getTime() + 1));
+    expect(await pharmacyCounterAvailability(f.req, f.locationId)).toMatchObject({ mode: "offline_reconciliation" });
+    expect((await Location.findById(f.locationId))!.pharmacyOfflineOwner).toBe(f.intent.authorityId);
+  } finally { vi.useRealTimers(); }
+});
+
+it("rejects counter-availability access outside the tenant, without selling permission, or during inconsistent ownership reads", async () => {
+  const f = await setup(), other = await fixture(["PHARMACY_VIEW_STOCK"]);
+  await expect(pharmacyCounterAvailability(f.req, other.locationId)).rejects.toThrow();
+  const denied = await app.inject({ method: "GET", url: `/api/pharmacy/locations/${other.locationId}/counter-availability`, headers: other.headers }); expect(denied.statusCode).toBe(403);
+  await Location.updateOne({ _id: f.locationId }, { $set: { pharmacyOfflineOwner: crypto.randomUUID() } });
+  await expect(pharmacyCounterAvailability(f.req, f.locationId)).rejects.toThrow(/ownership is changing/);
+  await Location.updateOne({ _id: f.locationId }, { $unset: { pharmacyOfflineOwner: 1 }, $set: { isActive: false } });
+  await expect(pharmacyCounterAvailability(f.req, f.locationId)).rejects.toThrow();
 });
 it("freezes issuer and product classification while held and restores normal reviewed settings after unused release", async () => {
   const f = await setup(), initial = (await PharmacyTaxProfile.findOne({ locationId: f.locationId }))!;

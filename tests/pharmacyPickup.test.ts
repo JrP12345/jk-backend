@@ -23,6 +23,21 @@ async function fixture(extraPermissions: string[] = []) {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const publish = (f: Fixture, catalogueEnabled = true, pickupEnabled = true, expectedRevision = 0) => app.inject({ method: "PUT", url: `/api/pharmacy/locations/${f.locationId}/storefront`, headers: f.headers, payload: { catalogueEnabled, pickupEnabled, expectedRevision } });
 const input = (f: Fixture) => ({ name: "Synthetic customer", phone: "+919999000001", ticketSecret: f.token, items: [{ medicineId: f.medicine.id, quantity: 2, unitVersion: 1 }] });
+
+it("prepares and links one unpaid parcel bill atomically, retries safely and refuses charging at preparation", async () => {
+  const f = await fixture(); await publish(f);
+  const request = await app.inject({ method: "POST", url: `/api/public/locations/${f.slug}/pickups`, headers: { "idempotency-key": crypto.randomUUID() }, payload: input(f) });
+  expect(request.statusCode, request.body).toBe(201);
+  const pickup = await PharmacyPickup.findOne({ locationId: f.locationId });
+  const payload = { ...f.input, pickup: { id: pickup!.id, revision: 0 }, includeDocument: true }, key = crypto.randomUUID();
+  const create = (body = payload, reference = key) => app.inject({ method: "POST", url: "/api/pharmacy/sales", headers: { ...f.headers, "idempotency-key": reference }, payload: body });
+  const saved = await create(); expect(saved.statusCode, saved.body).toBe(201);
+  expect(saved.json().data).toMatchObject({ status: "unpaid", pickup: { id: pickup!.id, status: "ready" } });
+  expect((await PharmacyPickup.findById(pickup!.id))).toMatchObject({ status: "ready", invoiceNumber: saved.json().data.invoiceNumber });
+  expect((await create()).json().data.invoiceId).toBe(saved.json().data.invoiceId);
+  expect((await Medicine.findById(f.medicine.id))?.stockQuantity).toBe(8);
+  expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(1);
+});
 const request = (f: Fixture, payload = input(f), key = crypto.randomUUID()) => app.inject({ method: "POST", url: `/api/public/locations/${f.slug}/pickups`, headers: { "idempotency-key": key }, payload });
 const status = (f: Fixture) => app.inject({ method: "POST", url: "/api/public/pharmacy-pickup/status", payload: { token: f.token } });
 const scan = (f: Fixture, ticket: string) => app.inject({ method: "POST", url: "/api/pharmacy/pickups/scan", headers: f.headers, payload: { locationId: f.locationId, ticket } });

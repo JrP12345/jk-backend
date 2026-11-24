@@ -65,10 +65,10 @@ export async function previewPharmacyImport(req: FastifyRequest) {
         if (!["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(fields.scheduleType)) throw new CommandError(400, "An explicit source schedule classification is required; sale approval remains separate");
         const metadata = catalogueFields({ name: fields.name, genericName: fields.genericName, category: fields.category, ...(fields.barcode ? { barcodes: [fields.barcode] } : {}),
           ...(fields.manufacturer ? { manufacturer: fields.manufacturer } : {}), ...(fields.strength ? { strength: fields.strength } : {}), ...(fields.rackLocation ? { rackLocation: fields.rackLocation } : {}), ...(fields.reorderLevel ? { reorderLevel: csvWhole(fields.reorderLevel, "reorder level") } : {}) });
-        const unitDefinition = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000) }, 1);
+        const unitDefinition = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000), ...(fields.outerPackUnit || fields.packsPerOuter ? { outerPackUnit: fields.outerPackUnit, packsPerOuter: csvWhole(fields.packsPerOuter, "packs per outer", 1_000_000) } : {}) }, 1);
         row.data = { ...metadata, unitDefinition, scheduleType: fields.scheduleType, price: csvPaise(fields.sellingPrice, "selling price") / 100 };
       } else if (input.kind === "opening_stock") {
-        const medicineId = identifier(fields.medicineId), unit = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000) }, 1);
+        const medicineId = identifier(fields.medicineId), unit = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000), ...(fields.outerPackUnit || fields.packsPerOuter ? { outerPackUnit: fields.outerPackUnit, packsPerOuter: csvWhole(fields.packsPerOuter, "packs per outer", 1_000_000) } : {}) }, 1);
         const receipt = normalizeStockReceipt({ locationId: scope.locationId, medicineId, receiptLineId: commandHash({ sourceReference: input.sourceReference, sourceId }), kind: "opening", expectedUnitVersion: 1,
           packs: csvWhole(fields.packs, "full packs"), looseUnits: csvWhole(fields.looseUnits, "loose units"), batchNumber: fields.batchNumber,
           expiry: { precision: fields.expiryPrecision, value: fields.expiry }, purchaseTotalPaise: csvPaise(fields.purchaseTotal, "total acquisition cost"), sellingPricePaise: csvPaise(fields.sellingPrice, "selling price"), mrpPaise: csvPaise(fields.mrp, "MRP"),
@@ -118,7 +118,7 @@ export async function previewPharmacyImport(req: FastifyRequest) {
     ]).option({ maxTimeMS: 5000 });
     for (const row of rows.filter(row => row.data && !row.error)) {
       const medicine = medicines.find(item => String(item._id) === row.data!.medicineId), expected = row.data!.unit;
-      if (!medicine?.unitDefinition || (["baseUnit", "packUnit", "unitsPerPack"] as const).some(field => medicine.unitDefinition![field] !== expected[field])) row.error = "Owned product and explicit source units must match; create/review the empty catalogue item first";
+      if (!medicine?.unitDefinition || (["baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => medicine.unitDefinition![field] !== expected[field])) row.error = "Owned product and explicit source units must match; create/review the empty catalogue item first";
       else {
         row.data!.expectedUnitVersion = medicine.unitDefinition.version; delete row.data!.unit;
         if (medicine.stockQuantity !== 0 || medicine.hasHistory) row.error = "Opening import requires an empty product with no prior stock history; recover an existing source or use the reviewed correction workflow";

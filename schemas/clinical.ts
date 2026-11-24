@@ -39,7 +39,8 @@ export const createMedicineSchema = {
       barcodes: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 64 } },
       unitDefinition: { type: "object", additionalProperties: false, required: ["baseUnit", "packUnit", "unitsPerPack"], properties: {
         baseUnit: { type: "string", enum: ["tablet", "capsule", "ml", "g", "piece", "dose"] }, packUnit: { type: "string", enum: ["strip", "box", "bottle", "vial", "tube", "ampoule", "sachet", "pack", "piece"] },
-        unitsPerPack: { type: "integer", minimum: 1, maximum: 1000000 } } },
+        unitsPerPack: { type: "integer", minimum: 1, maximum: 1000000 },
+        outerPackUnit: { type: "string", enum: ["strip", "box", "bottle", "vial", "tube", "ampoule", "sachet", "pack", "piece"] }, packsPerOuter: { type: "integer", minimum: 2, maximum: 1000000 } } },
     },
     additionalProperties: false
   }

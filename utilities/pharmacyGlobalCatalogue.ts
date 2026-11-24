@@ -36,5 +36,5 @@ export function normalizeEVitalProduct(row: Record<string, unknown>) {
 /** Conservative duplicate key. Similar names never authorize a clinical match. */
 export function catalogueIdentity(row: Record<string, any>) {
   return commandHash([row.name, row.genericName, row.strength, row.manufacturer, row.category,
-    row.unitDefinition?.baseUnit, row.unitDefinition?.packUnit, String(row.unitDefinition?.unitsPerPack ?? "")].map(value => normalizeMedicineSearch(value || "")));
+    row.unitDefinition?.baseUnit, row.unitDefinition?.packUnit, String(row.unitDefinition?.unitsPerPack ?? ""), row.unitDefinition?.outerPackUnit, String(row.unitDefinition?.packsPerOuter ?? "")].map(value => normalizeMedicineSearch(value || "")));
 }

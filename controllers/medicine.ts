@@ -6,6 +6,8 @@ import { Patient } from "../models/Patient.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
+import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
+import { PharmacyTransfer } from "../models/PharmacyTransfer.ts";
 import { Prescription } from "../models/Prescription.ts";
 import { Appointment } from "../models/Appointment.ts";
 import { successResponse, errorResponse, escapeRegex, getPaginationParams, setPaginationHeaders } from "../utilities/helpers.ts";
@@ -197,9 +199,9 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
         const version = current.unitDefinition?.version ?? 0;
         if (input.expectedUnitVersion !== version) throw new CommandError(409, "Unit definition changed; reload before editing units");
         const next = normalizeUnitDefinition(input.unitDefinition, version + 1);
-        const differs = !current.unitDefinition || (["baseUnit", "packUnit", "unitsPerPack"] as const).some(key => next[key] !== current.unitDefinition?.[key]);
+        const differs = !current.unitDefinition || (["baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(key => next[key] !== current.unitDefinition?.[key]);
         if (differs) {
-          if (current.stockQuantity !== 0 || await MedicineBatch.exists({ medicineId: current._id }).session(session) || await PharmacyDispense.exists({ "lines.medicineId": current._id }).session(session)) throw new CommandError(409, "Existing stock or batch history needs reviewed unit reconciliation; units cannot be reinterpreted here");
+          if (current.stockQuantity !== 0 || await MedicineBatch.exists({ medicineId: current._id }).session(session) || await PharmacyDispense.exists({ "lines.medicineId": current._id }).session(session) || await PharmacyPurchase.exists({ locationId: current.locationId, status: "posted", "lines.medicineId": current._id }).session(session)) throw new CommandError(409, "Existing stock or posted purchase history needs reviewed unit reconciliation; units cannot be reinterpreted here");
           current.set("unitDefinition", next);
         }
       }
@@ -243,13 +245,34 @@ export async function deleteMedicine(req: FastifyRequest, reply: FastifyReply) {
     if (!medicineAccess.allowed) return sendTenantError(reply, medicineAccess);
 
     await withTransaction(async session => {
+      requireStockTransaction(session);
       await pinActivePharmacyLocation(String(medicine.locationId), session);
-      if (!await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null }, { $set: { deletedAt: new Date() } }, { returnDocument: "after" })) {
-        throw new CommandError(409, "Medicine changed; reload before deleting");
+      const current = await Medicine.findOne({ _id: id, locationId: medicine.locationId, deletedAt: null }).session(session);
+      if (!current) throw new CommandError(409, "Medicine changed; reload before archiving");
+      if (current.stockQuantity !== 0 || await MedicineBatch.exists({ medicineId: id, quantity: { $ne: 0 } }).session(session)) {
+        throw new CommandError(409, "This product still has physical stock, including held or quarantined goods. Reconcile or dispose of it through authorized stock operations before archiving.");
+      }
+      const pendingPurchase = await PharmacyPurchase.exists({ organizationId: medicineAccess.organizationId, locationId: medicine.locationId, "lines.medicineId": id,
+        $expr: { $anyElementTrue: [{ $map: { input: "$lines", as: "line", in: { $and: [
+          { $eq: ["$$line.medicineId", new mongoose.Types.ObjectId(id)] },
+          { $or: [{ $eq: ["$status", "draft"] }, { $gt: [
+            { $add: ["$$line.billedBaseUnits", "$$line.freeBaseUnits"] },
+            { $sum: { $map: { input: { $filter: { input: { $ifNull: ["$receiptProgress", []] }, as: "receipt", cond: { $eq: ["$$receipt.lineId", "$$line.lineId"] } } }, as: "received", in: { $add: ["$$received.billedBaseUnits", "$$received.freeBaseUnits"] } } } },
+          ] }] },
+        ] } } }] } }).maxTimeMS(3000).session(session);
+      if (pendingPurchase) {
+        throw new CommandError(409, "This product is on a draft or incompletely received purchase. Resolve the purchase before archiving.");
+      }
+      if (await PharmacyTransfer.exists({ organizationId: medicineAccess.organizationId, $or: [
+        { destinationMedicineId: id, status: { $in: ["draft", "approved", "in_transit"] } },
+        { sourceMedicineId: id, status: { $in: ["draft", "approved"] } },
+      ] }).session(session)) throw new CommandError(409, "Resolve this product's pending transfer before archiving.");
+      if (!await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null, stockQuantity: 0, stockRevision: current.stockRevision }, { $set: { deletedAt: new Date() } }, { session, returnDocument: "after" })) {
+        throw new CommandError(409, "Medicine changed; reload before archiving");
       }
     });
 
-    return reply.code(200).send(successResponse(null, "Medicine deleted successfully"));
+    return reply.code(200).send(successResponse(null, "Medicine archived successfully; history is retained"));
   } catch (err) {
     if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("deleteMedicine error:", safeError(err));
@@ -716,7 +739,11 @@ export async function adjustStock(req: FastifyRequest, reply: FastifyReply) {
       locationId: String(medicine.locationId), actorId: req.user!.id });
     return reply.code(200).send(successResponse(result, "Stock adjustment recorded"));
   } catch (err: any) {
-    if (err instanceof PharmacyInventoryError || err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
+    if (err instanceof PharmacyInventoryError) {
+      const stale = ["Stock changed; reload and recount before adjusting", "Batch changed; reload and recount before adjusting"].includes(err.message);
+      return reply.code(err.statusCode).send(errorResponse(err.message, stale ? { code: "STOCK_COUNT_STALE" } : undefined));
+    }
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("adjustStock error:", safeError(err));
     return reply.code(500).send(errorResponse("Unable to record stock adjustment"));
   }

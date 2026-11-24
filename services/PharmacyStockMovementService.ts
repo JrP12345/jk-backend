@@ -114,7 +114,8 @@ export async function adjustMedicineStock(
     if (delta > 0 && (!expiry || !Number.isFinite(new Date(expiry).getTime()) || new Date(expiry) <= new Date() || batch?.status === "expired")) {
       throw new PharmacyInventoryError("Cannot increase stock with expired or unknown expiry; review inventory");
     }
-    if (batch && !["active", "expired", "depleted"].includes(batch.status)) throw new PharmacyInventoryError("Batch requires inventory review");
+    const quarantineDisposal = batch?.status === "quarantined" && delta < 0 && ["damaged", "expired"].includes(input.reason) && (input.notes?.trim().length || 0) >= 3;
+    if (batch && !["active", "expired", "depleted"].includes(batch.status) && !quarantineDisposal) throw new PharmacyInventoryError("Quarantined goods may only be reduced through a reviewed damaged/expired disposal with a source reference; they cannot be released for sale here");
     const allocations: StockAllocation[] = [];
     if (batch) {
       const totals = await MedicineBatch.aggregate([
@@ -127,7 +128,7 @@ export async function adjustMedicineStock(
       if (totals.length !== 1 || totals[0].invalid !== 0 || String(totals[0]._id) !== authority.locationId || totals[0].quantity !== medicine.stockQuantity) {
         throw new PharmacyInventoryError("Batch and aggregate stock do not reconcile; review inventory");
       }
-      const status = input.newQuantity === 0 ? "depleted"
+      const status = quarantineDisposal ? "quarantined" : input.newQuantity === 0 ? "depleted"
         : batch.status === "expired" || new Date(batch.expiryDate) <= new Date() ? "expired" : "active";
       const changed = await MedicineBatch.findOneAndUpdate({ _id: batch._id, medicineId: medicine._id,
         locationId: medicine.locationId, quantity: oldQuantity }, { $inc: { quantity: delta }, $set: { status } }, { session });

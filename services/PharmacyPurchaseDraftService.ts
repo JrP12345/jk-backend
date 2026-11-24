@@ -1,3 +1,4 @@
+import { getEffectivePermissions } from "../utilities/permissions.ts";
 import type { FastifyRequest } from "fastify";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
@@ -36,15 +37,24 @@ function requestKey(req: FastifyRequest) {
   if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{8,100}$/.test(key)) throw new CommandError(428, "A stable Idempotency-Key is required to create a party or draft");
   return key;
 }
-export async function savePharmacyParty(req: FastifyRequest, id?: string) {
+export async function savePharmacyParty(req: FastifyRequest, id?: string, retail?: { createSeparateConfirmed: boolean }) {
   const input = partyInput(req.body, Boolean(id)), scope = await purchaseScope(req, input.locationId);
   const { locationId, expectedRevision, ...fields } = input;
+  if ((fields.creditPolicy !== undefined || fields.memberDiscountBps !== undefined) && req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may change customer credit policy or member pricing");
   const save = () => withTransaction(async session => {
     requireStockTransaction(session);
     const current = id ? (await scopedParty(req, id, locationId)).party : null;
     // Serialize business identities independently of deployment-time index preparation.
     const ownerLock = await Organization.updateOne({ _id: scope.organizationId }, { $inc: { __v: 1 } }, { session, timestamps: false });
     if (ownerLock.matchedCount !== 1) throw new CommandError(404, "Organization not found");
+    if (retail && !retail.createSeparateConfirmed) {
+      const normalizedName = fields.name.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
+      const matches = await PharmacyParty.find({ organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer", archived: false,
+        $or: [{ normalizedName }, ...(fields.phone ? [{ phone: fields.phone }] : [])] }).select("name address phone revision").limit(5).session(session).lean();
+      if (matches.length) throw new CommandError(409, "A customer with this name or phone already exists. Select the correct person, or explicitly confirm a separate customer.", {
+        code: "CUSTOMER_POSSIBLE_DUPLICATE", customers: matches.map(row => ({ id: String(row._id), name: row.name, address: row.address, phone: row.phone, revision: row.revision })),
+      });
+    }
     if (fields.gstin && await PharmacyParty.exists({ organizationId: scope.organizationId, gstin: fields.gstin, ...(current ? { _id: { $ne: current._id } } : {}) }).session(session)) throw new CommandError(409, "This GST identity already exists in the business; retain the existing party");
     if (current?.gstin && current.gstin !== fields.gstin && await PharmacyPurchase.exists({ organizationId: scope.organizationId, supplierId: current._id }).session(session)) throw new CommandError(409, "Supplier GST identity is linked to purchase history; retain it and review a separate legal identity");
     // Sharing or editing a company-wide party requires authority over every affected branch.
@@ -58,11 +68,11 @@ export async function savePharmacyParty(req: FastifyRequest, id?: string) {
         { $set: { ...present, ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}) }, $unset: { ...(!gstin ? { gstin: 1 } : {}), ...(!licence ? { licence: 1 } : {}) }, $inc: { revision: 1 } }, { session, returnDocument: "after", runValidators: true });
       if (!result) throw new CommandError(409, "Business party changed; reload before saving");
     } else result = await createWithSession<InstanceType<typeof PharmacyParty>>(PharmacyParty, { ...values, organizationId: scope.organizationId, createdBy: scope.actorId }, session);
-    await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: current ? "PHARMACY_PARTY_UPDATED" : "PHARMACY_PARTY_CREATED", targetModel: "PharmacyParty", targetId: result._id, category: "ADMIN", details: { revision: result.revision, archived: result.archived, kinds: result.kinds } }, session);
+    await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: current ? "PHARMACY_PARTY_UPDATED" : "PHARMACY_PARTY_CREATED", targetModel: "PharmacyParty", targetId: result._id, category: "ADMIN", details: { revision: result.revision, archived: result.archived, kinds: result.kinds, ...(fields.creditPolicy !== undefined ? { creditPolicy: fields.creditPolicy } : {}) } }, session);
     for (const branch of branches) await pinActivePharmacyLocation(branch, session);
     return String(result._id);
   });
-  const resultId = id ? await save() : (await executeRecordedCommand(`pharmacy-party:${scope.organizationId}:${scope.locationId}`, requestKey(req), { actorId: scope.actorId, ...input }, save)).resultId;
+  const resultId = id ? await save() : (await executeRecordedCommand(`pharmacy-party:${scope.organizationId}:${scope.locationId}`, requestKey(req), { actorId: scope.actorId, ...input, ...(retail ? { retail } : {}) }, save)).resultId;
   return (await scopedParty(req, resultId, scope.locationId)).party;
 }
 export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string) {
@@ -91,7 +101,7 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
       if (!Number.isSafeInteger(billedBaseUnits + freeBaseUnits) || billedBaseUnits + freeBaseUnits <= 0 || billedBaseUnits === 0 && line.baseAmountPaise !== 0) throw new CommandError(400, "Enter a positive safe received quantity; free-only lines cannot have a billed base amount");
       const { expectedUnitVersion: _version, ...captured } = line;
       return { ...captured, billedBaseUnits, freeBaseUnits, medicineSnapshot: { name: medicine.name, genericName: medicine.genericName, strength: medicine.strength },
-        unitSnapshot: { version: unit.version, baseUnit: unit.baseUnit, packUnit: unit.packUnit, unitsPerPack: unit.unitsPerPack } };
+        unitSnapshot: normalizeUnitDefinition(unit, unit.version) };
     });
     const supplierSnapshot = current && String(current.supplierId) === input.supplierId ? current.supplierSnapshot : {
       partyId: supplier._id, revision: supplier.revision, name: supplier.name, address: supplier.address, phone: supplier.phone, email: supplier.email,

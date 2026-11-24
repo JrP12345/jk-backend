@@ -21,6 +21,36 @@ const quote = (f: Fixture, payload: object = intent(f)) => app.inject({ method: 
 const issue = (f: Fixture, payload: object, key = crypto.randomUUID()) => app.inject({ method: "POST", url: "/api/pharmacy/sales", headers: { ...f.headers, "idempotency-key": key }, payload });
 const lookup = (f: Fixture, path: string) => app.inject({ method: "GET", url: `/api/pharmacy/sales/${path}${path.includes("?") ? "&" : "?"}locationId=${f.locationId}`, headers: f.headers });
 describe("Trusted keyboard counter quote and bounded lookup", () => {
+  it("filters whole branch-local sale days across pages without leaking other branches", async () => {
+    const f = await fixture(), foreign = await fixture();
+    await Location.updateOne({ _id: f.locationId }, { $set: { timezone: "Asia/Kolkata" } });
+    const row = (issuedAt: string, index: number) => ({ _id: new mongoose.Types.ObjectId(), kind: "pharmacy", organizationId: new mongoose.Types.ObjectId(f.organizationId), locationId: new mongoose.Types.ObjectId(f.locationId), deletedAt: null,
+      invoiceNumber: `DATED-${index}`, issuedAt: new Date(issuedAt), status: "paid", totalAmount: 10, currency: "INR", customerSnapshot: { anonymous: false, name: "Dated customer" } });
+    const included = Array.from({ length: 27 }, (_, index) => row(index === 0 ? "2026-10-20T18:30:00.000Z" : "2026-10-21T18:29:59.999Z", index));
+    const outside = [row("2026-10-20T18:29:59.999Z", 30), row("2026-10-21T18:30:00.000Z", 31)];
+    await Invoice.collection.insertMany([...included, ...outside,
+      { ...row("2026-10-21T01:00:00Z", 32), locationId: new mongoose.Types.ObjectId(foreign.locationId) },
+      { ...row("2026-10-21T01:00:00Z", 33), organizationId: new mongoose.Types.ObjectId(foreign.organizationId) }]);
+    const read = (params = "", headers = f.headers) => app.inject({ method: "GET", url: `/api/pharmacy/invoices?locationId=${f.locationId}${params}`, headers });
+    const filter = "&startDate=2026-10-21&endDate=2026-10-21&search=Dated%20customer&status=paid";
+    const first = await read(filter); expect(first.statusCode, first.body).toBe(200);
+    expect(first.headers["cache-control"]).toBe("no-store");
+    expect(first.json().data.period).toEqual({ startDate: "2026-10-21", endDate: "2026-10-21", timezone: "Asia/Kolkata" });
+    expect(first.json().data.items.map((item: { id: string }) => item.id)).toEqual([...included].reverse().slice(0, 25).map(item => String(item._id)));
+    const second = await read(`${filter}&cursor=${first.json().data.nextCursor}`);
+    expect(second.json().data.items.map((item: { id: string }) => item.id)).toEqual([...included].reverse().slice(25).map(item => String(item._id)));
+    expect(second.json().data.nextCursor).toBeNull();
+    expect((await read(filter.replace("status=paid", "status=unpaid"))).json().data.items).toEqual([]);
+    expect((await read("&search=DATED-30")).json().data.items).toHaveLength(1);
+    expect((await read(filter, foreign.headers)).statusCode).toBe(404);
+  });
+  it("rejects incomplete, impossible and reversed sale dates before returning history", async () => {
+    const f = await fixture();
+    for (const dates of ["startDate=2026-10-21", "endDate=2026-10-21", "startDate=2026-02-30&endDate=2026-03-01", "startDate=2026-10-22&endDate=2026-10-21", "startDate=&endDate=", "startDate=1999-12-31&endDate=2026-10-21"]) {
+      const result = await app.inject({ method: "GET", url: `/api/pharmacy/invoices?locationId=${f.locationId}&${dates}`, headers: f.headers });
+      expect(result.statusCode, result.body).toBe(400);
+    }
+  });
   it("finds older branch sales across pages, filters payment states and escapes literal search text", async () => {
     const f = await fixture(), foreign = await fixture();
     // Read-only listing fixture: no sale, payment or stock command is invoked.

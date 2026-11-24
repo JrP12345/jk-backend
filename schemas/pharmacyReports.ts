@@ -1,6 +1,6 @@
 import { calendarDate, identifier, object } from "./pharmacyPurchases.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
-export const pharmacyReportKinds = ["stock", "low_stock", "expiry", "valuation", "dead_stock", "movements", "purchases", "sales", "collections", "sales_returns", "purchase_returns", "supplier_dues", "customer_dues", "tax", "cash_events"] as const;
+export const pharmacyReportKinds = ["stock", "low_stock", "expiry", "valuation", "dead_stock", "stock_velocity", "movements", "purchases", "sales", "collections", "sales_returns", "purchase_returns", "supplier_dues", "customer_dues", "tax", "cash_events", "gross_margin", "stock_losses", "expiry_value"] as const;
 export type PharmacyReportKind = typeof pharmacyReportKinds[number];
 export function pharmacyReportInput(raw: unknown, rawKind: unknown) {
   const query = object(raw, ["locationId", "startDate", "endDate", "cursor", "limit", "days", "expectedDigest", "organizationId", "organization_id"]);

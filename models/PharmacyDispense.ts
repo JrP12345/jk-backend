@@ -9,7 +9,7 @@ const line = new Schema({
   unitCode: String,
   taxReviewReference: String,
   calculationLineId: String,
-  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number },
+  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number },
   pricingAllocations: [new Schema({ batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch" }, batchNumber: String,
     expiryDate: Date, expiryPrecision: String, expiryValue: String, mrpPaise: Number, quantity, unitPrice: money, hsnCode: String, gstRate: Number }, { _id: false })],
   medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true },

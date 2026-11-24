@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import type { FastifyRequest } from "fastify";
 import { Medicine } from "../models/Medicine.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
@@ -15,6 +16,7 @@ import { authorizeExternalSale, reviewedExternalMedicine } from "./PharmacyExter
 import { pharmacyInventoryMode, normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
+import { pickupForCounter } from "./PharmacyPickupService.ts";
 import { assertSaleAllowed } from "../utilities/pharmacySaleControl.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
@@ -33,7 +35,8 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     const medicine = byId.get(line.medicineId);
     if (medicine) assertSaleAllowed(medicine);
     if (!medicine?.unitDefinition || medicine.unitDefinition.version !== line.expectedUnitVersion || !billingOnly && enforceVersions && medicine.stockRevision !== line.expectedStockRevision) throw new CommandError(409, "Product, units or stock changed; refresh the sale");
-    if (external ? !reviewedExternalMedicine(medicine) || !external.document.lines.some(allowed => allowed.medicineId === line.medicineId && allowed.expectedDispensingRevision === medicine.dispensingRevision && allowed.expectedUnitVersion === line.expectedUnitVersion && line.quantity <= allowed.quantity - allowed.supplied) : medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1) throw new CommandError(409, "Only reviewed ordinary products can use patient-optional counter issue; prescribed or restricted supplies need their authorized workflow");
+    const prescribed = external?.document.lines.find(allowed => allowed.medicineId === line.medicineId);
+    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1) throw new CommandError(409, "Only reviewed ordinary products can use patient-optional counter issue; prescribed or restricted supplies need their authorized workflow");
     let allocations: SupplyAllocation[];
     if (billingOnly) {
       if (!medicine.billingSupply) throw new CommandError(409, `Record billing supply batch, expiry and MRP for ${medicine.name} in the catalogue`);
@@ -58,7 +61,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     }
     const priced = pricePharmacySupply(medicine, allocations, issuer), unit = medicine.unitDefinition;
     captured.push({ calculationLineId: line.lineId, medicineId: medicine._id, description: medicine.name, quantity: line.quantity,
-      unitSnapshot: { version: unit.version, baseUnit: unit.baseUnit, packUnit: unit.packUnit, unitsPerPack: unit.unitsPerPack },
+      unitSnapshot: normalizeUnitDefinition(unit, unit.version),
       ...priced, discountPaise: line.discountPaise, prescriptions: [], batches: billingOnly ? [] : allocations.map(({ batchId, batchNumber, quantity }) => ({ batchId, batchNumber, quantity })),
       pricingAllocations: allocations.map(lot => ({ ...lot, unitPrice: toPaise(lot.unitPrice) / 100 })),
     });
@@ -66,20 +69,21 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
   }
   const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode: issuer.registration === "regular" ? "sgst" : "none", invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise,
     lines: captured.map(line => ({ lineId: line.calculationLineId, quantity: line.quantity, unitPrice: { numeratorPaise: line.grossAmountPaise, denominatorUnits: line.quantity }, lineDiscountPaise: line.discountPaise, gstRateBps: Math.round(line.gstRate * 100) })) });
-  const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode: branch.mode, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
+  const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode: branch.mode, pickup: input.pickup || null, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
     lines: captured.map(line => ({ ...line, medicineId: String(line.medicineId), pricingAllocations: line.pricingAllocations.map((lot: any) => ({ ...lot, expiryDate: lot.expiryDate.toISOString() })) })), calculation });
   return { captured, calculation, versions, quoteHash, stockPreparations, inventoryMode: branch.mode };
 }
 export async function quoteCounterSale(req: FastifyRequest) {
   const input = pharmacyQuoteInput(req.body), scope = await purchaseScope(req, input.locationId);
   return withTransaction(async session => {
+    if (input.pickup) await pickupForCounter(scope, input.pickup, input.lines);
     const external = input.externalPrescription ? await authorizeExternalSale(req, scope, input.externalPrescription, input.lines) : undefined;
     const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId, true);
-    let customer: { id: string; revision: number; name: string } | null = null;
+    let customer: { id: string; revision: number; name: string; memberDiscountBps?: number } | null = null;
     if (input.customerId) {
       const party = await PharmacyParty.findOne({ _id: input.customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer", archived: false }).session(session);
       if (!party || party.gstin) throw new CommandError(409, "Customer unavailable or requires a separately reviewed B2B workflow");
-      customer = { id: String(party._id), revision: party.revision, name: party.name };
+      customer = { id: String(party._id), revision: party.revision, name: party.name, ...(typeof party.memberDiscountBps === "number" ? { memberDiscountBps: party.memberDiscountBps } : {}) };
       input.expectedCustomerRevision = party.revision;
     }
     const prepared = await prepareCounterSale(input, scope, issuer, session, false, external);
@@ -87,7 +91,7 @@ export async function quoteCounterSale(req: FastifyRequest) {
     return { locationId: scope.locationId, currency: "INR", quoteHash: prepared.quoteHash, customer, calculation: prepared.calculation,
       lines: prepared.captured.map(line => ({ lineId: line.calculationLineId, medicineId: String(line.medicineId), description: line.description, quantity: line.quantity, unitSnapshot: line.unitSnapshot,
         batches: line.pricingAllocations.map((lot: any) => ({ batchId: lot.batchId, batchNumber: lot.batchNumber, quantity: lot.quantity, expiryValue: lot.expiryValue, expiryPrecision: lot.expiryPrecision, sellingPricePaise: toPaise(lot.unitPrice), mrpPaise: lot.mrpPaise })) })),
-      issueInput: { locationId: scope.locationId, expectedInventoryMode: prepared.inventoryMode, expectedProfileRevision: issuer.revision, expectedTotalPaise: prepared.calculation.totals.payablePaise, expectedQuoteHash: prepared.quoteHash,
+      issueInput: { locationId: scope.locationId, ...(input.pickup ? { pickup: input.pickup } : {}), expectedInventoryMode: prepared.inventoryMode, expectedProfileRevision: issuer.revision, expectedTotalPaise: prepared.calculation.totals.payablePaise, expectedQuoteHash: prepared.quoteHash,
         ...(input.externalPrescription ? { externalPrescription: input.externalPrescription } : {}),
         ...(customer ? { customerId: customer.id, expectedCustomerRevision: customer.revision } : {}), invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise, lines: prepared.versions } };
   }, { readConcern: { level: "snapshot" } });

@@ -5,7 +5,7 @@ const integer = { type: Number, min: 0, validate: Number.isSafeInteger, required
 const line = new Schema({
   lineId: { type: String, required: true }, medicineId: { type: Schema.Types.ObjectId, required: true },
   medicineSnapshot: { name: String, genericName: String, strength: String },
-  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number },
+  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number },
   packs: integer, looseUnits: integer, freePacks: integer, freeLooseUnits: integer, billedBaseUnits: integer, freeBaseUnits: integer,
   baseAmountPaise: integer, discountPaise: integer, gstRateBps: integer, hsnCode: { type: String, required: true },
   sellingPricePaise: integer, mrpPaise: { type: Number, min: 0, validate: Number.isSafeInteger },

@@ -32,6 +32,7 @@ const InvoiceItemSchema = new Schema({
 const InvoiceSchema = new Schema({
   kind: { type: String, enum: ["clinical", "pharmacy"], default: "clinical", required: true },
   createdBy: { type: Schema.Types.ObjectId, ref: "User" },
+  creditAtIssuePaise: { type: Number, min: 0, validate: Number.isSafeInteger },
   customerSnapshot: { type: new Schema({ anonymous: { type: Boolean, required: true }, partyId: Schema.Types.ObjectId, revision: Number, name: String, address: String, phone: String }, { _id: false }), default: undefined },
   openingBalanceId: { type: Schema.Types.ObjectId },
   openingBalanceSnapshot: { type: new Schema({ amountPaise: { type: Number, min: 1, required: true, validate: Number.isSafeInteger }, sourceDate: { type: String, required: true }, sourceReference: { type: String, required: true }, reviewReference: { type: String, required: true },
@@ -90,6 +91,7 @@ const InvoiceSchema = new Schema({
     default: "unpaid",
     index: true
   },
+  creditDueAt: { type: Date },
   amountPaid: { type: Number, default: 0 },
   balanceDue: { type: Number },
   paymentRevision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
@@ -129,11 +131,13 @@ InvoiceSchema.index({ generationKey: 1 }, { unique: true, partialFilterExpressio
 InvoiceSchema.index({ organizationId: 1, createdAt: -1 });
 InvoiceSchema.index({ organizationId: 1, patientId: 1, createdAt: -1 });
 InvoiceSchema.index({ organizationId: 1, locationId: 1, kind: 1, "customerSnapshot.partyId": 1, _id: -1 });
+InvoiceSchema.index({ organizationId: 1, "customerSnapshot.partyId": 1, status: 1 }, { name: "pharmacy_customer_credit", partialFilterExpression: { kind: "pharmacy" } });
 InvoiceSchema.index({ organizationId: 1, locationId: 1, kind: 1, deletedAt: 1, _id: -1 }, { name: "pharmacy_branch_sales_history_v1" });
 InvoiceSchema.index({ organizationId: 1, locationId: 1, kind: 1, issuedAt: -1, _id: -1 });
 
 InvoiceSchema.pre("validate", function () {
   validateRetailInvoice(this);
+  if (this.creditAtIssuePaise !== undefined && (typeof this.creditAtIssuePaise !== "number" || this.kind !== "pharmacy" || this.documentVersion !== 2 || !Number.isSafeInteger(this.creditAtIssuePaise) || this.creditAtIssuePaise < 0 || !Number.isSafeInteger(this.calculation?.totals.payablePaise) || this.creditAtIssuePaise > this.calculation!.totals.payablePaise)) throw new CommandError(409, "Original pharmacy issue credit requires a captured retail bill and bounded amount");
   const lines = this.items.filter(item => item.pharmacyDispenseLineId);
   const ids = lines.map(item => item.pharmacyDispenseLineId!);
   if (this.items.some(item => Boolean(item.pharmacyDispenseId) !== Boolean(item.pharmacyDispenseLineId)) ||
@@ -163,7 +167,7 @@ InvoiceSchema.pre("validate", function () {
   }
 });
 
-const protectedIssuePaths = ["openingBalanceId", "openingBalanceSnapshot", "kind", "createdBy", "customerSnapshot", "calculation", "items", "pharmacyDispenseLineIds", "invoiceNumber", "documentVersion", "numberingVersion", "numberingSnapshot", "financialYear", "invoiceSeries", "taxDocument", "issuedAt", "currency", "organizationId", "locationId", "patientId", "doctorId", "encounterId", "appointmentId", "supplementForInvoiceId", "subtotal", "taxableAmount", "tax", "discount", "totalAmount", "cgstTotal", "sgstTotal", "igstTotal", "supplierGstin", "customerGstin", "invoiceType", "placeOfSupply", "isInterstate", "deletedAt"];
+const protectedIssuePaths = ["creditAtIssuePaise", "creditDueAt", "openingBalanceId", "openingBalanceSnapshot", "kind", "createdBy", "customerSnapshot", "calculation", "items", "pharmacyDispenseLineIds", "invoiceNumber", "documentVersion", "numberingVersion", "numberingSnapshot", "financialYear", "invoiceSeries", "taxDocument", "issuedAt", "currency", "organizationId", "locationId", "patientId", "doctorId", "encounterId", "appointmentId", "supplementForInvoiceId", "subtotal", "taxableAmount", "tax", "discount", "totalAmount", "cgstTotal", "sgstTotal", "igstTotal", "supplierGstin", "customerGstin", "invoiceType", "placeOfSupply", "isInterstate", "deletedAt"];
 InvoiceSchema.pre("save", async function () {
   if (this.isNew) return;
   const issued = await Invoice.findOne({ _id: this._id, documentVersion: { $in: [1, 2, 3] }, issuedAt: { $ne: null } }).select("_id").lean();

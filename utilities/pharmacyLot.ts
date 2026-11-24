@@ -88,7 +88,7 @@ function validateLotSnapshot(lot: any, unit: any, organizationId: string | undef
       (lot.mrpPaise === undefined ? lot.mrp != null : lot.mrp !== lot.mrpPaise / 100) ||
       !(lot.expiryDate instanceof Date) || lot.expiryDate.getTime() !== cutoff.getTime() ||
       !(expectedExpiry.cutoff instanceof Date) || expectedExpiry.cutoff.getTime() !== cutoff.getTime() ||
-      unit && ["version", "baseUnit", "packUnit", "unitsPerPack"].some(key => snapshot[key] !== unit[key])) return invalid();
+      unit && ["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"].some(key => snapshot[key] !== unit[key])) return invalid();
 }
 /** Exact acquisition-cost fraction; no rounding of per-unit paise or accounting-policy claim. */
 export function remainingLotCost(lot: any) {

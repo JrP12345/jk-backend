@@ -4,7 +4,7 @@ const integer = { type: Number, required: true, min: 0, validate: Number.isSafeI
 const line = new Schema({
   lineId: { type: String, required: true }, medicineId: { type: Schema.Types.ObjectId, required: true },
   medicineSnapshot: { name: String, genericName: String, strength: String, manufacturer: String },
-  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number },
+  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number },
   packs: integer, looseUnits: integer, quantity: integer,
 }, { _id: false });
 const schema = new Schema({

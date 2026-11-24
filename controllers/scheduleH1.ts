@@ -4,6 +4,12 @@ import { ScheduleH1Register } from "../models/ScheduleH1Register.ts";
 import { getPaginationParams, setPaginationHeaders } from "../utilities/helpers.ts";
 import { checkLocationAccess, getRequestLocationIds, resolveAuthorizedOrganizationScope } from "../utilities/tenant.ts";
 import { registerEvidenceStatus } from "../services/PharmacyRestrictedSupply.ts";
+import { calendarDate, identifier, object } from "../schemas/pharmacyPurchases.ts";
+import { getLocationTimezone, locationDayRange } from "../utilities/locationTime.ts";
+import { CommandError } from "../services/CommandReceiptService.ts";
+import { withTransaction, createWithSession } from "../utilities/transaction.ts";
+import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
+import { AuditLog } from "../models/AuditLog.ts";
 
 async function getRegisterScope(request: FastifyRequest) {
   const scope = resolveAuthorizedOrganizationScope(request);
@@ -12,6 +18,7 @@ async function getRegisterScope(request: FastifyRequest) {
   const { locationId } = request.query as { locationId?: string };
   const filter: Record<string, any> = {};
   if (locationId) {
+    identifier(locationId);
     const locationAccess = await checkLocationAccess(request, locationId);
     if (!locationAccess.allowed) return locationAccess;
     if (scope.organizationId && scope.organizationId !== locationAccess.organizationId) {
@@ -31,47 +38,44 @@ async function getRegisterScope(request: FastifyRequest) {
   return { allowed: true as const, filter };
 }
 
-export async function getScheduleH1Entries(request: FastifyRequest, reply: FastifyReply) {
-  reply.header("Cache-Control", "no-store");
-  const query = request.query as {
-    locationId?: string;
-    scheduleType?: string;
-    startDate?: string;
-    endDate?: string;
-    search?: string;
-    page?: string | number;
-    limit?: string | number;
-  };
-
+async function registerFilter(request: FastifyRequest) {
+  const query = object(request.query, ["locationId", "scheduleType", "startDate", "endDate", "search", "page", "limit", "organizationId", "organization_id"]);
   const scope = await getRegisterScope(request);
-  if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
+  if (!scope.allowed) throw new CommandError(scope.statusCode, scope.message);
   const filter = scope.filter;
   filter.scheduleType = query.scheduleType || "schedule_h1";
-  if (!["schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(filter.scheduleType)) return reply.code(400).send(errorResponse("Invalid schedule type"));
-  if (query.startDate || query.endDate) {
-    filter.dispensedAt = {};
-    if (query.startDate) filter.dispensedAt.$gte = new Date(query.startDate);
-    if (query.endDate) filter.dispensedAt.$lte = new Date(query.endDate);
+  if (!["schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(filter.scheduleType)) throw new CommandError(400, "Invalid schedule type");
+  if (query.startDate !== undefined || query.endDate !== undefined) {
+    if (!query.locationId) throw new CommandError(400, "Select a branch for business-day filters");
+    const start = calendarDate(query.startDate), end = calendarDate(query.endDate);
+    if (start > end) throw new CommandError(400, "Register start date must precede the end date");
+    const timezone = await getLocationTimezone(query.locationId);
+    filter.dispensedAt = { $gte: locationDayRange(start, timezone).start, $lte: locationDayRange(end, timezone).end };
   }
-  if (query.search) {
-    const search = escapeRegex(String(query.search).slice(0, 200));
-    filter.$or = [
-      { medicineName: { $regex: search, $options: "i" } },
-      { patientName: { $regex: search, $options: "i" } },
-      { doctorName: { $regex: search, $options: "i" } },
-      { batchNumber: { $regex: search, $options: "i" } },
-    ];
+  if (query.search !== undefined) {
+    if (typeof query.search !== "string" || query.search.length > 200) throw new CommandError(400, "Search must contain at most 200 characters");
+    const search = escapeRegex(query.search.trim());
+    if (search) filter.$or = ["medicineName", "patientName", "doctorName", "batchNumber"].map(key => ({ [key]: { $regex: search, $options: "i" } }));
   }
-
-  const totalCount = await ScheduleH1Register.countDocuments(filter);
+  for (const [key, maximum] of [["page", 400], ["limit", 100]] as const) if (query[key] !== undefined && (!/^[1-9]\d*$/.test(String(query[key])) || Number(query[key]) > maximum)) throw new CommandError(400, `Invalid register ${key}`);
+  return { filter, query };
+}
+function failure(reply: FastifyReply, error: unknown) {
+  return reply.code(error instanceof CommandError ? error.statusCode : 503).send(errorResponse(error instanceof CommandError ? error.message : "Register could not be read completely; retry or narrow the filters"));
+}
+export async function getScheduleH1Entries(request: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+  const { filter, query } = await registerFilter(request);
   const { page: currentPage, limit: pageSize, skip } = getPaginationParams(query);
+  if (skip > 10000) throw new CommandError(409, "Narrow the register filters before reading deeper pages");
+  const { totalCount, entries } = await withTransaction(async session => {
+    requireStockTransaction(session);
+    const totalCount = await ScheduleH1Register.countDocuments(filter).maxTimeMS(5000).session(session);
+    const entries = await ScheduleH1Register.find(filter).sort({ dispensedAt: -1, _id: -1 }).skip(skip).limit(pageSize).maxTimeMS(5000).session(session).lean();
+    return { totalCount, entries };
+  }, { readConcern: { level: "snapshot" } });
   const totalPages = Math.ceil(totalCount / pageSize);
-
-  const entries = await ScheduleH1Register.find(filter)
-    .sort({ dispensedAt: -1 })
-    .skip(skip)
-    .limit(pageSize)
-    .lean();
 
   setPaginationHeaders(reply, { totalCount, totalPages, currentPage, pageSize });
   return reply.send({
@@ -84,38 +88,31 @@ export async function getScheduleH1Entries(request: FastifyRequest, reply: Fasti
       totalPages,
     },
   });
+  } catch (error) { return failure(reply, error); }
 }
 
 export async function exportScheduleH1Register(request: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
-  const query = request.query as {
-    locationId?: string;
-    scheduleType?: string;
-    startDate?: string;
-    endDate?: string;
-  };
-
-  const scope = await getRegisterScope(request);
-  if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
-  const filter = scope.filter;
-  filter.scheduleType = query.scheduleType || "schedule_h1";
-  if (!["schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(filter.scheduleType)) return reply.code(400).send(errorResponse("Invalid schedule type"));
-  if (query.startDate || query.endDate) {
-    filter.dispensedAt = {};
-    if (query.startDate) filter.dispensedAt.$gte = new Date(query.startDate);
-    if (query.endDate) filter.dispensedAt.$lte = new Date(query.endDate);
-  }
-
-  const entries = await ScheduleH1Register.find(filter).sort({ dispensedAt: -1 }).lean();
-
+  try {
+  const { filter, query } = await registerFilter(request);
+  const entries = await withTransaction(async session => {
+    requireStockTransaction(session);
+    const records = await ScheduleH1Register.find(filter).sort({ dispensedAt: -1, _id: -1 }).limit(10001).maxTimeMS(5000).session(session).lean();
+    if (records.length > 10000) throw new CommandError(409, "Register export exceeds 10,000 rows; narrow the branch, date or search filters");
+    await createWithSession(AuditLog, { userId: request.user!.id, organizationId: filter.organizationId, action: "PHARMACY_REGISTER_EXPORTED", targetModel: "ScheduleH1Register", category: "ADMIN", details: { locationId: query.locationId, scheduleType: filter.scheduleType, startDate: query.startDate, endDate: query.endDate, records: records.length } }, session);
+    return records;
+  }, { readConcern: { level: "snapshot" } });
   return reply.send({
     success: true,
     data: {
       generatedAt: new Date().toISOString(),
       statutoryAct: filter.scheduleType === "schedule_h1" ? "Drugs and Cosmetics Rules, 1945 (Rule 65 - Schedule H1 Register)" : "Drugs and Cosmetics Rules, 1945 (Rule 65 - prescription register)",
       scheduleType: filter.scheduleType,
+      locationId: query.locationId || null,
+      filters: { startDate: query.startDate || null, endDate: query.endDate || null, search: query.search || "" },
       totalRecords: entries.length,
       records: entries.map(registerEvidenceStatus),
     },
   });
+  } catch (error) { return failure(reply, error); }
 }

@@ -46,7 +46,7 @@ export async function collectPharmacyInvoice(req: FastifyRequest, rawId: string,
 }
 
 /** Shared ledger write. The caller owns the surrounding recorded transaction. */
-export async function recordPharmacyCollection(scope: Scope, invoiceId: string, input: ReturnType<typeof pharmacyCollectionInput>, key: string, session: mongoose.ClientSession | null, full = false, createdInvoice?: InstanceType<typeof Invoice>, capturedPaidAt?: Date) {
+export async function recordPharmacyCollection(scope: Scope, invoiceId: string, input: ReturnType<typeof pharmacyCollectionInput>, key: string, session: mongoose.ClientSession | null, full = false, createdInvoice?: InstanceType<typeof Invoice>, capturedPaidAt?: Date, providerEvidence?: { intentId: string; paymentId: string; capturedAt: Date }) {
     requireStockTransaction(session);
     const invoice = createdInvoice ?? await Invoice.findOne({ _id: invoiceId, organizationId: scope.organizationId, locationId: scope.locationId, kind: "pharmacy", deletedAt: null }).session(session);
     if (!invoice || invoice.currency !== "INR") throw new CommandError(404, "Counter invoice not found");
@@ -63,7 +63,7 @@ export async function recordPharmacyCollection(scope: Scope, invoiceId: string, 
     const receipt = await createWithSession<InstanceType<typeof InvoiceCollectionReceipt>>(InvoiceCollectionReceipt, {
       _id: receiptId, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, invoiceNumber: invoice.invoiceNumber, actorId: scope.actorId,
       operationKey: key, currency: "INR", paidAt, ...result, creditedPaise: before.creditedPaise, revision: invoice.paymentRevision, shiftId: drawer!._id, drawerCode: drawer!.drawerCode,
-      cashTenderedPaise: input.cashTenderedPaise, cashChangePaise, evidenceMode: "staff_confirmed_manual", entries: input.entries,
+      cashTenderedPaise: input.cashTenderedPaise, cashChangePaise, evidenceMode: providerEvidence ? "provider_verified" : "staff_confirmed_manual", ...(providerEvidence ? { providerEvidence } : {}), entries: input.entries,
     }, session);
     await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: "PHARMACY_INVOICE_COLLECTION", category: "BILLING", targetModel: "InvoiceCollectionReceipt", targetId: receiptId,
       details: { invoiceId, collectedPaise: result.collectedPaise, balancePaise: result.balancePaise, revision: invoice.paymentRevision, receiptId } }, session);

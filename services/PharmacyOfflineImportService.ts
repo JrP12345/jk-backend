@@ -174,7 +174,7 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
           pricingAllocations: line.allocations.map(lot => ({ batchId: lot.id, batchNumber: lot.batchNumber, expiryDate: new Date(captured.get(`lot:${lot.id}`)!.expiryCutoff), expiryValue: lot.expiryValue,
             expiryPrecision: lot.expiryPrecision === "date" ? "day" : "month", quantity: lot.quantity, unitPrice: lot.sellingPricePaise / 100, mrpPaise: lot.mrpPaise, hsnCode: captured.get(`lot:${lot.id}`)!.hsnCode, gstRate: captured.get(`lot:${lot.id}`)!.gstRateBps / 100 })) }));
         const invoice = await createWithSession<InstanceType<typeof Invoice>>(Invoice, { ...document, ...numbering, invoiceNumber, _id: invoiceId, organizationId: owner.organizationId, locationId,
-          createdAt: issuedAt, issuedAt, status: "unpaid", amountPaid: 0, balanceDue: totals.payablePaise / 100, taxableAmount: totals.baseAmountPaise / 100,
+          createdAt: issuedAt, issuedAt, creditAtIssuePaise: 0, status: "unpaid", amountPaid: 0, balanceDue: totals.payablePaise / 100, taxableAmount: totals.baseAmountPaise / 100,
           igstTotal: 0, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100, invoiceType: "B2C", supplierGstin: prepared.issuer.gstin,
           placeOfSupply: prepared.issuer.stateCode, isInterstate: false, items: lines.map(line => ({ ...line, pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, totalItemAmount: line.lineAmount,
             cgstAmount: Number(line.cgstPaise) / 100, sgstAmount: Number(line.sgstPaise) / 100 })) }, session);

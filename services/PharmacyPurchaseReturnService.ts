@@ -21,12 +21,15 @@ import { decryptField } from "../utilities/cryptoEnvelope.ts";
 
 type Scope = Awaited<ReturnType<typeof purchaseScope>>;
 const operationScope = (scope: Scope) => `pharmacy-purchase-return:${scope.organizationId}:${scope.locationId}`;
-export async function purchaseReturnSource(scope: Scope, purchaseId: string, session: mongoose.ClientSession | null) {
-  const purchase = await PharmacyPurchase.findOne({ _id: purchaseId, organizationId: scope.organizationId, locationId: scope.locationId, status: "posted" }).session(session);
+export async function purchaseReturnSource(scope: Scope, purchaseId: string, session: mongoose.ClientSession | null, budget?: { rows: number; deadline: number }) {
+  const consume = (rows = 0) => { if (budget && ((budget.rows -= rows) < 0 || Date.now() > budget.deadline)) throw new CommandError(409, "Expiry preparation exceeds its source read budget; narrow the window"); };
+  consume();
+  const purchase = await PharmacyPurchase.findOne({ _id: purchaseId, organizationId: scope.organizationId, locationId: scope.locationId, status: "posted" }).maxTimeMS(5000).session(session);
   if (!purchase?.posting) throw new CommandError(404, "Posted supplier purchase not found");
-  const receipts = await PharmacyPurchaseReceipt.find({ purchaseId, organizationId: scope.organizationId, locationId: scope.locationId }).sort({ revision: 1 }).limit(101).session(session).lean();
-  const returns = await PharmacyPurchaseReturn.find({ purchaseId, organizationId: scope.organizationId, locationId: scope.locationId }).limit(1001).session(session).lean();
+  const receipts = await PharmacyPurchaseReceipt.find({ purchaseId, organizationId: scope.organizationId, locationId: scope.locationId }).sort({ revision: 1 }).limit(101).maxTimeMS(5000).session(session).lean();
+  const returns = await PharmacyPurchaseReturn.find({ purchaseId, organizationId: scope.organizationId, locationId: scope.locationId }).limit(1001).maxTimeMS(5000).session(session).lean();
   if (receipts.length > 100 || receipts.length !== purchase.receiptCount || returns.length > 1000) throw new CommandError(409, "Supplier receipt/return history exceeds its review bound");
+  consume(purchase.lines.length + receipts.length + returns.length + returns.reduce((sum, row) => sum + row.lines.length, 0));
   const allocations = allocateSourceCredit(purchase.lines.map(line => {
     const captured = purchase.posting!.calculation.lines.find(row => row.lineId === line.lineId), quantity = line.billedBaseUnits + line.freeBaseUnits;
     if (!captured || !quantity) throw new CommandError(409, "Supplier calculation/source units need review");
@@ -34,13 +37,14 @@ export async function purchaseReturnSource(scope: Scope, purchaseId: string, ses
   }), purchase.posting.payablePaise);
   const offsets = new Map<string, number>(), rows: any[] = [];
   for (const receipt of receipts) for (const received of receipt.lines) {
+    consume(1);
     const line = purchase.lines.find(line => line.lineId === received.purchaseLineId), basis = allocations.find(row => row.lineId === received.purchaseLineId);
     if (!line || !basis || !line.unitSnapshot) throw new CommandError(409, "Received supplier source is incomplete");
     const quantity = received.billedBaseUnits + received.freeBaseUnits, offset = offsets.get(line.lineId) || 0;
     if (!Number.isSafeInteger(quantity) || quantity <= 0 || offset + quantity > basis.quantity) throw new CommandError(409, "Supplier received quantities do not reconcile");
     offsets.set(line.lineId, offset + quantity);
-    const batch = await MedicineBatch.findOne({ _id: received.batchId, medicineId: received.medicineId, organizationId: scope.organizationId, locationId: scope.locationId, lotVersion: 1, receiptKind: "receipt", "purchaseSource.purchaseId": purchaseId, "purchaseSource.receiptId": receipt._id, "purchaseSource.purchaseLineId": line.lineId }).session(session);
-    const medicine = await Medicine.findOne({ _id: received.medicineId, locationId: scope.locationId }).session(session);
+    const batch = await MedicineBatch.findOne({ _id: received.batchId, medicineId: received.medicineId, organizationId: scope.organizationId, locationId: scope.locationId, lotVersion: 1, receiptKind: "receipt", "purchaseSource.purchaseId": purchaseId, "purchaseSource.receiptId": receipt._id, "purchaseSource.purchaseLineId": line.lineId }).maxTimeMS(5000).session(session);
+    const medicine = await Medicine.findOne({ _id: received.medicineId, locationId: scope.locationId }).maxTimeMS(5000).session(session);
     if (!batch || !medicine?.unitDefinition || batch.receivedQuantity !== quantity) throw new CommandError(409, "Owned received lot evidence needs review");
     validateCapturedLot(batch, line.unitSnapshot, scope.organizationId); validateCapturedLot(batch, medicine.unitDefinition, scope.organizationId);
     const returned = returns.flatMap(row => row.lines).filter(row => String(row.receiptId) === String(receipt._id) && row.receiptLineId === received.lineId).reduce((sum, row) => sum + row.quantity, 0);

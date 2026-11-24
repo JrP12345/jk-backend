@@ -24,7 +24,7 @@ export interface IMedicineBatch extends Document {
   offlineImportRevision?: { authorityId: string; revision: number };
   transferSource?: { transferId: mongoose.Types.ObjectId; eventId: mongoose.Types.ObjectId; originalBatchId: mongoose.Types.ObjectId };
   returnSource?: { returnId: mongoose.Types.ObjectId; originalBatchId: mongoose.Types.ObjectId; invoiceId: mongoose.Types.ObjectId };
-  unitSnapshot?: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number };
+  unitSnapshot?: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number; outerPackUnit?: string; packsPerOuter?: number };
   costBasis?: { totalPaise: number; receivedBaseUnits: number; currency: string };
   expirySnapshot?: { precision: "day" | "month"; value: string; timezone: string; cutoff: Date };
   sellingPricePaise?: number; mrpPaise?: number; openingSourceReference?: string;
@@ -41,7 +41,7 @@ const medicineBatchSchema = new Schema<IMedicineBatch>(
     transferSource: { type: new Schema({ transferId: { type: Schema.Types.ObjectId, required: true }, eventId: { type: Schema.Types.ObjectId, required: true }, originalBatchId: { type: Schema.Types.ObjectId, required: true } }, { _id: false }), immutable: true, default: undefined },
     receiptLineId: { type: String, immutable: true }, receiptKind: { type: String, enum: ["opening", "receipt", "return", "transfer"], immutable: true },
     receivedAt: { type: Date, immutable: true }, receivedQuantity: { type: Number, immutable: true }, openingSourceReference: { type: String, immutable: true },
-    unitSnapshot: { type: new Schema({ version: Number, baseUnit: { type: String, enum: MEDICINE_BASE_UNITS }, packUnit: { type: String, enum: MEDICINE_PACK_UNITS }, unitsPerPack: Number }, { _id: false }), immutable: true, default: undefined },
+    unitSnapshot: { type: new Schema({ version: Number, baseUnit: { type: String, enum: MEDICINE_BASE_UNITS }, packUnit: { type: String, enum: MEDICINE_PACK_UNITS }, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number }, { _id: false }), immutable: true, default: undefined },
     costBasis: { type: new Schema({ totalPaise: Number, receivedBaseUnits: Number, currency: String }, { _id: false }), immutable: true, default: undefined },
     expirySnapshot: { type: new Schema({ precision: { type: String, enum: ["day", "month"] }, value: String, timezone: String, cutoff: Date }, { _id: false }), immutable: true, default: undefined },
     sellingPricePaise: { type: Number, immutable: true }, mrpPaise: { type: Number, immutable: true },

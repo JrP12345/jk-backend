@@ -1,3 +1,4 @@
+import { receivePharmacyStock } from "../services/PharmacyStockReceiptService.ts";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -186,4 +187,17 @@ describe("Bounded source-based pharmacy reports and reviewed CSV", () => {
     const preflight = await app.inject({ method: "OPTIONS", url: "/api/pharmacy/till/open", headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": "Idempotency-Key,Content-Type" } }); expect(preflight.statusCode).toBe(204); expect(String(preflight.headers["access-control-allow-headers"]).toLowerCase()).toContain("idempotency-key");
     const denied = await app.inject({ method: "OPTIONS", url: "/api/pharmacy/till/open", headers: { origin: "https://not-an-allowed-origin.example", "access-control-request-method": "POST" } }); expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
   });
+});
+
+it("reviews a complete source snapshot with complete totals and rejects an export after its source changes", async () => {
+  const f = await fixture(); await issue(f);
+  const openingKey = key(); await receivePharmacyStock({ organizationId: f.organizationId, locationId: f.locationId, actorId: f.user.id }, openingKey, { medicineId: f.medicine.id, locationId: f.locationId, receiptLineId: openingKey, kind: "receipt", expectedUnitVersion: 1, packs: 6, looseUnits: 0, batchNumber: "COMPLETE-REPORT-TEST", expiry: { precision: "month", value: "2099-12" }, purchaseTotalPaise: 600, sellingPricePaise: 1000, mrpPaise: 1200, openingSourceReference: "Synthetic complete report count" });
+  for (let index = 0; index < 25; index++) { const nextInput = { ...f.input, lines: f.input.lines.map(line => ({ ...line, expectedStockRevision: 3 + index })) }; const next = await post(f, "sales", nextInput); expect(next.statusCode, next.body).toBe(201); }
+  const response = await get(f, "sales/complete", "&limit=1"); expect(response.statusCode, response.body).toBe(200);
+  const complete = response.json().data;
+  expect(complete).toMatchObject({ totalScope: "complete", scanned: 26, nextCursor: null }); expect(complete.rows).toHaveLength(26); expect(complete.totals.totalPaise).toBe(52000);
+  const exported = await get(f, "sales/export-complete", "&limit=1&expectedDigest=" + complete.digest); expect(exported.statusCode, exported.body).toBe(200); expect(exported.headers["content-type"]).toContain("text/csv");
+  expect((await get(f, "sales/complete", "&cursor=" + complete.rows[0].id)).statusCode).toBe(400);
+  await collect(f, complete.rows[0].id);
+  expect((await get(f, "sales/export-complete", "&limit=1&expectedDigest=" + complete.digest)).statusCode).toBe(409);
 });

@@ -93,7 +93,7 @@ export async function reviewPharmacyMigrationPage(input: PharmacyReviewInput, co
           if (![lot.purchaseCost, lot.sellingPrice].every(value => typeof value === "number" && Number.isFinite(value) && value >= 0) ||
               lot.mrp != null && (typeof lot.mrp !== "number" || !Number.isFinite(lot.mrp) || lot.mrp < 0)) add(codes, "lot_price_review");
           if (lot.lotVersion !== 1) add(codes, "legacy_lot_snapshot_review");
-          else if (!unit || ["version", "baseUnit", "packUnit", "unitsPerPack"].some(key => lot.unitSnapshot?.[key] !== unit[key]) ||
+          else if (!unit || ["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"].some(key => lot.unitSnapshot?.[key] !== unit[key]) ||
               !date(lot.receivedAt) || !safeQuantity(lot.receivedQuantity) || lot.receivedQuantity < 1 || !safeQuantity(lot.costBasis?.totalPaise) ||
               lot.costBasis?.receivedBaseUnits !== lot.receivedQuantity || lot.costBasis?.currency !== "INR" ||
               lot.purchaseCost !== lot.costBasis.totalPaise / lot.receivedQuantity / 100 || !safeQuantity(lot.sellingPricePaise) || lot.sellingPrice !== lot.sellingPricePaise / 100 ||

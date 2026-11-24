@@ -9,7 +9,7 @@ import { scopedParty } from "./PharmacyPurchaseDraftService.ts";
 import { PharmacyPurchaseCsvFormat, PharmacySupplierItemMapping } from "../models/PharmacyPurchaseCsvMapping.ts";
 import { purchaseCsvFormatId, purchaseCsvFormatKey, purchaseCsvIdentityHash, purchaseCsvItemId } from "../utilities/pharmacyPurchaseCsvMapping.ts";
 
-export const purchaseCsvFields = ["source", "packs", "looseUnits", "freePacks", "freeLooseUnits", "baseAmount", "discount", "gst", "hsn", "sellingPrice", "mrp"] as const;
+export const purchaseCsvFields = ["source", "outerPacks", "freeOuterPacks", "packs", "looseUnits", "freePacks", "freeLooseUnits", "baseAmount", "discount", "gst", "hsn", "sellingPrice", "mrp"] as const;
 const requiredFields = ["source", "baseAmount", "gst", "hsn", "sellingPrice"];
 
 async function source(req: FastifyRequest, preview: boolean, remembering: boolean) {
@@ -44,11 +44,11 @@ export async function inspectPurchaseCsv(req: FastifyRequest) {
 /** Read-only preparation. Applying a preview does not create a purchase or receive stock. */
 export async function previewPurchaseCsv(req: FastifyRequest, remembering = false) {
   const { body, scope, headers, records } = await source(req, true, remembering);
-  if (!["base_unit", "pack"].includes(body.priceBasis)) throw new CommandError(400, "Select whether CSV selling price and MRP are per base unit or per full pack");
+  if (!["base_unit", "pack", "outer_pack"].includes(body.priceBasis)) throw new CommandError(400, "Select whether CSV selling price and MRP are per base unit or per full pack");
   const mapping = object(body.mapping, [...purchaseCsvFields]);
   const columns = Object.values(mapping);
   if (columns.some(column => typeof column !== "string" || !headers.includes(column)) || new Set(columns).size !== columns.length ||
-      requiredFields.some(field => !mapping[field]) || !mapping.packs && !mapping.looseUnits) throw new CommandError(400, "Map distinct source columns, required amounts/tax fields and at least one billed quantity column");
+      requiredFields.some(field => !mapping[field]) || !mapping.packs && !mapping.looseUnits && !mapping.outerPacks) throw new CommandError(400, "Map distinct source columns, required amounts/tax fields and at least one billed quantity column");
   if (!Array.isArray(body.matches) || body.matches.length > 100) throw new CommandError(400, "Select the existing medicine for each source item");
   const matches = new Map<string, { medicineId: string; expectedUnitVersion: number; expectedIdentityHash?: string }>();
   for (const raw of body.matches) {
@@ -73,11 +73,14 @@ export async function previewPurchaseCsv(req: FastifyRequest, remembering = fals
       const unitPrice = (field: string) => {
         const price = amount(field);
         if (body.priceBasis === "base_unit") return price;
-        if (price % unit.unitsPerPack !== 0) throw new CommandError(400, `${field} per pack does not convert to whole paise per ${unit.baseUnit}; review an explicit per-unit price instead of rounding`);
-        return price / unit.unitsPerPack;
+        const factor = body.priceBasis === "outer_pack" ? unit.unitsPerPack * (unit.packsPerOuter || 0) : unit.unitsPerPack;
+        if (!factor) throw new CommandError(400, "Record an explicit outer-pack factor before interpreting outer-pack prices");
+        if (price % factor !== 0) throw new CommandError(400, `${field} per pack does not convert to whole paise per ${unit.baseUnit}; review an explicit per-unit price instead of rounding`);
+        return price / factor;
       };
+      const outerCount = (field: string) => { const countValue = count(field); if (countValue && !unit.packsPerOuter) throw new CommandError(400, "Record an explicit outer-pack factor before interpreting outer-pack quantities"); return toBaseUnits(countValue, unit.packsPerOuter || 1); };
       const line = purchaseLineInput({ lineId: crypto.randomUUID(), medicineId: String(medicine._id), expectedUnitVersion: unit.version,
-        packs: count("packs"), looseUnits: count("looseUnits"), freePacks: count("freePacks"), freeLooseUnits: count("freeLooseUnits"),
+        packs: count("packs") + outerCount("outerPacks"), looseUnits: count("looseUnits"), freePacks: count("freePacks") + outerCount("freeOuterPacks"), freeLooseUnits: count("freeLooseUnits"),
         baseAmountPaise: amount("baseAmount"), discountPaise: amount("discount", true), gstRateBps: amount("gst"), hsnCode: cell("hsn"),
         sellingPricePaise: unitPrice("sellingPrice"), ...(cell("mrp") ? { mrpPaise: unitPrice("mrp") } : {}) });
       const billed = toBaseUnits(line.packs, unit.unitsPerPack) + line.looseUnits, free = toBaseUnits(line.freePacks, unit.unitsPerPack) + line.freeLooseUnits;

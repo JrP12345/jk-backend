@@ -1,5 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { authenticate } from "../middleware/auth.ts";
+import { invoiceExtractionController } from "../controllers/pharmacyInvoiceExtraction.ts";
+import { getSupplierRates } from "../controllers/pharmacySupplierRates.ts";
+import { getExpiryReturnPreparation } from "../controllers/pharmacyExpiryReturns.ts";
 import { requirePharmacyStaff, requirePharmacyAction } from "../middleware/pharmacyGuard.ts";
 import { requireModule } from "../middleware/moduleGuard.ts";
 import { listPharmacyParties, listPharmacyPurchases, listPharmacyPurchaseProducts, readPharmacyParty, readPharmacyPurchase, writePharmacyParty, writePharmacyPurchase, postPurchase, receivePurchase, recoverPurchase, listPurchaseReceipts } from "../controllers/pharmacyPurchases.ts";
@@ -11,6 +14,9 @@ import { supplierCollaborationController as supplierController } from "../contro
 export default async function pharmacyPurchaseRoutes(app: FastifyInstance) {
   const view = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("viewPurchases")] };
   const manage = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("managePurchases")] };
+  app.get("/api/pharmacy/supplier-rates", { preHandler: [...view.preHandler, requirePharmacyAction("viewCost")] }, getSupplierRates);
+  app.post("/api/pharmacy/invoice-extractions", { ...manage, bodyLimit: 6 * 1024 * 1024, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, invoiceExtractionController(true));
+  app.get("/api/pharmacy/invoice-extractions/:key", manage, invoiceExtractionController());
   app.get("/api/pharmacy/purchase-orders/:id/collaboration", view, supplierController("supplierCollaboration"));
   app.post("/api/pharmacy/purchase-orders/:id/supplier-link", manage, supplierController("manageSupplierLink"));
   app.post("/api/pharmacy/purchase-orders/:id/supplier-email", { ...manage, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, supplierController("emailSupplierLink"));
@@ -49,6 +55,7 @@ export default async function pharmacyPurchaseRoutes(app: FastifyInstance) {
   app.get("/api/pharmacy/purchases/:id/operations/:kind/:key", view, recoverPurchase);
   app.get("/api/pharmacy/purchases/:id/return-source", view, readSupplierReturnSource);
   const returns = { preHandler: [...view.preHandler, requirePharmacyAction("processReturn")] };
+  app.get("/api/pharmacy/expiry-return-preparation", returns, getExpiryReturnPreparation);
   app.post("/api/pharmacy/purchases/:id/returns/quote", returns, previewSupplierReturn);
   app.post("/api/pharmacy/purchases/:id/returns", returns, postSupplierReturn);
   app.get("/api/pharmacy/purchase-return-operations/:key", view, recoverSupplierReturn);

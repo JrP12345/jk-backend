@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
@@ -63,7 +64,7 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
     const products = await Medicine.find({ _id: { $in: current.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session);
     for (const line of current.lines) {
       const unit = products.find(product => String(product._id) === String(line.medicineId))?.unitDefinition;
-      if (!unit || !line.unitSnapshot || (["version", "baseUnit", "packUnit", "unitsPerPack"] as const).some(field => unit[field] !== line.unitSnapshot![field])) throw new CommandError(409, "A source product or its units changed; review the draft");
+      if (!unit || !line.unitSnapshot || (["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => unit[field] !== line.unitSnapshot![field])) throw new CommandError(409, "A source product or its units changed; review the draft");
       if (supplier.gstRegistration === "unregistered" && line.gstRateBps !== 0) throw new CommandError(409, "Unregistered supplier cannot collect GST on this purchase");
     }
     const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "exclusive", taxMode: input.taxMode, roundOffPaise: input.roundOffPaise,
@@ -116,7 +117,7 @@ export async function receivePharmacyPurchase(req: FastifyRequest, id: string) {
       const costAfter = cumulativeCost(costTotal, billed + free, expected), costPaise = costAfter - state.costPaise;
       const lot = await receivePharmacyStockInTransaction(scope, key, stockInput(current, delivery, purchaseId, String(receiptId), costPaise), session,
         { purchaseSource: { purchaseId, purchaseLineId: source.lineId, receiptId: String(receiptId) }, hsnCode: source.hsnCode, gstRate: source.gstRateBps / 100,
-          unitSnapshot: { version: source.unitSnapshot!.version!, baseUnit: source.unitSnapshot!.baseUnit!, packUnit: source.unitSnapshot!.packUnit!, unitsPerPack: source.unitSnapshot!.unitsPerPack! } });
+          unitSnapshot: normalizeUnitDefinition(source.unitSnapshot, source.unitSnapshot!.version!) });
       state.billedBaseUnits = billed; state.freeBaseUnits = free; state.costPaise = costAfter;
       received.push({ ...delivery, medicineId: source.medicineId, batchId: lot.batchId, movementId: lot.movementId, costPaise });
     }

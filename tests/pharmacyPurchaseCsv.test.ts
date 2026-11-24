@@ -15,7 +15,7 @@ beforeAll(async () => { await app.ready(); await Promise.all(Object.values(mongo
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const headers = [...purchaseCsvFields];
 const mapping = Object.fromEntries(headers.map(field => [field, field]));
-const cells = { source: "001", packs: "2", looseUnits: "1", freePacks: "1", freeLooseUnits: "0", baseAmount: "123.45", discount: "0.01", gst: "18", hsn: "300490", sellingPrice: "10.00", mrp: "12.00" };
+const cells = { source: "001", outerPacks: "0", freeOuterPacks: "0", packs: "2", looseUnits: "1", freePacks: "1", freeLooseUnits: "0", baseAmount: "123.45", discount: "0.01", gst: "18", hsn: "300490", sellingPrice: "10.00", mrp: "12.00" };
 const csv = (overrides: Partial<typeof cells> = {}) => headers.join(",") + "\r\n" + headers.map(field => ({ ...cells, ...overrides })[field]).join(",");
 const post = (f: Fixture, kind: string, body: object) => app.inject({ method: "POST", url: `/api/pharmacy/purchase-csv/${kind}`, headers: f.headers, payload: { locationId: f.locationId, supplierId: f.party.id, ...body } });
 const body = (f: Fixture, overrides: object = {}) => ({ csv: csv(), mapping, priceBasis: "base_unit", matches: [{ sourceValue: "001", medicineId: f.medicine.id, expectedUnitVersion: 1 }], ...overrides });
@@ -69,7 +69,7 @@ describe("Purchase CSV preparation", () => {
   it("requires explicit mapping, distinct columns and at least one billed quantity column", async () => {
     const f = await fixture();
     const without = (...keys: string[]) => Object.fromEntries(Object.entries(mapping).filter(([key]) => !keys.includes(key)));
-    for (const bad of [without("gst"), without("packs", "looseUnits"), { ...mapping, looseUnits: "packs" }, { ...mapping, mrp: "not-a-header" }, { ...mapping, inferredSchedule: "source" }]) {
+    for (const bad of [without("gst"), without("outerPacks", "packs", "looseUnits"), { ...mapping, looseUnits: "packs" }, { ...mapping, mrp: "not-a-header" }, { ...mapping, inferredSchedule: "source" }]) {
       expect((await post(f, "preview", body(f, { mapping: bad }))).statusCode).toBe(400);
     }
     const reduced = without("packs", "freePacks", "freeLooseUnits", "discount", "mrp");

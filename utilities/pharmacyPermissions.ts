@@ -1,4 +1,5 @@
 export const PHARMACY_PERMISSION_CATALOG = [
+  ["PHARMACY_READ_PRESCRIPTION_FILES", "Read retained prescription file history"], ["PHARMACY_MANAGE_RECORDS", "Review prescription file retention and removal"],
   ["PHARMACY_VIEW_STOCK", "View pharmacy stock"], ["PHARMACY_MANAGE_CATALOG", "Manage pharmacy catalogue"],
   ["PHARMACY_RECEIVE_STOCK", "Receive pharmacy stock"], ["PHARMACY_ADJUST_STOCK", "Adjust pharmacy stock"],
   ["PHARMACY_VIEW_COST", "View pharmacy acquisition costs"], ["PHARMACY_VIEW_RX_QUEUE", "View prescription dispensing queue"],
@@ -9,9 +10,15 @@ export const PHARMACY_PERMISSION_CATALOG = [
   ["PHARMACY_CLOSE_TILL", "Close pharmacy till"], ["PHARMACY_VIEW_REPORTS", "View pharmacy reports"],
   ["PHARMACY_MOVE_TILL_CASH", "Record pharmacy drawer cash movements"],
   ["PHARMACY_TRANSFER", "Transfer pharmacy stock"],
+  ["PHARMACY_MANAGE_CUSTOMERS", "Create pharmacy retail customers"],
+  ["PHARMACY_VIEW_SALES", "Read pharmacy sales without selling"],
+  ["PHARMACY_VIEW_PURCHASES", "Read pharmacy purchases without purchasing"],
+  ["PHARMACY_VIEW_FINANCE", "Read pharmacy dues, returns and settlements"],
 ].map(([code, name]) => ({ code, name, category: "Pharmacy", description: name }));
 
 export const PHARMACY_ACTION_GRANTS = {
+  readFiles: ["PHARMACY_READ_PRESCRIPTION_FILES", "MANAGE_MEDICINES", "VIEW_EHR"],
+  manageRecords: ["PHARMACY_MANAGE_RECORDS", "MANAGE_ORGANIZATION"],
   viewStock: ["PHARMACY_VIEW_STOCK", "MANAGE_MEDICINES", "VIEW_EHR"],
   viewCost: ["PHARMACY_VIEW_COST", "MANAGE_MEDICINES"],
   manageCatalog: ["PHARMACY_MANAGE_CATALOG", "MANAGE_MEDICINES"],
@@ -26,16 +33,17 @@ export const PHARMACY_ACTION_GRANTS = {
   exportRegister: ["PHARMACY_EXPORT_REGISTER", "MANAGE_MEDICINES"],
   readMovements: ["PHARMACY_VIEW_REPORTS", "PHARMACY_ADJUST_STOCK", "PHARMACY_RECEIVE_STOCK", "MANAGE_MEDICINES"],
   manageSettings: ["PHARMACY_MANAGE_SETTINGS", "MANAGE_ORGANIZATION"],
-  viewPurchases: ["PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
+  viewPurchases: ["PHARMACY_VIEW_PURCHASES", "PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
   managePurchases: ["PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
-  viewSales: ["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT", "MANAGE_ORGANIZATION"],
+  viewSales: ["PHARMACY_VIEW_SALES", "PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT", "MANAGE_ORGANIZATION"],
+  manageCustomers: ["PHARMACY_MANAGE_CUSTOMERS", "MANAGE_ORGANIZATION"],
   sell: ["PHARMACY_SELL", "MANAGE_ORGANIZATION"],
   collect: ["PHARMACY_COLLECT_PAYMENT", "MANAGE_ORGANIZATION"],
   processReturn: ["PHARMACY_RETURN", "MANAGE_ORGANIZATION"],
   approveReturn: ["PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
-  viewReturns: ["PHARMACY_RETURN", "PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
+  viewReturns: ["PHARMACY_VIEW_FINANCE", "PHARMACY_RETURN", "PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
   settle: ["PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
-  viewSettlements: ["PHARMACY_APPROVE_REFUND", "PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
+  viewSettlements: ["PHARMACY_VIEW_FINANCE", "PHARMACY_APPROVE_REFUND", "PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
   openingBalances: ["MANAGE_ORGANIZATION"],
   viewTill: ["PHARMACY_CLOSE_TILL", "PHARMACY_MOVE_TILL_CASH", "PHARMACY_COLLECT_PAYMENT", "PHARMACY_APPROVE_REFUND", "PHARMACY_VIEW_REPORTS", "MANAGE_ORGANIZATION"],
   openTill: ["PHARMACY_CLOSE_TILL", "PHARMACY_COLLECT_PAYMENT", "PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
@@ -45,7 +53,7 @@ export const PHARMACY_ACTION_GRANTS = {
   transferStock: ["PHARMACY_TRANSFER", "MANAGE_ORGANIZATION"],
 } as const;
 export type PharmacyAction = keyof typeof PHARMACY_ACTION_GRANTS;
-export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "externalDispense", "managePurchases", "sell", "collect", "openingBalances"]);
+export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "externalDispense", "managePurchases", "sell", "collect", "openingBalances"]);
 export function pharmacyAllows(permissions: ReadonlySet<string>, action: PharmacyAction, root = false) {
   return root || PHARMACY_ACTION_GRANTS[action].some(code => permissions.has(code));
 }

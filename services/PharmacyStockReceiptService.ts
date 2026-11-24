@@ -14,6 +14,7 @@ import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { requireTrackedInventory } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry, normalizeStockReceipt, receiptQuantity, validateCapturedLot, type StockReceiptInput } from "../utilities/pharmacyLot.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
+import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 
 export interface StockReceiptAuthority { organizationId: string; locationId: string; actorId: string }
 const scopeKey = (authority: StockReceiptAuthority) => `pharmacy-stock-receipt:${authority.organizationId}:${authority.locationId}`;
@@ -72,7 +73,7 @@ export async function receivePharmacyOpeningGroup(authority: StockReceiptAuthori
   return results;
 }
 
-export async function receivePharmacyStockInTransaction(authority: StockReceiptAuthority, key: string, rawInput: StockReceiptInput, session: ClientSession | null, source?: { purchaseSource: PurchaseLotSource; hsnCode: string; gstRate: number; unitSnapshot: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number } }, openingGroupLineIds?: ReadonlySet<string>) {
+export async function receivePharmacyStockInTransaction(authority: StockReceiptAuthority, key: string, rawInput: StockReceiptInput, session: ClientSession | null, source?: { purchaseSource: PurchaseLotSource; hsnCode: string; gstRate: number; unitSnapshot: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number; outerPackUnit?: string; packsPerOuter?: number } }, openingGroupLineIds?: ReadonlySet<string>) {
   const input = normalizeStockReceipt(rawInput);
   if (input.locationId !== authority.locationId) throw new CommandError(404, "Receipt location differs from authority");
   await requireTrackedInventory(authority.locationId, session);
@@ -85,7 +86,7 @@ export async function receivePharmacyStockInTransaction(authority: StockReceiptA
   if (!medicine) throw new CommandError(404, "Medicine not found");
   const unit = medicine.unitDefinition;
   if (!unit) throw new CommandError(409, "Review and configure units on an empty product before using explicit stock receipts");
-  if (source && (["version", "baseUnit", "packUnit", "unitsPerPack"] as const).some(field => unit[field] !== source.unitSnapshot[field])) throw new CommandError(409, "Received product units differ from the posted purchase snapshot");
+  if (source && (["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => unit[field] !== source.unitSnapshot[field])) throw new CommandError(409, "Received product units differ from the posted purchase snapshot");
   const quantity = receiptQuantity(input, unit);
   if (!Number.isSafeInteger(medicine.stockQuantity) || medicine.stockQuantity < 0 || !Number.isSafeInteger(medicine.stockQuantity + quantity)) throw new CommandError(409, "Stock quantity needs inventory review");
   const revision = stockRevisionFilter(medicine.stockRevision ?? 0);
@@ -108,7 +109,7 @@ export async function receivePharmacyStockInTransaction(authority: StockReceiptA
   const batch = await createWithSession<InstanceType<typeof MedicineBatch>>(MedicineBatch, {
     organizationId: authority.organizationId, locationId: input.locationId, medicineId: input.medicineId,
     lotVersion: 1, receiptLineId: input.receiptLineId, receiptKind: input.kind, receivedAt, receivedQuantity: quantity,
-    unitSnapshot: { version: unit.version, baseUnit: unit.baseUnit, packUnit: unit.packUnit, unitsPerPack: unit.unitsPerPack },
+    unitSnapshot: normalizeUnitDefinition(unit, unit.version),
     costBasis: { totalPaise: input.purchaseTotalPaise, receivedBaseUnits: quantity, currency: "INR" },
     sellingPricePaise: input.sellingPricePaise, ...(input.mrpPaise !== undefined ? { mrpPaise: input.mrpPaise, mrp: input.mrpPaise / 100 } : {}),
     openingSourceReference: input.openingSourceReference, expirySnapshot: expiry,

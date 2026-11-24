@@ -1,4 +1,5 @@
 import { WorkerLoop } from "../utilities/workerLoop.ts";
+import { mayDeliverPharmacyReminder } from "./PharmacyCustomerReminderService.ts";
 import crypto from "node:crypto";
 import { OutboundMessage } from "../models/OutboundMessage.ts";
 import {
@@ -154,6 +155,7 @@ export class OutboundMessageDeliveryWorker {
       } else if (message.kind === "whatsapp_document" || message.kind === "whatsapp_freeform") {
         deliveryStatus = await this.dispatchDirectWhatsApp(message) || 'accepted';
       } else if (message.kind === "transactional_email") {
+        if (message.payload.pharmacyReminderId && !await mayDeliverPharmacyReminder(String(message.payload.pharmacyReminderId), String(message._id))) throw new PermanentDeliveryError("Pharmacy reminder consent or authority changed");
         const email = readEncryptedOutboundPayload<TransactionalEmailMessage>(message);
         if (email.communicationContext) await patientCommunicationPolicy(email.communicationContext, 'email', email.to);
         if (email.communicationContext) {

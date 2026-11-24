@@ -20,7 +20,7 @@ export function calendarDate(value: unknown) {
   return date;
 }
 export function partyInput(raw: unknown, editing: boolean) {
-  const body = object(raw, ["locationId", "locationIds", "name", "kinds", "address", "phone", "email", "gstRegistration", "gstin", "licence", "archived", "expectedRevision", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "locationIds", "name", "kinds", "address", "phone", "email", "gstRegistration", "gstin", "licence", "creditPolicy", "memberDiscountBps", "archived", "expectedRevision", "organizationId", "organization_id"]);
   for (const key of ["phone", "email", "gstin"]) if (body[key] !== undefined && typeof body[key] !== "string") return invalid(`Invalid ${key}`);
   if (editing && (body.locationIds === undefined || typeof body.archived !== "boolean")) return invalid("A party edit must preserve explicit branch visibility and archive status");
   if (!Array.isArray(body.kinds) || !body.kinds.length || body.kinds.length > 2 || new Set(body.kinds).size !== body.kinds.length || body.kinds.some((value: unknown) => !["supplier", "customer"].includes(value as string))) return invalid("Select supplier, customer or both");
@@ -30,6 +30,19 @@ export function partyInput(raw: unknown, editing: boolean) {
   let licence;
   if (body.licence !== undefined) { const value = object(body.licence, ["number", "validUntil"]); licence = { number: text(value.number, "supplier licence", 3, 80), ...(value.validUntil !== undefined ? { validUntil: calendarDate(value.validUntil) } : {}) }; }
   if (body.kinds.includes("supplier") && !licence) return invalid("Record the actual supplier licence number");
+  let creditPolicy: { limitPaise?: number; termsDays?: number; blockOverdue: boolean } | null | undefined;
+  if (body.memberDiscountBps !== undefined && !body.kinds.includes("customer")) return invalid("Member pricing applies only to customers");
+  const memberDiscountBps = body.memberDiscountBps === undefined ? undefined : whole(body.memberDiscountBps, "member discount basis points", 10000);
+  if (body.creditPolicy !== undefined) {
+    if (!body.kinds.includes("customer")) return invalid("Credit policy applies only to a customer");
+    if (body.creditPolicy === null) creditPolicy = null;
+    else { const policy = object(body.creditPolicy, ["limitPaise", "termsDays", "blockOverdue"]);
+      if (typeof policy.blockOverdue !== "boolean") return invalid("Choose whether overdue credit is blocked");
+      const termsDays = policy.termsDays === undefined ? undefined : whole(policy.termsDays, "credit terms", 365);
+      if (termsDays === 0 || policy.blockOverdue && termsDays === undefined) return invalid("Overdue rules require actual credit terms from 1 to 365 days");
+      creditPolicy = { ...(policy.limitPaise !== undefined ? { limitPaise: whole(policy.limitPaise, "credit limit") } : {}), ...(termsDays !== undefined ? { termsDays } : {}), blockOverdue: policy.blockOverdue };
+    }
+  }
   const locationId = identifier(body.locationId);
   const locationIds = body.locationIds === undefined ? [locationId] : body.locationIds;
   if (!Array.isArray(locationIds) || !locationIds.length || locationIds.length > 100) return invalid("Select 1 to 100 visible branches");
@@ -39,7 +52,7 @@ export function partyInput(raw: unknown, editing: boolean) {
   const phone = body.phone ? text(body.phone, "phone", 3, 30) : "", email = body.email ? text(body.email, "email", 3, 200) : "";
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return invalid("Invalid email");
   return { locationId, locationIds: locations, name: text(body.name, "party name", 2, 200), kinds: [...body.kinds].sort() as string[], address: text(body.address, "address", 3, 500), phone, email,
-    gstRegistration: body.gstRegistration as "registered" | "unregistered", ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), archived: body.archived ?? false,
+    gstRegistration: body.gstRegistration as "registered" | "unregistered", ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), ...(creditPolicy !== undefined ? { creditPolicy } : {}), ...(memberDiscountBps !== undefined ? { memberDiscountBps } : {}), archived: body.archived ?? false,
     ...(editing ? { expectedRevision: whole(body.expectedRevision, "party revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };
 }
 export function purchaseLineInput(rawLine: unknown) {

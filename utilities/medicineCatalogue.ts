@@ -19,6 +19,7 @@ export function assertMedicineBodyTypes(input: unknown) {
     if (!body.unitDefinition || typeof body.unitDefinition !== "object" || Array.isArray(body.unitDefinition)) throw new CommandError(400, "An explicit unit definition is required");
     const unit = body.unitDefinition as Record<string, unknown>;
     if (typeof unit.unitsPerPack !== "number") throw new CommandError(400, "Units per pack must be numeric");
+    if (unit.packsPerOuter !== undefined && typeof unit.packsPerOuter !== "number") throw new CommandError(400, "Packs per outer pack must be numeric");
   }
 }
 export function normalizeBarcodes(input: unknown): string[] {
@@ -33,10 +34,13 @@ export function toBaseUnits(packs: number, unitsPerPack: number) {
   return result;
 }
 export function normalizeUnitDefinition(input: unknown, version: number) {
-  const unit = input as { baseUnit?: string; packUnit?: string; unitsPerPack?: number } | null;
+  const unit = input as { baseUnit?: string; packUnit?: string; unitsPerPack?: number; outerPackUnit?: string; packsPerOuter?: number } | null;
   if (!unit || !MEDICINE_BASE_UNITS.includes(unit.baseUnit as typeof MEDICINE_BASE_UNITS[number]) || !MEDICINE_PACK_UNITS.includes(unit.packUnit as typeof MEDICINE_PACK_UNITS[number])) throw new CommandError(400, "Select an explicit base unit and pack unit");
+  if (!Number.isSafeInteger(version) || version < 1) throw new CommandError(400, "A positive unit revision is required");
   toBaseUnits(1, unit.unitsPerPack!);
-  return { version, baseUnit: unit.baseUnit as typeof MEDICINE_BASE_UNITS[number], packUnit: unit.packUnit as typeof MEDICINE_PACK_UNITS[number], unitsPerPack: unit.unitsPerPack! };
+  const outer = unit.outerPackUnit !== undefined || unit.packsPerOuter !== undefined;
+  if (outer && (!MEDICINE_PACK_UNITS.includes(unit.outerPackUnit as typeof MEDICINE_PACK_UNITS[number]) || unit.outerPackUnit === unit.packUnit || unit.outerPackUnit === unit.baseUnit || !Number.isSafeInteger(unit.packsPerOuter) || unit.packsPerOuter! < 2 || toBaseUnits(unit.packsPerOuter!, unit.unitsPerPack!) > 1_000_000)) throw new CommandError(400, "Record a distinct outer pack and an exact whole factor of at least two; at most 1,000,000 base units per outer pack");
+  return { version, baseUnit: unit.baseUnit as typeof MEDICINE_BASE_UNITS[number], packUnit: unit.packUnit as typeof MEDICINE_PACK_UNITS[number], unitsPerPack: unit.unitsPerPack!, ...(outer ? { outerPackUnit: unit.outerPackUnit as typeof MEDICINE_PACK_UNITS[number], packsPerOuter: unit.packsPerOuter! } : {}) };
 }
 export function catalogueFields(body: Record<string, unknown>) {
   const result: Record<string, unknown> = {};

@@ -1,3 +1,7 @@
+import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { resolveStaffLocationGrant } from "./LocationAccessService.ts";
+import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import type { FastifyRequest } from "fastify";
 import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
@@ -70,4 +74,33 @@ export async function readOfflineSaleControlStatus(req: FastifyRequest, location
   return { authorityId, manifestDigest: manifest.sha256, checkedAt: now.toISOString(), controlsUpdatedAt: branch?.pharmacySaleControlUpdatedAt?.toISOString() || null,
     continueIssuance: Boolean(branch?.pharmacyOfflineOwner === authorityId && authority.state === "held" && authority.checkoutActivatedAt && authority.validUntil > now &&
       (!branch.pharmacySaleControlUpdatedAt || branch.pharmacySaleControlUpdatedAt <= preparedAt)) };
+}
+
+/** Read-only recall trace. Candidate matching never applies a hold or rewrites stock. */
+export async function readRecallImpact(req: FastifyRequest, id: string) {
+  const query = object(req.query, ["locationId", "cursor", "supplyCursor", "batchId", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
+  if (req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Recall impact requires organization-owner authority");
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
+  return withTransaction(async session => {
+    requireStockTransaction(session);
+    const product = await Medicine.findOne({ _id: identifier(id), locationId: scope.locationId }).select("name globalProductId barcodes").session(session).lean();
+    if (!product) throw new CommandError(404, "Product not found at this branch");
+    const sourceLot = query.batchId ? await MedicineBatch.findOne({ _id: identifier(query.batchId), medicineId: product._id, organizationId: scope.organizationId, locationId: scope.locationId }).select("batchNumber").session(session).lean() : null;
+    if (query.batchId && !sourceLot) throw new CommandError(404, "Reviewed source batch not found");
+    const branches = await Location.find({ organizationId: scope.organizationId, isActive: { $ne: false }, ...(grant ? { _id: { $in: grant } } : {}) }).select("name").limit(101).session(session).lean();
+    if (branches.length > 100) throw new CommandError(409, "Recall impact exceeds 100 accessible active branches; review a smaller branch scope");
+    const identity = [{ _id: product._id }, ...(product.globalProductId ? [{ globalProductId: product.globalProductId }] : []), ...(product.barcodes?.length ? [{ barcodes: { $in: product.barcodes } }] : [])];
+    const candidates = await Medicine.find({ locationId: { $in: branches.map(row => row._id) }, $or: identity, ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select("name locationId globalProductId stockQuantity deletedAt saleControl").sort({ _id: 1 }).limit(26).maxTimeMS(3000).session(session).lean();
+    const page = candidates.slice(0, 25), ids = page.map(row => row._id);
+    const lots = await MedicineBatch.find({ medicineId: { $in: ids }, organizationId: scope.organizationId, locationId: { $in: branches.map(row => row._id) }, ...(sourceLot ? { batchNumber: sourceLot.batchNumber } : {}) }).select("medicineId locationId batchNumber quantity status saleControl").limit(2001).maxTimeMS(3000).session(session).lean();
+    if (lots.length > 2000 || lots.some(lot => !Number.isSafeInteger(lot.quantity) || lot.quantity < 0)) throw new CommandError(409, "Recall stock exceeds its safe read budget or needs reconciliation");
+    const canTraceBills = await pharmacyRequestAllows(req, "viewSales");
+    const supplies = canTraceBills ? await PharmacyDispense.find({ organizationId: scope.organizationId, locationId: { $in: branches.map(row => row._id) }, kind: "pharmacy", lines: { $elemMatch: { medicineId: { $in: ids }, ...(sourceLot ? { $or: [{ "batches.batchNumber": sourceLot.batchNumber }, { "pricingAllocations.batchNumber": sourceLot.batchNumber }] } : {}) } }, ...(query.supplyCursor ? { _id: { $gt: identifier(query.supplyCursor) } } : {}) }).select("invoiceId locationId inventoryMode lines.medicineId lines.quantity lines.batches lines.pricingAllocations createdAt").sort({ _id: 1 }).limit(26).maxTimeMS(3000).session(session).lean() : [];
+    return { medicineId: id, locationId: scope.locationId, batchNumber: sourceLot?.batchNumber || null, canTraceBills,
+      coverage: "This candidate page covers accessible active branches and retained retail supplies. Barcode candidates need manual identity review. Unlinked local products, inactive branches and clinical supplies require separate review. Counts are physical; holds do not dispose stock.",
+      products: page.map(row => { const matched = lots.filter(lot => String(lot.medicineId) === String(row._id) && String(lot.locationId) === String(row.locationId)); const units = matched.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n); if (units > BigInt(Number.MAX_SAFE_INTEGER)) throw new CommandError(409, "Recall quantity exceeds safe precision"); return { medicineId: String(row._id), locationId: String(row.locationId), branch: branches.find(b => String(b._id) === String(row.locationId))!.name, name: row.name, match: String(row._id) === id ? "selected" : product.globalProductId && String(row.globalProductId) === String(product.globalProductId) ? "catalogue identity" : "barcode candidate: verify identity", physicalUnits: Number(units), archived: Boolean(row.deletedAt), blocked: row.saleControl?.blocked === true, batchCount: matched.length }; }),
+      nextCursor: candidates.length > 25 ? String(page.at(-1)!._id) : null,
+      supplies: supplies.slice(0, 25).map(row => ({ id: String(row._id), invoiceId: String(row.invoiceId), locationId: String(row.locationId), suppliedAt: row.createdAt, lines: row.lines.filter(line => ids.some(id => String(id) === String(line.medicineId))).flatMap(line => sourceLot ? (row.inventoryMode === "billing_only" ? line.pricingAllocations : line.batches).filter(lot => lot.batchNumber === sourceLot.batchNumber).map(lot => ({ medicineId: String(line.medicineId), quantity: lot.quantity, batchNumber: lot.batchNumber })) : [{ medicineId: String(line.medicineId), quantity: line.quantity, batchNumber: null }]) })),
+      nextSupplyCursor: supplies.length > 25 ? String(supplies[24]._id) : null };
+  }, { readConcern: { level: "snapshot" } });
 }

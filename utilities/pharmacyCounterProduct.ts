@@ -4,7 +4,7 @@ export const COUNTER_PRODUCT_FIELDS = "name genericName strength manufacturer ra
 type Product = { _id: unknown; name: string; genericName: string; strength?: string | null; manufacturer?: string | null; rackLocation?: string | null; barcodes?: string[] | null;
   stockQuantity: number; price: number; scheduleType?: string | null; dispensingRevision?: number | null;
   saleControl?: { blocked?: boolean | null; reason?: string | null } | null;
-  unitDefinition?: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number } | null;
+  unitDefinition?: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number; outerPackUnit?: string | null; packsPerOuter?: number | null } | null;
   dispensingReview?: { scheduleType?: string | null; confirmedAt?: Date | null; confirmedBy?: unknown; reviewReference?: string | null } | null };
 /** Same anonymous, sale-preparation projection for lookup and offline catalogue pages. */
 export function counterProduct(row: Product) {

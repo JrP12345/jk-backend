@@ -10,7 +10,8 @@ const schema = new Schema({
   creditedPaise: { ...whole, default: 0 },
   cashTenderedPaise: whole, cashChangePaise: whole,
   status: { type: String, enum: ["paid", "partially_paid"], required: true },
-  evidenceMode: { type: String, enum: ["staff_confirmed_manual"], required: true },
+  evidenceMode: { type: String, enum: ["staff_confirmed_manual", "provider_verified"], required: true },
+  providerEvidence: { type: new Schema({ intentId: { type: Schema.Types.ObjectId, required: true }, paymentId: { type: String, required: true }, capturedAt: { type: Date, required: true } }, { _id: false }), default: undefined },
   entries: { type: [new Schema({ componentId: { type: String, required: true }, amountPaise: { ...whole, min: 1 },
     paymentMethod: { type: String, enum: ["cash", "upi", "card"], required: true }, referenceNumber: String,
   }, { _id: false })], required: true },
@@ -18,6 +19,7 @@ const schema = new Schema({
 schema.index({ organizationId: 1, locationId: 1, operationKey: 1 }, { unique: true });
 schema.index({ organizationId: 1, locationId: 1, invoiceId: 1, _id: 1 });
 schema.pre("validate", function () {
+  if ((this.evidenceMode === "provider_verified") !== Boolean(this.providerEvidence) || this.providerEvidence && (this.entries.length !== 1 || this.entries[0].paymentMethod === "cash" || this.entries[0].referenceNumber !== this.providerEvidence.paymentId || !/^pay_[a-zA-Z0-9]+$/.test(this.providerEvidence.paymentId))) throw new Error("Provider receipt evidence does not match the payment");
   const amount = this.entries.reduce((sum, entry) => sum + BigInt(entry.amountPaise), 0n);
   const cash = this.entries.filter(entry => entry.paymentMethod === "cash").reduce((sum, entry) => sum + BigInt(entry.amountPaise), 0n);
   if (!this.entries.length || this.entries.length > 10 || new Set(this.entries.map(entry => entry.componentId)).size !== this.entries.length ||

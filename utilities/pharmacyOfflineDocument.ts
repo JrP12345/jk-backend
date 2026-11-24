@@ -4,7 +4,7 @@ export interface OfflineDocumentIssuer {
   legalName: string; address: string; stateCode: string; gstin?: string; registration: string; drugLicenceNumbers: string[]; authorisedSignatory: string;
 }
 export interface OfflineDocumentProduct {
-  id: string; name: string; unitDefinition: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number };
+  id: string; name: string; unitDefinition: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number; outerPackUnit?: string; packsPerOuter?: number };
   hsnSacCode: string; unitCode: string; gstRateBps: number; taxTreatment: string;
 }
 export interface OfflineDocumentLot {
@@ -57,6 +57,7 @@ export function buildOfflinePharmacyDocument(input: OfflineDocumentInput) {
     const product = line?.product, unit = product?.unitDefinition;
     if (!line || !/^[a-zA-Z0-9_-]{8,100}$/.test(line.lineId) || ids.has(line.lineId) || !product || !id(product.id) || products.has(product.id) || !detail(product.name, 200) ||
         !unit || !whole(unit.version, 1) || !detail(unit.baseUnit, 40) || !detail(unit.packUnit, 40) || !whole(unit.unitsPerPack, 1) || unit.unitsPerPack > 1000000 ||
+        (unit.outerPackUnit !== undefined || unit.packsPerOuter !== undefined) && (!detail(unit.outerPackUnit, 40) || unit.outerPackUnit === unit.packUnit || unit.outerPackUnit === unit.baseUnit || !whole(unit.packsPerOuter, 2) || unit.packsPerOuter * unit.unitsPerPack > 1000000) ||
         !/^\d{4}(\d{2})?(\d{2})?$/.test(product.hsnSacCode) || !/^[A-Z]{3}$/.test(product.unitCode) || !whole(product.gstRateBps) || product.gstRateBps > 10000 ||
         issuer.registration !== "regular" && product.gstRateBps !== 0 || !["taxable", "exempt", "nil_rated"].includes(product.taxTreatment) ||
         !Array.isArray(line.allocations) || !line.allocations.length || line.allocations.length > 100 || !whole(line.discountPaise)) return reject();

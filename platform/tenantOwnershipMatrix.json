@@ -2,6 +2,36 @@
   "version": "1.0.0",
   "description": "Model classification for the advisory tenant-scoping scanner; runtime authorization is enforced in handlers and repositories.",
   "models": {
+    "PharmacyFileCustody": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
+    "PharmacyPrescriptionAttachment": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
+    "PharmacyExternalPrescription": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
+    "PharmacyPurchase": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
+    "PharmacyPurchaseReceipt": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
+    "PharmacyPurchaseReturn": {
+      "classification": "tenant",
+      "ownershipField": "organizationId",
+      "locationField": "locationId"
+    },
     "PharmacyPurchaseOrder": {
       "classification": "tenant",
       "ownershipField": "organizationId",

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { PharmacyPickup, type StoredPharmacyPickup } from "../models/PharmacyPickup.ts";
 import { Medicine } from "../models/Medicine.ts";
@@ -26,9 +27,24 @@ function ticketToken(raw: unknown) { if (typeof raw !== "string" || !/^[a-f0-9]{
 function pickupView(row: StoredPharmacyPickup) {
   return { id: String(row._id), locationId: String(row.locationId), reference: row.reference, status: ["requested", "ready"].includes(row.status) && row.expiresAt <= new Date() ? "expired" : row.status, revision: row.revision,
     createdAt: row.createdAt.toISOString(), expiresAt: row.expiresAt.toISOString(), readyAt: row.readyAt?.toISOString(), collectedAt: row.collectedAt?.toISOString(), invoiceNumber: row.invoiceNumber,
-    items: row.items.map(item => ({ medicineId: String(item.medicineId), name: item.name, strength: item.strength || "", baseUnit: item.baseUnit, quantity: item.quantity })) };
+    items: row.items.map(item => ({ medicineId: String(item.medicineId), name: item.name, strength: item.strength || "", baseUnit: item.baseUnit, unitVersion: item.unitVersion, quantity: item.quantity })) };
 }
 const staffView = (row: StoredPharmacyPickup) => ({ ...pickupView(row), invoiceId: row.invoiceId ? String(row.invoiceId) : undefined, customerName: decryptField(row.customerNameCiphertext), phone: decryptField(row.phoneCiphertext) });
+
+/** Part of the counter transaction: preparation never records an imaginary payment. */
+export async function pickupForCounter(scope: { organizationId: string; locationId: string }, reference: { id: string; revision: number }, lines: Array<{ medicineId: string; quantity: number; expectedUnitVersion: number }>) {
+  const row = await PharmacyPickup.findOne({ _id: reference.id, organizationId: scope.organizationId, locationId: scope.locationId, status: "requested", revision: reference.revision, expiresAt: { $gt: new Date() }, invoiceId: { $exists: false } }).select("+customerNameCiphertext +phoneCiphertext");
+  if (!row || row.items.length !== lines.length || row.items.some(item => !lines.some(line => line.medicineId === String(item.medicineId) && line.quantity === item.quantity && line.expectedUnitVersion === item.unitVersion))) throw new CommandError(409, "Pickup changed, expired or its requested products/quantities differ. Reload the original parcel request.");
+  return row;
+}
+export async function linkCounterPickup(scope: { organizationId: string; locationId: string; actorId: string }, row: Awaited<ReturnType<typeof pickupForCounter>>, invoiceId: mongoose.Types.ObjectId, invoiceNumber: string, session: mongoose.ClientSession | null) {
+  requireStockTransaction(session);
+  const changed = await PharmacyPickup.updateOne({ _id: row._id, organizationId: scope.organizationId, locationId: scope.locationId, status: "requested", revision: row.revision, expiresAt: { $gt: new Date() }, invoiceId: { $exists: false } },
+    { $set: { status: "ready", invoiceId, invoiceNumber, preparedBy: scope.actorId, readyAt: new Date() }, $inc: { revision: 1 } }, { session });
+  if (changed.modifiedCount !== 1) throw new CommandError(409, "Pickup changed during billing. No bill or stock change was committed.");
+  await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, category: "ADMIN", action: "PHARMACY_PICKUP_READY", targetModel: "PharmacyPickup", targetId: row._id, details: { invoiceId, revision: row.revision + 1 } }, session);
+  return { id: String(row._id), reference: row.reference, status: "ready" as const };
+}
 
 export async function requestPublicPickup(req: FastifyRequest) {
   const body = object(req.body, ["name", "phone", "items", "ticketSecret"]), key = requestKey(req), token = ticketToken(body.ticketSecret);

@@ -34,7 +34,7 @@ function productFacts(medicine: any) {
   const unit = normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition.version);
   return { name: normalized(medicine.name), genericName: normalized(medicine.genericName), manufacturer: normalized(medicine.manufacturer), strength: normalized(medicine.strength),
     category: medicine.category, scheduleType: medicine.scheduleType, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
-    unit: { version: unit.version, baseUnit: unit.baseUnit, packUnit: unit.packUnit, unitsPerPack: unit.unitsPerPack } };
+    unit: normalizeUnitDefinition(unit, unit.version) };
 }
 function lotFacts(lot: any) {
   return { batchNumber: lot.batchNumber, expiryDate: new Date(lot.expiryDate).toISOString(),

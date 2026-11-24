@@ -5,7 +5,7 @@ import mongoose, { Schema } from "mongoose";
 const formatSchema = new Schema({
   _id: { type: String, required: true, match: /^[a-f\d]{64}$/ },
   organizationId: { type: Schema.Types.ObjectId, required: true }, locationId: { type: Schema.Types.ObjectId, required: true }, supplierId: { type: Schema.Types.ObjectId, required: true },
-  formatKey: { type: String, required: true }, mapping: { type: Map, of: String, required: true }, priceBasis: { type: String, enum: ["base_unit", "pack"], required: true },
+  formatKey: { type: String, required: true }, mapping: { type: Map, of: String, required: true }, priceBasis: { type: String, enum: ["base_unit", "pack", "outer_pack"], required: true },
   revision: { type: Number, required: true, min: 1, validate: Number.isSafeInteger }, lastSaveHash: { type: String, required: true },
   createdBy: { type: Schema.Types.ObjectId, required: true }, updatedBy: { type: Schema.Types.ObjectId, required: true },
 }, { timestamps: true });

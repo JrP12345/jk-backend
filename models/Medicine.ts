@@ -31,7 +31,8 @@ const MedicineSchema = new Schema({
   barcodes: { type: [String], default: undefined },
   unitDefinition: { type: new Schema({ version: { type: Number, min: 1, required: true, validate: Number.isSafeInteger },
     baseUnit: { type: String, enum: MEDICINE_BASE_UNITS, required: true }, packUnit: { type: String, enum: MEDICINE_PACK_UNITS, required: true },
-    unitsPerPack: { type: Number, min: 1, max: 1_000_000, required: true, validate: Number.isSafeInteger } }, { _id: false }), default: undefined },
+    unitsPerPack: { type: Number, min: 1, max: 1_000_000, required: true, validate: Number.isSafeInteger },
+    outerPackUnit: { type: String, enum: MEDICINE_PACK_UNITS }, packsPerOuter: { type: Number, min: 2, max: 1_000_000, validate: Number.isSafeInteger } }, { _id: false }), default: undefined },
   category: {
     type: String,
     enum: ["tablet", "capsule", "syrup", "injection", "ointment", "drops", "inhaler", "other"],

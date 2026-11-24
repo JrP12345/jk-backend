@@ -3,7 +3,7 @@ import { Invoice } from "../models/Invoice.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
 import { issuePharmacySale, recoverPharmacySale } from "../services/PharmacySaleService.ts";
 import { purchaseScope } from "../services/PharmacyPurchaseDraftService.ts";
-import { object, identifier } from "../schemas/pharmacyPurchases.ts";
+import { object, identifier, calendarDate } from "../schemas/pharmacyPurchases.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { PharmacyInventoryError } from "../utilities/pharmacyInventory.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
@@ -16,6 +16,7 @@ import { COUNTER_PRODUCT_FIELDS, counterProduct } from "../utilities/pharmacyCou
 import { counterInvoiceDocument } from "../utilities/pharmacyInvoiceDocument.ts";
 import { PharmacySaveTimings } from "../services/PharmacySaveTimings.ts";
 import { medicineSearchFilter, customerSearchFilter } from "../utilities/pharmacySearch.ts";
+import { getLocationTimezone, locationDayRange } from "../utilities/locationTime.ts";
 
 function failure(reply: FastifyReply, error: unknown) {
   if (error instanceof CommandError || error instanceof PharmacyInventoryError) return reply.code(error.statusCode).send(errorResponse(error.message, error instanceof CommandError ? error.details : undefined));
@@ -39,12 +40,14 @@ export async function postCounterQuote(req: FastifyRequest, reply: FastifyReply)
 export async function searchCounterProducts(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   try {
-    const query = object(req.query, ["locationId", "search", "barcode", "cursor", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
+    const query = object(req.query, ["locationId", "search", "barcode", "medicineIds", "cursor", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     if (query.search !== undefined && query.barcode !== undefined) throw new CommandError(400, "Use either an exact barcode or product search");
+    const medicineIds = query.medicineIds === undefined ? undefined : text(query.medicineIds, "product IDs", 24, 650).split(",").map(identifier);
+    if (medicineIds && (medicineIds.length > 25 || new Set(medicineIds).size !== medicineIds.length || query.search !== undefined || query.barcode !== undefined || query.cursor !== undefined)) throw new CommandError(400, "Select up to 25 distinct products without other search filters");
     const barcode = query.barcode === undefined ? undefined : text(query.barcode, "barcode", 1, 100);
     const search = query.search === undefined ? "" : text(query.search, "product search", 0, 100);
     const rows = await Medicine.find({ locationId: scope.locationId, deletedAt: null,
-      ...(barcode ? { barcodes: barcode } : medicineSearchFilter(search)),
+      ...(medicineIds ? { _id: { $in: medicineIds } } : barcode ? { barcodes: barcode } : medicineSearchFilter(search)),
       ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select(COUNTER_PRODUCT_FIELDS).sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
     const page = rows.slice(0, 25);
     return reply.send(successResponse({ items: page.map(counterProduct), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
@@ -56,9 +59,9 @@ export async function searchCounterCustomers(req: FastifyRequest, reply: Fastify
     const query = object(req.query, ["locationId", "search", "cursor", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     const search = query.search === undefined ? "" : text(query.search, "customer search", 0, 100);
     const rows = await PharmacyParty.find({ organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer", archived: false, gstin: { $exists: false },
-      ...customerSearchFilter(search), ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select("name address phone revision").sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
+      ...customerSearchFilter(search), ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select("name address phone revision memberDiscountBps").sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
     const page = rows.slice(0, 25);
-    return reply.send(successResponse({ items: page.map(row => ({ id: String(row._id), name: row.name, address: row.address, phone: row.phone, revision: row.revision })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
+    return reply.send(successResponse({ items: page.map(row => ({ id: String(row._id), name: row.name, address: row.address, phone: row.phone, revision: row.revision, ...(row.memberDiscountBps !== undefined ? { memberDiscountBps: row.memberDiscountBps } : {}) })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
   } catch (error) { return searchFailure(reply, error, "Customer"); }
 }
 export async function getCounterOperation(req: FastifyRequest, reply: FastifyReply) {
@@ -84,20 +87,26 @@ export async function getCounterInvoice(req: FastifyRequest, reply: FastifyReply
 export async function listCounterInvoices(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   try {
-    const query = object(req.query, ["locationId", "cursor", "customerId", "search", "status", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
+    const query = object(req.query, ["locationId", "cursor", "customerId", "search", "status", "startDate", "endDate", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     const customerId = query.customerId === undefined ? undefined : identifier(query.customerId);
     const search = query.search === undefined ? "" : text(query.search, "sale search", 0, 100);
     const status = query.status === undefined ? "all" : text(query.status, "sale status", 1, 20);
     if (!["all", "paid", "unpaid"].includes(status)) throw new CommandError(400, "Invalid sale payment filter");
+    if ((query.startDate === undefined) !== (query.endDate === undefined)) throw new CommandError(400, "Choose both sale dates");
+    const startDate = query.startDate === undefined ? undefined : calendarDate(query.startDate);
+    const endDate = query.endDate === undefined ? undefined : calendarDate(query.endDate);
+    if (startDate && endDate && startDate > endDate) throw new CommandError(400, "Sale start date must be on or before its end date");
+    const period = startDate && endDate ? { startDate, endDate, timezone: await getLocationTimezone(scope.locationId) } : undefined;
     const pattern = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (customerId && !await PharmacyParty.exists({ _id: customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer" })) throw new CommandError(404, "Customer not found at this branch");
     const rows = await Invoice.find({ kind: "pharmacy", organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null,
       ...(customerId ? { "customerSnapshot.partyId": customerId } : {}),
+      ...(period ? { issuedAt: { $gte: locationDayRange(period.startDate, period.timezone).start, $lte: locationDayRange(period.endDate, period.timezone).end } } : {}),
       ...(search ? { $or: [{ invoiceNumber: { $regex: pattern, $options: "i" } }, { "customerSnapshot.name": { $regex: pattern, $options: "i" } }] } : {}),
       ...(status === "paid" ? { status: "paid" } : status === "unpaid" ? { status: { $in: ["unpaid", "partially_paid"] } } : {}),
       ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {})
     }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion").sort({ _id: -1 }).limit(26).maxTimeMS(3000).lean();
     const page = rows.slice(0, 25);
-    return reply.send(successResponse({ ...(customerId ? { customerId, locationId: scope.locationId } : {}), items: page.map(({ _id, ...fields }: any) => ({ ...fields, id: String(_id) })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
+    return reply.send(successResponse({ ...(customerId ? { customerId, locationId: scope.locationId } : {}), ...(period ? { period } : {}), items: page.map(({ _id, ...fields }: any) => ({ ...fields, id: String(_id) })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
   } catch (error) { return searchFailure(reply, error, "Sale"); }
 }

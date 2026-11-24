@@ -1,3 +1,5 @@
+import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { invoiceBalancePaise } from "./InvoicePaymentService.ts";
 import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { Invoice } from "../models/Invoice.ts";
@@ -24,6 +26,7 @@ import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { counterInvoiceDocument } from "../utilities/pharmacyInvoiceDocument.ts";
 import { authorizeExternalSale, completeExternalSupply } from "./PharmacyExternalPrescriptionService.ts";
 import { PharmacySaveTimings } from "./PharmacySaveTimings.ts";
+import { pickupForCounter, linkCounterPickup } from "./PharmacyPickupService.ts";
 
 const operationScope = (organizationId: string, locationId: string) => `pharmacy-sale:${organizationId}:${locationId}`;
 export async function recoverPharmacySale(req: FastifyRequest, locationId: unknown, key: string) {
@@ -55,13 +58,31 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
   const command = await timings.measure("command", () => executeRecordedCommand(operationScope(scope.organizationId, scope.locationId), key, { actorId: scope.actorId, ...input }, () => withTransaction(async session => {
     requireStockTransaction(session);
     const external = input.externalPrescription ? await authorizeExternalSale(req, scope, input.externalPrescription, input.lines, true) : undefined;
+    const pickup = input.pickup ? await pickupForCounter(scope, input.pickup, input.lines) : undefined;
     const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
     if (input.confirmationMode !== "current_total" && issuer.revision !== input.expectedProfileRevision) throw new CommandError(409, "Issuer profile changed; refresh the sale before issuing");
+    let creditDueAt: Date | undefined;
+    const newCredit = input.expectedTotalPaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0);
+    const ownerOverride = Boolean(input.creditOverrideReference);
+    if (ownerOverride && req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may override customer credit policy");
     let customer: { anonymous: boolean; partyId?: mongoose.Types.ObjectId; revision?: number; name?: string; address?: string; phone?: string } = { anonymous: true };
+    if (pickup) customer = { anonymous: true, name: decryptField(pickup.customerNameCiphertext), phone: decryptField(pickup.phoneCiphertext) };
     if (input.customerId) {
       const party = await PharmacyParty.findOneAndUpdate({ _id: input.customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer", archived: false, revision: input.expectedCustomerRevision }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false });
       if (!party) throw new CommandError(409, "Customer changed or is unavailable at this branch");
       if (party.gstin) throw new CommandError(409, "Business GST invoicing requires a separately reviewed B2B workflow");
+      if (newCredit > 0 && party.creditPolicy) {
+        const policy = party.creditPolicy, now = new Date();
+        if (policy.termsDays) creditDueAt = new Date(now.getTime() + policy.termsDays * 86400000);
+        if (policy.limitPaise != null || policy.blockOverdue) {
+          // The customer write above serializes competing new credit across all of this customer's branches.
+          const invoices = await Invoice.find({ organizationId: scope.organizationId, kind: "pharmacy", "customerSnapshot.partyId": party._id, deletedAt: null, status: { $in: ["unpaid", "partially_paid"] } }).select("kind currency totalAmount amountPaid balanceDue creditedPaise refundedPaise payments.amount payments.operationKey creditDueAt").limit(2001).maxTimeMS(3000).session(session).lean();
+          if (invoices.length > 2000 || invoices.reduce((sum, invoice) => sum + invoice.payments.length, 0) > 5000) throw new CommandError(409, "Customer credit history exceeds its safe review budget; settle or review outstanding invoices");
+          let outstanding = 0n, overdue = false;
+          for (const invoice of invoices) { if (invoice.currency !== "INR") throw new CommandError(409, "Customer credit currency needs review"); const balance = invoiceBalancePaise(invoice, true).balancePaise; outstanding += BigInt(balance); if (balance > 0 && invoice.creditDueAt && invoice.creditDueAt <= now) overdue = true; }
+          if (!ownerOverride && (policy.limitPaise != null && outstanding + BigInt(newCredit) > BigInt(policy.limitPaise) || policy.blockOverdue && overdue)) throw new CommandError(409, "Customer credit limit or overdue policy blocks this unpaid balance. Collect payment or ask the owner to review the exception.", { code: "CUSTOMER_CREDIT_POLICY" });
+        }
+      }
       customer = { anonymous: false, partyId: party._id, revision: party.revision, name: party.name, address: party.address, phone: party.phone || undefined };
     }
     const prepared = await timings.measure("prepare", () => prepareCounterSale(input, scope, issuer, session, input.confirmationMode !== "current_total", external, true));
@@ -89,7 +110,7 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     const taxDocument = { ...await pharmacyDocumentSnapshot(issuer, { name: customer.name || external?.document.patientName || "Walk-in customer", address: customer.address || external?.document.patientAddress || "", state: issuer.stateCode }, scope.actorId, issuedAt, lines), version: 2, pricingPolicy: PHARMACY_CALCULATION_POLICY };
     // Retain the existing boundary for identified recipient evidence at high invoice values.
     if (totals.payablePaise >= 5_000_000 && (!customer.name || !customer.address) && !external) throw new CommandError(409, "Record actual recipient name/address before this high-value counter invoice");
-    const invoice = await createWithSession<InstanceType<typeof Invoice>>(Invoice, { _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation,
+    const invoice = await createWithSession<InstanceType<typeof Invoice>>(Invoice, { _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation, creditAtIssuePaise: totals.payablePaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0), ...(creditDueAt ? { creditDueAt } : {}),
       organizationId: scope.organizationId, locationId: scope.locationId, currency: "INR", documentVersion: 2, issuedAt, ...numbering, taxDocument,
       items: lines.map(line => ({ pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, calculationLineId: line.calculationLineId, description: line.description,
         quantity: line.quantity, amount: line.amount, totalItemAmount: line.lineAmount, hsnSacCode: line.hsnSacCode, gstRate: line.gstRate, unitCode: line.unitCode, taxTreatment: line.taxTreatment,
@@ -104,12 +125,13 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
       ...(external ? { externalPrescriptionId: external.row._id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}) }, session);
     if (external) await completeExternalSupply(external, scope, invoiceId, numbering.invoiceNumber, dispenseId, issuedAt, input.lines);
     finishDocuments();
+    const preparedPickup = pickup ? await linkCounterPickup(scope, pickup, invoiceId, numbering.invoiceNumber, session) : undefined;
     // One commit for an explicitly confirmed counter payment and its stock/bill changes.
     // Failures (including a closed drawer) roll back the entire new sale.
-    const collection = input.payment ? await timings.measure("payment", () => recordPharmacyCollection(scope, String(invoiceId), input.payment!, key, session, true, invoice)) : undefined;
-    await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: "PHARMACY_COUNTER_INVOICE_ISSUED", category: "BILLING", targetModel: "Invoice", targetId: invoiceId, details: { dispenseId, invoiceNumber: numbering.invoiceNumber, totalPaise: totals.payablePaise, paymentCollected: Boolean(collection) } }, session);
+    const collection = input.payment ? await timings.measure("payment", () => recordPharmacyCollection(scope, String(invoiceId), input.payment!, key, session, customer.anonymous, invoice)) : undefined;
+    await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: "PHARMACY_COUNTER_INVOICE_ISSUED", category: "BILLING", targetModel: "Invoice", targetId: invoiceId, details: { dispenseId, invoiceNumber: numbering.invoiceNumber, totalPaise: totals.payablePaise, paymentCollected: Boolean(collection), ...(input.creditOverrideReference ? { creditOverrideReference: input.creditOverrideReference, approvedBy: scope.actorId } : {}) } }, session);
     await pinActivePharmacyLocation(scope.locationId, session);
-    const data = { invoiceId: String(invoiceId), dispenseId: String(dispenseId), invoiceNumber: numbering.invoiceNumber, totalPaise: totals.payablePaise, status: collection || totals.payablePaise === 0 ? "paid" : "unpaid", requestKey: key, ...(collection ? { collection } : {}), ...(input.includeDocument ? { document: counterInvoiceDocument(invoice.toObject(), { lines }) } : {}) };
+    const data = { invoiceId: String(invoiceId), dispenseId: String(dispenseId), invoiceNumber: numbering.invoiceNumber, totalPaise: totals.payablePaise, status: collection?.status || (totals.payablePaise === 0 ? "paid" : "unpaid"), requestKey: key, ...(preparedPickup ? { pickup: preparedPickup } : {}), ...(collection ? { collection } : {}), ...(input.includeDocument ? { document: counterInvoiceDocument(invoice.toObject(), { lines }) } : {}) };
     const saved = await OperationReceipt.updateOne({ scope: operationScope(scope.organizationId, scope.locationId), key }, { $set: { responseCiphertext: JSON.stringify({ version: 1, actorId: scope.actorId, data }) } }).session(session);
     if (saved.matchedCount !== 1) throw new CommandError(409, "Sale reservation changed; keep the same reference");
     committed = data;

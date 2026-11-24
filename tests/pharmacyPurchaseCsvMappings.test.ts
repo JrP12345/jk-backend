@@ -20,7 +20,7 @@ afterEach(() => vi.restoreAllMocks());
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const mapping = Object.fromEntries(purchaseCsvFields.map(field => [field, field]));
 const source = (code = "001", reversed = false, extra = false) => {
-  const values = { source: code, packs: "1", looseUnits: "0", freePacks: "0", freeLooseUnits: "0", baseAmount: "100.00", discount: "0", gst: "0", hsn: "300490", sellingPrice: "10.00", mrp: "12.00", alternate: code };
+  const values = { source: code, outerPacks: "0", freeOuterPacks: "0", packs: "1", looseUnits: "0", freePacks: "0", freeLooseUnits: "0", baseAmount: "100.00", discount: "0", gst: "0", hsn: "300490", sellingPrice: "10.00", mrp: "12.00", alternate: code };
   const fields = [...purchaseCsvFields, ...(extra ? ["alternate" as const] : [])];
   if (reversed) fields.reverse();
   return fields.join(",") + "\n" + fields.map(field => values[field]).join(",");
