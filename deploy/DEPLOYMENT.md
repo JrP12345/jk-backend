@@ -141,6 +141,15 @@ Edit `.env` and fill in the values:
 
 ## 6. Deployment Commands
 
+For `dev.ekavyu.com`, set `WEBAUTHN_ORIGIN=https://dev.ekavyu.com` and
+`WEBAUTHN_RP_ID=dev.ekavyu.com`, and include `https://dev.ekavyu.com` in
+`CORS_ALLOWED_ORIGINS`. Passkey ceremonies use the request's explicitly approved
+origin. An old hosting RP ID is never sent to an unrelated approved app domain.
+Configure a parent RP ID explicitly when sharing credentials between approved
+subdomains. Challenges are bound to their origin and RP ID. Credentials enrolled
+on the old Vercel domain must be enrolled again on this domain after password
+sign-in. Redeploy the backend after updating its environment.
+
 ### Build Container Images
 From `/opt/ekavyu`:
 

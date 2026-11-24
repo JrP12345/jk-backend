@@ -8,23 +8,17 @@ import {
 import { Passkey } from "../models/Passkey.ts";
 import { PasskeyChallenge } from "../models/PasskeyChallenge.ts";
 import { User } from "../models/User.ts";
-import { getFrontendBaseUrl } from "../utilities/config.ts";
+import { passkeyRelyingParty } from "../utilities/passkeyOrigin.ts";
 import { successResponse, errorResponse } from "../utilities/helpers.ts";
 import { completeVerifiedLogin } from "./auth.ts";
 import { AUTH_COOKIE_SCOPE } from "../utilities/types.ts";
 
 const cookieName = "ekavyu_passkey_challenge";
 const hash = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
-function relyingParty() {
-  const origin = new URL(process.env.WEBAUTHN_ORIGIN || getFrontendBaseUrl());
-  if (origin.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(origin.hostname)) {
-    throw new Error("Passkeys require an HTTPS application URL");
-  }
-  return { origin: origin.origin, rpID: process.env.WEBAUTHN_RP_ID || origin.hostname };
-}
-async function storeChallenge(reply: FastifyReply, challenge: string, kind: string, req?: FastifyRequest) {
+const relyingParty = (req: FastifyRequest) => passkeyRelyingParty(req.headers.origin);
+async function storeChallenge(reply: FastifyReply, challenge: string, kind: string, req: FastifyRequest) {
   const token = crypto.randomBytes(32).toString("base64url");
-  await PasskeyChallenge.create({ tokenHash: hash(token), challenge, kind,
+  await PasskeyChallenge.create({ tokenHash: hash(token), challenge, kind, ...relyingParty(req),
     userId: req?.user?.id, sessionId: req?.user?.sessionId,
     expiresAt: new Date(Date.now() + 5 * 60_000) });
   reply.setCookie(cookieName, token, { ...AUTH_COOKIE_SCOPE, httpOnly: true, maxAge: 300 });
@@ -33,7 +27,7 @@ async function consumeChallenge(req: FastifyRequest, reply: FastifyReply, kind: 
   const token = req.cookies?.[cookieName];
   reply.clearCookie(cookieName, AUTH_COOKIE_SCOPE);
   if (!token) throw new Error("Passkey request expired. Please try again.");
-  const challenge = await PasskeyChallenge.findOneAndDelete({ tokenHash: hash(token), kind, expiresAt: { $gt: new Date() },
+  const challenge = await PasskeyChallenge.findOneAndDelete({ tokenHash: hash(token), kind, ...relyingParty(req), expiresAt: { $gt: new Date() },
     ...(kind === "registration" ? { userId: req.user?.id, sessionId: req.user?.sessionId } : {}) });
   if (!challenge) throw new Error("Passkey request expired or already used");
   return challenge.challenge as string;
@@ -54,7 +48,7 @@ export async function registrationOptions(req: FastifyRequest, reply: FastifyRep
     if (!user) return reply.code(403).send(errorResponse("Account is unavailable"));
     const keys = await Passkey.find({ userId: user._id }).lean();
     if (keys.length >= 10) return reply.code(400).send(errorResponse("Remove an existing passkey before adding another"));
-    const { rpID } = relyingParty();
+    const { rpID } = relyingParty(req);
     const options = await generateRegistrationOptions({ rpName: "Ekavyu Healthcare", rpID,
       userID: new TextEncoder().encode(user.id), userName: user.email || user.phone || user.id, userDisplayName: user.name,
       attestationType: "none", excludeCredentials: keys.map((key: any) => ({ id: key.credentialId, transports: key.transports })),
@@ -68,7 +62,7 @@ export async function registrationVerify(req: FastifyRequest, reply: FastifyRepl
   try {
     const { response, name } = req.body as { response: RegistrationResponseJSON; name?: string };
     const challenge = await consumeChallenge(req, reply, "registration");
-    const { origin, rpID } = relyingParty();
+    const { origin, rpID } = relyingParty(req);
     const verification = await verifyRegistrationResponse({ response, expectedChallenge: challenge, expectedOrigin: origin, expectedRPID: rpID, requireUserVerification: true });
     if (!verification.verified) throw new Error("Verification failed");
     const { credential, credentialBackedUp } = verification.registrationInfo;
@@ -78,11 +72,11 @@ export async function registrationVerify(req: FastifyRequest, reply: FastifyRepl
     return reply.send(successResponse(null, "Passkey added"));
   } catch { return reply.code(400).send(errorResponse("Passkey registration failed. Please try again.")); }
 }
-export async function authenticationOptions(_req: FastifyRequest, reply: FastifyReply) {
+export async function authenticationOptions(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const { rpID } = relyingParty();
+    const { rpID } = relyingParty(req);
     const options = await generateAuthenticationOptions({ rpID, userVerification: "required" });
-    await storeChallenge(reply, options.challenge, "authentication");
+    await storeChallenge(reply, options.challenge, "authentication", req);
     return reply.send(successResponse(options));
   } catch { return reply.code(400).send(errorResponse("Passkeys are unavailable. Check the application URL configuration.")); }
 }
@@ -93,7 +87,7 @@ export async function authenticationVerify(req: FastifyRequest, reply: FastifyRe
     const key = await Passkey.findOne({ credentialId: response?.id });
     if (!key) throw new Error("Unknown passkey");
     if (response.response.userHandle && response.response.userHandle !== Buffer.from(key.userId.toString()).toString("base64url")) throw new Error("Passkey account mismatch");
-    const { origin, rpID } = relyingParty();
+    const { origin, rpID } = relyingParty(req);
     const verification = await verifyAuthenticationResponse({ response, expectedChallenge: challenge, expectedOrigin: origin, expectedRPID: rpID,
       requireUserVerification: true, credential: { id: key.credentialId, publicKey: new Uint8Array(key.publicKey), counter: key.counter, transports: key.transports as AuthenticatorTransport[] } });
     if (!verification.verified) throw new Error("Verification failed");

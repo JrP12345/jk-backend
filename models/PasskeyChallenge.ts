@@ -3,6 +3,8 @@ import mongoose, { Schema } from "mongoose";
 const schema = new Schema({
   tokenHash: { type: String, required: true, unique: true },
   challenge: { type: String, required: true },
+  origin: { type: String },
+  rpID: { type: String },
   // Reuse the durable, expiring authentication challenge store for workspace selection.
   kind: { type: String, enum: ["registration", "authentication", "workspace"], required: true },
   authVersion: { type: Number },
