@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { Invoice } from "../models/Invoice.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
-import { requirePharmacyDispenseIndexes } from "./PharmacyDispenseIndexes.ts";
+import { requireReadyPharmacyDispenseIndexes } from "./PharmacyDispenseIndexes.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
@@ -51,7 +51,10 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
   });
   // Current development schema scopes prescription uniqueness to clinical supplies.
   await timings.measure("readiness", async () => {
-    if (!await OperationReceipt.exists({ scope: operationScope(scope.organizationId, scope.locationId), key })) await requirePharmacyDispenseIndexes();
+    try { await requireReadyPharmacyDispenseIndexes(); } catch (failure) {
+      // A committed same-key replay remains readable when schema readiness fails.
+      if (!await OperationReceipt.exists({ scope: operationScope(scope.organizationId, scope.locationId), key })) throw failure;
+    }
   });
   let committed: Record<string, unknown> | undefined;
   let finishFinalization: (() => void) | undefined;
@@ -101,7 +104,9 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
       const result = await dispenseMedicineFEFO(String(line.medicineId), scope.locationId, line.quantity, session, { dispensedBy: scope.actorId,
         ...(external ? { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedAt: issuedAt, externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}) }, prepared.stockPreparations.get(line.calculationLineId));
       if (JSON.stringify(result.dispensedBatches) !== JSON.stringify(line.batches)) throw new CommandError(409, "Eligible lots changed; refresh the sale");
-    } });
+    }
+      await prepared.commitStockBatches?.();
+    });
     if (calculation.totals.payablePaise !== input.expectedTotalPaise) throw new CommandError(409, "Calculated total differs from the confirmed sale; refresh before issuing");
     const lines = captured.map(line => { const priced = calculation.lines.find(row => row.lineId === line.calculationLineId)!;
       return { ...line, baseAmountPaise: priced.baseAmountPaise, cgstPaise: priced.cgstPaise, sgstPaise: priced.sgstPaise, grossAmountPaise: priced.grossAmountPaise, amount: priced.baseAmountPaise / line.quantity / 100, lineAmount: priced.grossAmountPaise / 100 }; });
@@ -110,7 +115,7 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     const taxDocument = { ...await pharmacyDocumentSnapshot(issuer, { name: customer.name || external?.document.patientName || "Walk-in customer", address: customer.address || external?.document.patientAddress || "", state: issuer.stateCode }, scope.actorId, issuedAt, lines), version: 2, pricingPolicy: PHARMACY_CALCULATION_POLICY };
     // Retain the existing boundary for identified recipient evidence at high invoice values.
     if (totals.payablePaise >= 5_000_000 && (!customer.name || !customer.address) && !external) throw new CommandError(409, "Record actual recipient name/address before this high-value counter invoice");
-    const invoice = await createWithSession<InstanceType<typeof Invoice>>(Invoice, { _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation, creditAtIssuePaise: totals.payablePaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0), ...(creditDueAt ? { creditDueAt } : {}),
+    const invoice = new Invoice({ _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation, creditAtIssuePaise: totals.payablePaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0), ...(creditDueAt ? { creditDueAt } : {}),
       organizationId: scope.organizationId, locationId: scope.locationId, currency: "INR", documentVersion: 2, issuedAt, ...numbering, taxDocument,
       items: lines.map(line => ({ pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, calculationLineId: line.calculationLineId, description: line.description,
         quantity: line.quantity, amount: line.amount, totalItemAmount: line.lineAmount, hsnSacCode: line.hsnSacCode, gstRate: line.gstRate, unitCode: line.unitCode, taxTreatment: line.taxTreatment,
@@ -120,7 +125,8 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
       cgstTotal: totals.cgstPaise / 100, sgstTotal: totals.sgstPaise / 100, igstTotal: 0, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100,
       totalAmount: totals.payablePaise / 100, status: totals.payablePaise === 0 ? "paid" : "unpaid", amountPaid: 0, balanceDue: totals.payablePaise / 100,
       invoiceType: "B2C", supplierGstin: issuer.gstin, placeOfSupply: issuer.stateCode, isInterstate: false,
-    }, session);
+    });
+    if (!input.payment) await invoice.save({ session });
     await createWithSession(PharmacyDispense, { _id: dispenseId, kind: "pharmacy", inventoryMode: prepared.inventoryMode, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, actorId: scope.actorId, operationKey: key, prescriptionIds: [], lines,
       ...(external ? { externalPrescriptionId: external.row._id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}) }, session);
     if (external) await completeExternalSupply(external, scope, invoiceId, numbering.invoiceNumber, dispenseId, issuedAt, input.lines);

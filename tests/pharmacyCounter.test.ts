@@ -78,7 +78,7 @@ describe("Trusted keyboard counter quote and bounded lookup", () => {
     const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), checked = await quote(f), saleKey = crypto.randomUUID();
     const saleReads = vi.spyOn(OperationReceipt, "findOne");
     let saved;
-    try { saved = await issue(f, checked.json().data.issueInput, saleKey); expect(saved.statusCode, saved.body).toBe(201); expect(saleReads).toHaveBeenCalledTimes(2); }
+    try { saved = await issue(f, checked.json().data.issueInput, saleKey); expect(saved.statusCode, saved.body).toBe(201); expect(saleReads).toHaveBeenCalledTimes(1); }
     finally { saleReads.mockRestore(); }
     const sale = saved!.json().data, paymentKey = crypto.randomUUID();
     const payload = { locationId: f.locationId, expectedPaymentRevision: 0, expectedBalancePaise: 2000, manualConfirmed: true, cashTenderedPaise: 2500, entries: [{ componentId: crypto.randomUUID(), amountPaise: 2000, paymentMethod: "cash" }] };

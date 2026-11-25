@@ -1,3 +1,6 @@
+import { refreshPharmacyDispenseIndexes } from "../services/PharmacyDispenseIndexes.ts";
+import { verifyAuditChainIntegrity } from "../services/AuditTrailService.ts";
+import { additionalRetailProduct } from "./helpers/pharmacyRetailProduct.ts";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { beforeAll, expect, it, vi } from "vitest";
@@ -161,4 +164,91 @@ it("keeps the recorded customer's revision for current-total credit and rejects 
   expect((await save(f, credit)).statusCode).toBe(409);
   const saved = await save(f, { ...credit, expectedCustomerRevision: 0 }); expect(saved.statusCode, saved.body).toBe(201);
   expect(saved.json().data).toMatchObject({ status: "unpaid", document: { customerSnapshot: { partyId: party.id, name: party.name }, balanceDue: 20 } });
+});
+
+it("commits a multi-product paid bill once with one shared lot read and preserves replay", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), second = await additionalRetailProduct(f), input = currentInput(f), key = crypto.randomUUID();
+  input.lines.push({ ...input.lines[0], lineId: crypto.randomUUID(), medicineId: second.id });
+  input.expectedTotalPaise = 4000; input.payment.expectedBalancePaise = 4000; input.payment.cashTenderedPaise = 4500; input.payment.entries[0].amountPaise = 4000;
+  const find = vi.spyOn(MedicineBatch, "find");
+  let saved;
+  try { saved = await save(f, input, key); expect(saved.statusCode, saved.body).toBe(201); expect(find).toHaveBeenCalledTimes(1); }
+  finally { find.mockRestore(); }
+  expect(saved.json().data).toMatchObject({ status: "paid", totalPaise: 4000, document: { totalAmount: 40, amountPaid: 40, balanceDue: 0 } });
+  expect((await save(f, input, key)).json().data).toEqual({ ...saved.json().data, replayed: true });
+  expect((await Medicine.findById(f.medicine.id))!.stockQuantity).toBe(8);
+  expect((await Medicine.findById(second.id))!.stockQuantity).toBe(8);
+  expect(await InvoiceCollectionReceipt.countDocuments({ organizationId: f.organizationId })).toBe(1);
+});
+
+it("rolls back every product and payment when one product in the shared read is corrupt", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), second = await additionalRetailProduct(f), input = currentInput(f);
+  input.lines.push({ ...input.lines[0], lineId: crypto.randomUUID(), medicineId: second.id });
+  input.expectedTotalPaise = 4000; input.payment.expectedBalancePaise = 4000; input.payment.cashTenderedPaise = 4500; input.payment.entries[0].amountPaise = 4000;
+  await MedicineBatch.collection.updateOne({ medicineId: second._id }, { $set: { quantity: 9 } });
+  const rejected = await save(f, input); expect(rejected.statusCode, rejected.body).toBe(409);
+  await emptySale(f);
+  expect((await Medicine.findById(second.id))!.stockQuantity).toBe(10);
+});
+
+it("does not oversell either product when multi-product paid bills compete", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), second = await additionalRetailProduct(f);
+  const build = () => {
+    const input = currentInput(f, 8);
+    input.lines.push({ ...input.lines[0], lineId: crypto.randomUUID(), medicineId: second.id });
+    input.expectedTotalPaise = 16000; input.payment.expectedBalancePaise = 16000; input.payment.cashTenderedPaise = 16000; input.payment.entries[0].amountPaise = 16000;
+    return input;
+  };
+  const outcomes = await Promise.all([save(f, build()), save(f, build())]);
+  expect(outcomes.map(row => row.statusCode).sort()).toEqual([201, 409]);
+  for (const id of [f.medicine.id, second.id]) {
+    expect((await Medicine.findById(id))!.stockQuantity).toBe(2);
+    expect((await MedicineBatch.findOne({ medicineId: id }))!.quantity).toBe(2);
+  }
+  expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(1);
+  expect(await InvoiceCollectionReceipt.countDocuments({ organizationId: f.organizationId })).toBe(1);
+});
+
+it("writes a final paid invoice once and batches lot changes while retaining chained audits", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), second = await additionalRetailProduct(f), input = currentInput(f);
+  input.lines.push({ ...input.lines[0], lineId: crypto.randomUUID(), medicineId: second.id });
+  input.expectedTotalPaise = 4000; input.payment.expectedBalancePaise = 4000; input.payment.cashTenderedPaise = 4500; input.payment.entries[0].amountPaise = 4000;
+  await refreshPharmacyDispenseIndexes();
+  const insert = vi.spyOn(Invoice.collection, "insertOne"), update = vi.spyOn(Invoice.collection, "updateOne"), lots = vi.spyOn(MedicineBatch, "bulkWrite"), indexes = vi.spyOn(PharmacyDispense.collection, "listIndexes");
+  try {
+    const saved = await save(f, input); expect(saved.statusCode, saved.body).toBe(201);
+    expect(insert).toHaveBeenCalledTimes(1); expect(update).not.toHaveBeenCalled(); expect(lots).toHaveBeenCalledTimes(1); expect(indexes).not.toHaveBeenCalled();
+    expect(saved.json().data.document).toMatchObject({ status: "paid", amountPaid: 40, balanceDue: 0, paymentRevision: 1 });
+  } finally { insert.mockRestore(); update.mockRestore(); lots.mockRestore(); indexes.mockRestore(); }
+  const savedLots = await MedicineBatch.find({ medicineId: { $in: [f.medicine.id, second.id] } });
+  for (const lot of savedLots) expect(await AuditLog.countDocuments({ organizationId: f.organizationId, action: "MEDICINEBATCH_SAVE", targetId: lot._id })).toBeGreaterThan(0);
+  expect((await verifyAuditChainIntegrity(f.organizationId)).intact).toBe(true);
+});
+
+it("rolls back batched lots and aggregate stock if their mandatory save audit fails", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), second = await additionalRetailProduct(f), input = currentInput(f), key = crypto.randomUUID();
+  input.lines.push({ ...input.lines[0], lineId: crypto.randomUUID(), medicineId: second.id });
+  input.expectedTotalPaise = 4000; input.payment.expectedBalancePaise = 4000; input.payment.cashTenderedPaise = 4500; input.payment.entries[0].amountPaise = 4000;
+  const create = AuditLog.create.bind(AuditLog), audit = vi.spyOn(AuditLog, "create").mockImplementation((...args: any[]) => {
+    const doc = Array.isArray(args[0]) ? args[0][0] : args[0];
+    return doc?.action === "MEDICINEBATCH_SAVE" ? Promise.reject(Error("Synthetic lot audit failure")) as any : (create as any)(...args);
+  });
+  try { expect((await save(f, input, key)).statusCode).toBe(500); } finally { audit.mockRestore(); }
+  await emptySale(f);
+  expect((await Medicine.findById(second.id))!.stockQuantity).toBe(10);
+  expect((await MedicineBatch.findOne({ medicineId: second.id }))!.quantity).toBe(10);
+  expect((await save(f, input, key)).statusCode).toBe(201);
+  expect((await verifyAuditChainIntegrity(f.organizationId)).intact).toBe(true);
+});
+
+it("blocks new bills on failed schema readiness but still recovers a committed same-key sale", async () => {
+  const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]), input = currentInput(f), key = crypto.randomUUID();
+  const first = await save(f, input, key); expect(first.statusCode, first.body).toBe(201);
+  const indexes = vi.spyOn(PharmacyDispense.collection, "listIndexes").mockReturnValue({ toArray: async () => [] } as never);
+  try {
+    await expect(refreshPharmacyDispenseIndexes()).rejects.toThrow(/source indexes/);
+    expect((await save(f, input)).statusCode).toBe(503);
+    const replay = await save(f, input, key); expect(replay.statusCode, replay.body).toBe(201); expect(replay.json().data.replayed).toBe(true);
+    expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(1);
+  } finally { indexes.mockRestore(); await refreshPharmacyDispenseIndexes(); }
 });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { MongoClient } from "mongodb";
 import crypto from "node:crypto";
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -81,6 +82,18 @@ try {
   assert.match(invalidRedis.output(), /Production Redis must use a remote hostname/);
   assert.doesNotMatch(invalidRedis.output(), /Connected to MongoDB|Server listening|Application bootstrap completed/);
   console.log("PASS: a production Redis placeholder fails before database connection or bootstrap instead of leaving readiness at 503.");
+  // Production gates traffic on prepared source indexes, without creating them.
+  const unprepared = launch(env); processes.push(unprepared);
+  assert.equal((await waitForExit(unprepared, 45000)).code, 1);
+  assert.match(unprepared.output(), /Fatal error during startup \/ bootstrap/);
+  assert.match(unprepared.output(), /"statusCode":503/);
+  assert.doesNotMatch(unprepared.output(), /Default system roles verified|Application bootstrap completed/);
+  console.log("PASS: unprepared pharmacy source indexes prevent production bootstrap.");
+  const fixtureDb = new MongoClient(env.MONGODB_URI);
+  try {
+    await fixtureDb.connect();
+    await fixtureDb.db().collection("pharmacydispenses").createIndex({ fulfillmentClaims: 1 }, { unique: true, partialFilterExpression: { kind: "clinical" } });
+  } finally { await fixtureDb.close(); }
   const api = launch(env, true);
   processes.push(api);
   const origin = `http://127.0.0.1:${port}`;

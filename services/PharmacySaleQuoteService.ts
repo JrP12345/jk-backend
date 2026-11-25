@@ -8,7 +8,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { CommandError, commandHash } from "./CommandReceiptService.ts";
 import { loadPharmacyIssuer, pricePharmacySupply } from "./PharmacyDocumentService.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
-import { prepareCounterStock, type CounterStockPreparation } from "./PharmacyInventoryService.ts";
+import { createCounterStockPreparer, type CounterStockPreparation } from "./PharmacyInventoryService.ts";
 import { createCapturedLotValidator } from "../utilities/pharmacyLot.ts";
 import { toPaise } from "../utilities/pharmacyTax.ts";
 import { withTransaction } from "../utilities/transaction.ts";
@@ -20,7 +20,7 @@ import { pickupForCounter } from "./PharmacyPickupService.ts";
 import { assertSaleAllowed } from "../utilities/pharmacySaleControl.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
-type Scope = { organizationId: string; locationId: string };
+type Scope = { organizationId: string; locationId: string; actorId: string };
 type SupplyAllocation = { batchId?: string; batchNumber: string; expiryDate: Date; quantity: number; unitPrice: number; hsnCode: string; gstRate?: number; mrpPaise: number; expiryPrecision: string; expiryValue: string };
 /** Read-only preparation used by both the provisional quote and committed issue. */
 export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer: any, session: mongoose.ClientSession | null, enforceVersions: boolean, external?: Awaited<ReturnType<typeof authorizeExternalSale>>, retainStock = false) {
@@ -31,6 +31,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
   const validateLot = createCapturedLotValidator();
   const medicines = await Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session);
   const byId = new Map(medicines.map(medicine => [String(medicine._id), medicine]));
+  const prepareStock = billingOnly ? null : await createCounterStockPreparer(medicines, scope, session, retainStock, validateLot, retainStock, retainStock ? { actorId: scope.actorId, organizationId: scope.organizationId } : undefined);
   for (const line of input.lines) {
     const medicine = byId.get(line.medicineId);
     if (medicine) assertSaleAllowed(medicine);
@@ -53,7 +54,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
       allocations = [{ batchNumber: supply.batchNumber, expiryDate: expiry.cutoff, quantity: line.quantity, unitPrice: medicine.price, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
         mrpPaise: supply.mrpPaise, expiryPrecision: expiry.precision, expiryValue: expiry.value }];
     } else {
-      const { selected, preparation } = await prepareCounterStock(medicine, scope, line.quantity, session, retainStock, validateLot);
+      const { selected, preparation } = await prepareStock!(medicine, line.quantity);
       if (preparation) stockPreparations.set(line.lineId, preparation);
       if (selected.some(({ batch }) => batch.mrpPaise === undefined || batch.sellingPricePaise! > batch.mrpPaise)) throw new CommandError(409, "Counter issue requires reviewed unit prices and MRP");
       allocations = selected.map(({ batch, quantity }) => ({ batchId: String(batch._id), batchNumber: batch.batchNumber, expiryDate: batch.expiryDate, quantity, unitPrice: batch.sellingPrice, hsnCode: batch.hsnCode || "", gstRate: batch.gstRate,
@@ -71,7 +72,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     lines: captured.map(line => ({ lineId: line.calculationLineId, quantity: line.quantity, unitPrice: { numeratorPaise: line.grossAmountPaise, denominatorUnits: line.quantity }, lineDiscountPaise: line.discountPaise, gstRateBps: Math.round(line.gstRate * 100) })) });
   const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode: branch.mode, pickup: input.pickup || null, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
     lines: captured.map(line => ({ ...line, medicineId: String(line.medicineId), pricingAllocations: line.pricingAllocations.map((lot: any) => ({ ...lot, expiryDate: lot.expiryDate.toISOString() })) })), calculation });
-  return { captured, calculation, versions, quoteHash, stockPreparations, inventoryMode: branch.mode };
+  return { captured, calculation, versions, quoteHash, stockPreparations, commitStockBatches: prepareStock?.commitBatches, inventoryMode: branch.mode };
 }
 export async function quoteCounterSale(req: FastifyRequest) {
   const input = pharmacyQuoteInput(req.body), scope = await purchaseScope(req, input.locationId);

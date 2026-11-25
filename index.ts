@@ -4,6 +4,8 @@ import { getServerPort } from "./utilities/serverPort.ts";
 import { registerStartupTrafficGuard } from "./utilities/startupTraffic.ts";
 
 import "./db.ts";
+import { refreshPharmacyDispenseIndexes } from "./services/PharmacyDispenseIndexes.ts";
+import { PharmacyDispense } from "./models/PharmacyDispense.ts";
 import mongoose from "mongoose";
 import { closeRealtimeTransports } from "./notifications/websocket.ts";
 import { requestContextStore } from "./utilities/context.ts";
@@ -396,9 +398,17 @@ const livenessHandler = async (_request: FastifyRequest, reply: FastifyReply) =>
   });
 };
 
+// Health probes recheck schema readiness off the checkout path. A failed check
+// also invalidates the cached gate used by new supplies; committed replays survive.
 let lastReadinessState = "";
 const readinessHandler = async (_request: FastifyRequest, reply: FastifyReply) => {
   const report = await checkApiReadiness();
+  if (report.ready) {
+    try { await refreshPharmacyDispenseIndexes(); } catch {
+      report.ready = false; report.statusCode = 503; report.data.status = "unhealthy";
+      report.data.database = { ready: false, status: "pharmacy_indexes_unready", error: "Prepare current pharmacy source indexes before issuing new supplies" };
+    }
+  }
   const state = {
     status: report.data.status,
     database: report.data.database.status,
@@ -431,6 +441,10 @@ async function startServer(port = getServerPort()) {
   acceptingTraffic = false;
   const address = await app.listen({ port, host: "0.0.0.0" });
   try {
+    // Validate prepared source indexes before serving new business. This is read-
+    // only in production; automatic development indexes finish before inspection.
+    await PharmacyDispense.init();
+    await refreshPharmacyDispenseIndexes();
     // 1. Current role bootstrap
     await seedDefaultRoles();
     app.log.info("✓ Default system roles verified / seeded.");
