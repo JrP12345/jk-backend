@@ -12,7 +12,7 @@ import { pharmacySaleControlController } from "../controllers/pharmacySaleContro
 import { getCounterOverview } from "../controllers/pharmacyCounterOverview.ts";
 import { stockReconciliationController } from "../controllers/pharmacyStockReconciliation.ts";
 import { externalPrescriptionController } from "../controllers/pharmacyExternalPrescriptions.ts";
-import { getPickupQueue, resolvePickupTicket, updatePickup, getStorefront, updateStorefront } from "../controllers/pharmacyStorefront.ts";
+import { getPickupQueue, resolvePickupTicket, getStaffPickupAttachment, updatePickup, getStorefront, updateStorefront } from "../controllers/pharmacyStorefront.ts";
 import { authenticate, checkPermission } from "../middleware/auth.ts";
 import { requireModule } from "../middleware/moduleGuard.ts";
 import { requirePharmacyStaff, requirePharmacyAction } from "../middleware/pharmacyGuard.ts";
@@ -20,6 +20,7 @@ import { getPharmacyCapabilities, getPharmacySettings, savePharmacySettings, get
 import { pharmacySettingsSchema } from "../schemas/pharmacySettings.ts";
 import pharmacyPurchaseRoutes from "./pharmacyPurchases.ts";
 import { postCounterInvoice, getCounterOperation, getCounterInvoice, listCounterInvoices, postCounterQuote, searchCounterProducts, searchCounterCustomers } from "../controllers/pharmacySales.ts";
+import { assignPharmacyBarcodes, quickCreateCounterProduct } from "../controllers/pharmacyBarcodes.ts";
 import { getCounterCataloguePage } from "../controllers/pharmacyCatalogue.ts";
 import { postPharmacyCollection, payPharmacyInvoice, getPharmacyCollectionOperation, listPharmacyCollections } from "../controllers/pharmacyCollections.ts";
 import { postPharmacyStockReceipt, getPharmacyStockReceipt } from "../controllers/pharmacyStockReceipts.ts";
@@ -126,6 +127,7 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.put("/api/pharmacy/locations/:locationId/storefront", settings, updateStorefront);
   app.get("/api/pharmacy/pickups", action("viewSales"), getPickupQueue);
   app.post("/api/pharmacy/pickups/scan", action("viewSales"), resolvePickupTicket);
+  app.get("/api/pharmacy/pickups/:id/attachments/:attachmentId", action("viewSales"), getStaffPickupAttachment);
   app.post("/api/pharmacy/pickups/:id/transition", action("viewSales"), updatePickup);
   const transfers = action("transferStock");
   const { pharmacyTransferController } = await import("../controllers/pharmacyTransfers.ts");
@@ -152,7 +154,9 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.get("/api/pharmacy/till-operations/:key", action("viewTill"), getCashierDrawerOperation());
   app.post("/api/pharmacy/sales", action("sell"), postCounterInvoice);
   app.post("/api/pharmacy/sales/quote", action("sell"), postCounterQuote);
+  app.post("/api/pharmacy/sales/quick-product", action("manageCatalog"), quickCreateCounterProduct);
   app.get("/api/pharmacy/sales/products", action("sell"), searchCounterProducts);
+  app.post("/api/pharmacy/barcodes/assign", action("manageCatalog"), assignPharmacyBarcodes);
   app.get("/api/pharmacy/sales/catalogue", action("sell"), getCounterCataloguePage);
   app.get("/api/pharmacy/sales/overview", action("viewSales"), getCounterOverview);
   app.get("/api/pharmacy/sales/customers", action("sell"), searchCounterCustomers);

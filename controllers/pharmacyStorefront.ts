@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { publicMedicinePage, readStorefrontSettings, saveStorefrontSettings } from "../services/PharmacyStorefrontService.ts";
-import { requestPublicPickup, readPublicPickup, pickupPage, scanPickup, transitionPickup } from "../services/PharmacyPickupService.ts";
+import { requestPublicPickup, readPublicPickup, readPublicPickupAttachment, pickupPage, scanPickup, readStaffPickupAttachment, transitionPickup } from "../services/PharmacyPickupService.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
 
@@ -16,11 +16,28 @@ function endpoint(work: (req: FastifyRequest) => Promise<unknown>, status = 200)
     }
   };
 }
+function streamAttachment(work: (req: FastifyRequest) => Promise<{ bytes: Buffer; contentType: string; name: string; download: boolean }>) {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "private, no-store").header("Referrer-Policy", "no-referrer").header("X-Content-Type-Options", "nosniff");
+    try {
+      const { bytes, contentType, name, download } = await work(req);
+      const safeName = name.replace(/["\\\r\n;]/g, "_").slice(0, 120) || "attachment";
+      reply.header("Content-Type", contentType).header("Content-Disposition", `${download ? "attachment" : "inline"}; filename="${safeName}"`);
+      return reply.code(200).send(bytes);
+    } catch (failure) {
+      if (failure instanceof CommandError) return reply.code(failure.statusCode).send(errorResponse(failure.message));
+      req.log.error({ err: failure instanceof Error ? failure.name : "Unknown" }, "Pharmacy pickup attachment retrieval failed");
+      return reply.code(503).send(errorResponse("Attachment could not be loaded right now"));
+    }
+  };
+}
 export const getPublicMedicines = endpoint(publicMedicinePage);
 export const createPublicPickup = endpoint(requestPublicPickup, 201);
 export const getPublicPickup = endpoint(readPublicPickup);
+export const getPublicPickupAttachment = streamAttachment(readPublicPickupAttachment);
 export const getPickupQueue = endpoint(pickupPage);
 export const resolvePickupTicket = endpoint(scanPickup);
+export const getStaffPickupAttachment = streamAttachment(readStaffPickupAttachment);
 export const updatePickup = endpoint(transitionPickup);
 export const getStorefront = endpoint(readStorefrontSettings);
 export const updateStorefront = endpoint(saveStorefrontSettings);

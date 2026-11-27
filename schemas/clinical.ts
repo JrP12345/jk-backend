@@ -54,6 +54,7 @@ export const medicineListSchema = { querystring: { type: "object", additionalPro
   medicineIds: { type: "string", pattern: "^[a-fA-F0-9]{24}(,[a-fA-F0-9]{24}){0,99}$", maxLength: 2499 },
   page: { type: "integer", minimum: 1, maximum: 100000 }, limit: { type: "integer", minimum: 1, maximum: 100 },
   stockFilter: { type: "string", enum: ["all", "low", "out", "expired"] },
+  barcodeFilter: { type: "string", enum: ["all", "assigned", "missing"] },
 } } };
 
 export const stockAdjustmentSchema = {

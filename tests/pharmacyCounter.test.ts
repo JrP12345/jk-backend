@@ -238,4 +238,80 @@ describe("Trusted keyboard counter quote and bounded lookup", () => {
   it.each([{ expectedTotalPaise: 1 }, { expectedProfileRevision: 1 }, { actorId: "forged" }, { lines: [{ medicineId: "bad", quantity: "2" }] }, { roundOffPaise: 100 }])("rejects quote authority/price injection or invalid intent %j", async extra => {
     const f = await fixture(); expect((await quote(f, { ...intent(f), ...extra })).statusCode).toBe(400);
   });
+  it("issues a multi-item mixed-GST bill via current_total with cash collection and rejects shortages cleanly with 409", async () => {
+    const f = await fixture(["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT"]);
+    await PharmacyTaxProfile.updateOne({ locationId: f.locationId }, { $set: { registration: "regular", gstin: "27ABCDE1234F1Z5", stateCode: "27" } });
+    const baseLot = await MedicineBatch.findOne({ medicineId: f.medicine.id }).lean();
+    const second = await Medicine.create({
+      locationId: f.locationId,
+      name: "Second taxed syrup",
+      genericName: "Synthetic syrup",
+      category: "syrup",
+      price: 5.25,
+      stockQuantity: 20,
+      hsnCode: "3004",
+      gstRate: 18,
+      taxRevision: 1,
+      taxClassification: { confirmedAt: new Date(), confirmedBy: f.user.id, reviewReference: "Synthetic test", hsnCode: "3004", unitCode: "MLT", gstRate: 18, treatment: "taxable" },
+      scheduleType: "general",
+      dispensingRevision: 1,
+      dispensingReview: { confirmedAt: new Date(), confirmedBy: f.user.id, reviewReference: "Synthetic test", scheduleType: "general" },
+      unitDefinition: { version: 1, baseUnit: "ml", packUnit: "bottle", unitsPerPack: 100 },
+    });
+    await MedicineBatch.create({
+      ...baseLot!,
+      _id: new mongoose.Types.ObjectId(),
+      medicineId: second._id,
+      batchNumber: "SYRUP-LOT-1",
+      receiptLineId: crypto.randomUUID(),
+      quantity: 20,
+      receivedQuantity: 20,
+      costBasis: { totalPaise: 6000, receivedBaseUnits: 20, currency: "INR" },
+      purchaseCost: 3,
+      sellingPrice: 5.25,
+      sellingPricePaise: 525,
+      mrp: 7,
+      mrpPaise: 700,
+      hsnCode: "3004",
+      gstRate: 18,
+      unitSnapshot: { version: 1, baseUnit: "ml", packUnit: "bottle", unitsPerPack: 100 },
+    });
+    const totalPaise = 2 * 1000 + 3 * 525;
+    const key = crypto.randomUUID();
+    const saved = await issue(f, {
+      locationId: f.locationId,
+      confirmationMode: "current_total",
+      expectedTotalPaise: totalPaise,
+      invoiceDiscountPaise: 0,
+      roundOffPaise: 0,
+      lines: [
+        { lineId: "line-one", medicineId: f.medicine.id, quantity: 2, expectedUnitVersion: 1, expectedLineTotalPaise: 2000, discountPaise: 0 },
+        { lineId: "line-two", medicineId: second.id, quantity: 3, expectedUnitVersion: 1, expectedLineTotalPaise: 1575, discountPaise: 0 },
+      ],
+      payment: {
+        locationId: f.locationId,
+        expectedPaymentRevision: 0,
+        expectedBalancePaise: totalPaise,
+        manualConfirmed: true,
+        cashTenderedPaise: totalPaise,
+        entries: [{ componentId: crypto.randomUUID(), amountPaise: totalPaise, paymentMethod: "cash" }],
+      },
+    }, key);
+    expect(saved.statusCode, saved.body).toBe(201);
+    expect(saved.json().data).toMatchObject({ status: "paid", totalPaise, requestKey: key });
+
+    // Stock shortage inside FEFO returns explicit 409 conflict (never 500) with no orphaned receipt
+    const failKey = crypto.randomUUID();
+    const shortage = await issue(f, {
+      locationId: f.locationId,
+      confirmationMode: "current_total",
+      expectedTotalPaise: 15000,
+      invoiceDiscountPaise: 0,
+      roundOffPaise: 0,
+      lines: [{ lineId: "line-short", medicineId: f.medicine.id, quantity: 15, expectedUnitVersion: 1, expectedLineTotalPaise: 15000, discountPaise: 0 }],
+    }, failKey);
+    expect(shortage.statusCode).toBe(409);
+    const recover = await app.inject({ method: "GET", url: `/api/pharmacy/sale-operations/${failKey}?locationId=${f.locationId}`, headers: f.headers });
+    expect(recover.statusCode).toBe(404);
+  });
 });

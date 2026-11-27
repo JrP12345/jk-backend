@@ -22,6 +22,10 @@ const recoveryMessages = new Set([
   "The feedback result could not be confirmed. Retry the submitted request.",
   "The update could not be confirmed. Retry the same request.",
   "Payment status could not be confirmed. Please try again.",
+  "Counter issue could not be confirmed. Keep the same reference and check the result before another issue.",
+  "Collection could not be confirmed. Keep the same reference and check the result before collecting again.",
+  "The pickup operation could not be confirmed. Keep the same reference and check again",
+  "Attachment could not be loaded right now",
 ]);
 export function publicServerFailureMessage(message: unknown): string {
   return typeof message === "string" && recoveryMessages.has(message)

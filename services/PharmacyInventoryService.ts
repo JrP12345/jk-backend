@@ -247,13 +247,13 @@ export async function dispenseMedicineFEFO(
     }
     assertSaleAllowed(medicine);
     if (medicine.locationId.toString() !== locationId) {
-      throw new Error("Medicine is not assigned to the selected location");
+      throw new PharmacyInventoryError("Medicine is not assigned to the selected location", 404);
     }
     if (!Number.isSafeInteger(medicine.stockQuantity) || medicine.stockQuantity < 0) {
       throw new PharmacyInventoryError("Invalid medicine stock; review inventory");
     }
     if (medicine.stockQuantity < dispenseQuantity) {
-      throw new Error(`Insufficient stock. Required: ${dispenseQuantity}, Available: ${medicine.stockQuantity}`);
+      throw new PharmacyInventoryError(`Insufficient stock. Required: ${dispenseQuantity}, Available: ${medicine.stockQuantity}`, 409);
     }
     const revisionFilter = stockRevisionFilter(medicine.stockRevision ?? 0);
     // Prepared counter evidence is fresh, single-use and tied to this transaction.
@@ -313,7 +313,7 @@ export async function dispenseMedicineFEFO(
         { returnDocument: "after", ...queryOptions }
       );
       if (!updated) {
-        throw new Error(`Insufficient stock or concurrent modification for medicine ${medicine.name}`);
+        throw new PharmacyInventoryError(`Insufficient stock or concurrent modification for medicine ${medicine.name}`, 409);
       }
       await recordRestrictedSupply(restricted, [{ batchNumber: medicine.batchNumber || "", expiryDate: medicine.expiryDate || undefined, quantity: dispenseQuantity }]);
       await appendStockMovement(medicine, "dispense", medicine.stockQuantity - dispenseQuantity, [], session,
@@ -328,7 +328,7 @@ export async function dispenseMedicineFEFO(
 
     const structuredQuantity = batches.reduce((total, batch) => total + batch.quantity, 0);
     if (structuredQuantity < dispenseQuantity) {
-      throw new Error(`Insufficient batch stock. Required: ${dispenseQuantity}, Available: ${structuredQuantity}`);
+      throw new PharmacyInventoryError(`Insufficient batch stock. Required: ${dispenseQuantity}, Available: ${structuredQuantity}`, 409);
     }
 
     let remainingToDispense = dispenseQuantity;
@@ -358,7 +358,7 @@ export async function dispenseMedicineFEFO(
     }
 
     if (remainingToDispense !== 0) {
-      throw new Error("Unable to allocate the requested quantity from medicine batches");
+      throw new PharmacyInventoryError("Unable to allocate the requested quantity from medicine batches", 409);
     }
 
     const updated = await Medicine.findOneAndUpdate(
@@ -368,7 +368,7 @@ export async function dispenseMedicineFEFO(
       { returnDocument: "after", ...queryOptions }
     );
     if (!updated) {
-      throw new Error(`Insufficient stock or concurrent modification for medicine ${medicine.name}`);
+      throw new PharmacyInventoryError(`Insufficient stock or concurrent modification for medicine ${medicine.name}`, 409);
     }
 
     await recordRestrictedSupply(restricted, dispensedBatches.map(lot => ({ ...lot, expiryDate: batches.find(batch => String(batch._id) === lot.batchId)!.expiryDate })));

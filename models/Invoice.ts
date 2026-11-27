@@ -141,7 +141,7 @@ InvoiceSchema.pre("validate", function () {
   const lines = this.items.filter(item => item.pharmacyDispenseLineId);
   const ids = lines.map(item => item.pharmacyDispenseLineId!);
   if (this.items.some(item => Boolean(item.pharmacyDispenseId) !== Boolean(item.pharmacyDispenseLineId)) ||
-      new Set(ids.map(String)).size !== ids.length) throw new Error("Invoice pharmacy source references must be complete and unique");
+      new Set(ids.map(String)).size !== ids.length) throw new CommandError(409, "Invoice pharmacy source references must be complete and unique");
   if (JSON.stringify((this.pharmacyDispenseLineIds || []).map(String)) !== JSON.stringify(ids.map(String))) {
     this.pharmacyDispenseLineIds = ids.length ? ids : undefined;
   }

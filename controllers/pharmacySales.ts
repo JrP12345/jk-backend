@@ -18,24 +18,26 @@ import { PharmacySaveTimings } from "../services/PharmacySaveTimings.ts";
 import { medicineSearchFilter, customerSearchFilter } from "../utilities/pharmacySearch.ts";
 import { getLocationTimezone, locationDayRange } from "../utilities/locationTime.ts";
 
-function failure(reply: FastifyReply, error: unknown) {
+function failure(reply: FastifyReply, error: unknown, req?: FastifyRequest) {
   if (error instanceof CommandError || error instanceof PharmacyInventoryError) return reply.code(error.statusCode).send(errorResponse(error.message, error instanceof CommandError ? error.details : undefined));
   if ((error as { code?: number }).code === 11000) return reply.code(409).send(errorResponse("Sale source or invoice identity conflicts; recover the original reference"));
+  req?.log.error({ err: error instanceof Error ? error.name : "Unknown", route: req.routeOptions?.url }, "Pharmacy counter operation failed");
   return reply.code(500).send(errorResponse("Counter issue could not be confirmed. Keep the same reference and check the result before another issue."));
 }
-function searchFailure(reply: FastifyReply, error: unknown, kind: "Medicine" | "Customer" | "Sale") {
-  if (error instanceof CommandError || error instanceof PharmacyInventoryError) return failure(reply, error);
+function searchFailure(reply: FastifyReply, error: unknown, kind: "Medicine" | "Customer" | "Sale", req?: FastifyRequest) {
+  if (error instanceof CommandError || error instanceof PharmacyInventoryError) return failure(reply, error, req);
+  req?.log.error({ err: error instanceof Error ? error.name : "Unknown", route: req.routeOptions?.url }, "Pharmacy counter lookup failed");
   return reply.code(503).send(errorResponse(`${kind} search is unavailable. Try a more specific search or retry.`));
 }
 export async function postCounterInvoice(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   const started = performance.now(), timings = new PharmacySaveTimings();
   try { const saved = await issuePharmacySale(req, timings); reply.header("Server-Timing", timings.header(performance.now() - started)); return reply.code(201).send(successResponse(saved)); }
-  catch (error) { reply.header("Server-Timing", timings.header(performance.now() - started)); return failure(reply, error); }
+  catch (error) { reply.header("Server-Timing", timings.header(performance.now() - started)); return failure(reply, error, req); }
 }
 export async function postCounterQuote(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
-  try { return reply.send(successResponse(await quoteCounterSale(req))); } catch (error) { return failure(reply, error); }
+  try { return reply.send(successResponse(await quoteCounterSale(req))); } catch (error) { return failure(reply, error, req); }
 }
 export async function searchCounterProducts(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
@@ -97,12 +99,29 @@ export async function listCounterInvoices(req: FastifyRequest, reply: FastifyRep
     const endDate = query.endDate === undefined ? undefined : calendarDate(query.endDate);
     if (startDate && endDate && startDate > endDate) throw new CommandError(400, "Sale start date must be on or before its end date");
     const period = startDate && endDate ? { startDate, endDate, timezone: await getLocationTimezone(scope.locationId) } : undefined;
-    const pattern = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const trimmedSearch = search.trim();
+    const pattern = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let barcodeMatchedInvoiceIds: unknown[] = [];
+    if (trimmedSearch && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/.test(trimmedSearch)) {
+      const barcodeMedicines = await Medicine.find({ locationId: scope.locationId, deletedAt: null, barcodes: trimmedSearch }).select("_id").limit(25).maxTimeMS(1000).lean();
+      if (barcodeMedicines.length) {
+        const dispenses = await PharmacyDispense.find({
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          "lines.medicineId": { $in: barcodeMedicines.map(med => med._id) },
+        }).select("invoiceId").limit(100).maxTimeMS(1500).lean();
+        barcodeMatchedInvoiceIds = dispenses.map(dispense => dispense.invoiceId);
+      }
+    }
     if (customerId && !await PharmacyParty.exists({ _id: customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer" })) throw new CommandError(404, "Customer not found at this branch");
     const rows = await Invoice.find({ kind: "pharmacy", organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null,
       ...(customerId ? { "customerSnapshot.partyId": customerId } : {}),
       ...(period ? { issuedAt: { $gte: locationDayRange(period.startDate, period.timezone).start, $lte: locationDayRange(period.endDate, period.timezone).end } } : {}),
-      ...(search ? { $or: [{ invoiceNumber: { $regex: pattern, $options: "i" } }, { "customerSnapshot.name": { $regex: pattern, $options: "i" } }] } : {}),
+      ...(trimmedSearch ? { $or: [
+        { invoiceNumber: { $regex: pattern, $options: "i" } },
+        { "customerSnapshot.name": { $regex: pattern, $options: "i" } },
+        ...(barcodeMatchedInvoiceIds.length ? [{ _id: { $in: barcodeMatchedInvoiceIds } }] : []),
+      ] } : {}),
       ...(status === "paid" ? { status: "paid" } : status === "unpaid" ? { status: { $in: ["unpaid", "partially_paid"] } } : {}),
       ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {})
     }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion").sort({ _id: -1 }).limit(26).maxTimeMS(3000).lean();

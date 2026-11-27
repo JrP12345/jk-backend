@@ -99,9 +99,10 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
 
 export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const { locationId, search, barcode, medicineIds, stockFilter, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; medicineIds?: string; stockFilter?: string; page?: string | number; limit?: string | number };
+    const { locationId, search, barcode, medicineIds, stockFilter, barcodeFilter, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; medicineIds?: string; stockFilter?: string; barcodeFilter?: string; page?: string | number; limit?: string | number };
 
     const query: any = { deletedAt: null };
+    const andClauses: any[] = [];
     if (locationId) {
       if (!mongoose.Types.ObjectId.isValid(locationId)) {
         return reply.code(400).send(errorResponse("Invalid location ID"));
@@ -118,15 +119,19 @@ export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
     if (medicineIds) query._id = { $in: medicineIds.split(",") };
     if (search?.trim()) {
       const safeSearch = escapeRegex(search.trim());
-      query.$or = [
+      andClauses.push({ $or: [
         { name: { $regex: safeSearch, $options: "i" } },
         { genericName: { $regex: safeSearch, $options: "i" } },
         { strength: { $regex: safeSearch, $options: "i" } },
         { manufacturer: { $regex: safeSearch, $options: "i" } },
         { batchNumber: { $regex: safeSearch, $options: "i" } },
         { barcodes: search.trim() },
-      ];
+      ] });
     }
+    if (barcodeFilter === "missing") andClauses.push({ $or: [{ barcodes: { $exists: false } }, { barcodes: { $size: 0 } }] });
+    if (barcodeFilter === "assigned") andClauses.push({ "barcodes.0": { $exists: true } });
+    if (andClauses.length === 1) Object.assign(query, andClauses[0]);
+    else if (andClauses.length > 1) query.$and = andClauses;
     if (stockFilter === "low") query.$expr = { $lte: ["$stockQuantity", { $ifNull: ["$reorderLevel", 20] }] };
     if (stockFilter === "out") query.stockQuantity = 0;
     if (stockFilter === "expired") query.expiryDate = { $lte: new Date() };

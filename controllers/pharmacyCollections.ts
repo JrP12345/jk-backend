@@ -6,22 +6,29 @@ import { purchaseScope } from "../services/PharmacyPurchaseDraftService.ts";
 import { object, identifier } from "../schemas/pharmacyPurchases.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
-function failure(reply: FastifyReply, error: unknown) {
+function failure(reply: FastifyReply, error: unknown, req?: FastifyRequest) {
   if (error instanceof CommandError) return reply.code(error.statusCode).send(errorResponse(error.message));
   if ((error as { code?: number }).code === 11000) return reply.code(409).send(errorResponse("Receipt identity conflicts; recover the original collection reference"));
+  req?.log.error(
+    {
+      errorName: error instanceof Error ? error.name : "UnknownError",
+      route: req?.routeOptions?.url ?? req?.url,
+    },
+    "Unexpected pharmacy collection failure",
+  );
   return reply.code(500).send(errorResponse("Collection could not be confirmed. Keep the same reference and check the result before collecting again."));
 }
 export async function postPharmacyCollection(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
-  try { return reply.code(201).send(successResponse(await collectPharmacyInvoice(req, (req.params as { id: string }).id))); } catch (error) { return failure(reply, error); }
+  try { return reply.code(201).send(successResponse(await collectPharmacyInvoice(req, (req.params as { id: string }).id))); } catch (error) { return failure(reply, error, req); }
 }
 export async function payPharmacyInvoice(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
-  try { return reply.code(201).send(successResponse(await collectPharmacyInvoice(req, (req.params as { id: string }).id, true))); } catch (error) { return failure(reply, error); }
+  try { return reply.code(201).send(successResponse(await collectPharmacyInvoice(req, (req.params as { id: string }).id, true))); } catch (error) { return failure(reply, error, req); }
 }
 export async function getPharmacyCollectionOperation(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
-  try { return reply.send(successResponse(await recoverPharmacyCollection(req, (req.query as { locationId?: string }).locationId, (req.params as { key: string }).key))); } catch (error) { return failure(reply, error); }
+  try { return reply.send(successResponse(await recoverPharmacyCollection(req, (req.query as { locationId?: string }).locationId, (req.params as { key: string }).key))); } catch (error) { return failure(reply, error, req); }
 }
 export async function listPharmacyCollections(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");

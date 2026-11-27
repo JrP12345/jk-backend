@@ -38,7 +38,7 @@ it("prepares and links one unpaid parcel bill atomically, retries safely and ref
   expect((await Medicine.findById(f.medicine.id))?.stockQuantity).toBe(8);
   expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(1);
 });
-const request = (f: Fixture, payload = input(f), key = crypto.randomUUID()) => app.inject({ method: "POST", url: `/api/public/locations/${f.slug}/pickups`, headers: { "idempotency-key": key }, payload });
+const request = (f: Fixture, payload: Record<string, unknown> = input(f), key = crypto.randomUUID()) => app.inject({ method: "POST", url: `/api/public/locations/${f.slug}/pickups`, headers: { "idempotency-key": key }, payload });
 const status = (f: Fixture) => app.inject({ method: "POST", url: "/api/public/pharmacy-pickup/status", payload: { token: f.token } });
 const scan = (f: Fixture, ticket: string) => app.inject({ method: "POST", url: "/api/pharmacy/pickups/scan", headers: f.headers, payload: { locationId: f.locationId, ticket } });
 const transition = (f: Fixture, id: string, action: string, revision: number, invoiceNumber?: string, key = crypto.randomUUID()) => app.inject({ method: "POST", url: `/api/pharmacy/pickups/${id}/transition`, headers: { ...f.headers, "idempotency-key": key }, payload: { locationId: f.locationId, expectedRevision: revision, action, ...(invoiceNumber ? { invoiceNumber } : {}) } });
@@ -175,4 +175,61 @@ it("can publish a simple list before billing setup, but requires a reviewed issu
   expect((await publish(f, true, false)).statusCode).toBe(200);
   expect((await app.inject({ method: "GET", url: `/api/public/locations/${f.slug}/medicines` })).statusCode).toBe(200);
   expect((await publish(f, true, true, 1)).statusCode).toBe(409);
+});
+
+it("accepts written descriptions and verified uploaded prescription images, serves them safely to staff and ticket holders, and bills custom pickups", async () => {
+  const f = await fixture(["PHARMACY_VIEW_SALES"]);
+  await publish(f);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01]);
+  const badRes = await request(f, {
+    name: "Custom requester",
+    phone: "+919999000011",
+    ticketSecret: f.token,
+    items: [],
+    notes: "",
+    attachments: [{ name: "bad.png", contentType: "image/png", base64Data: Buffer.from("<script>alert(1)</script>").toString("base64") }],
+  });
+  expect(badRes.statusCode).toBe(400);
+
+  const created = await request(f, {
+    name: "Custom requester",
+    phone: "+919999000011",
+    ticketSecret: f.token,
+    items: [],
+    notes: "Please pack Paracetamol 500mg 1 strip and check photo",
+    attachments: [{ name: "slip-photo.png", contentType: "image/png", base64Data: pngBytes.toString("base64") }],
+  });
+  expect(created.statusCode, created.body).toBe(201);
+  const pickup = created.json().data;
+  expect(pickup.items).toEqual([]);
+  expect(pickup.notes).toBe("Please pack Paracetamol 500mg 1 strip and check photo");
+  expect(pickup.attachments).toHaveLength(1);
+  expect(created.body).not.toContain("dataCiphertext");
+  expect(created.body).not.toContain("notesCiphertext");
+
+  const stored = await PharmacyPickup.findById(pickup.id).select("+notesCiphertext +attachments.dataCiphertext +attachments.nameCiphertext").lean();
+  expect(stored!.notesCiphertext).toMatch(/^enc:v1:/);
+  expect(stored!.attachments[0].dataCiphertext).toMatch(/^enc:v1:/);
+
+  const attachmentId = pickup.attachments[0].id as string;
+  const publicImg = await app.inject({ method: "POST", url: "/api/public/pharmacy-pickup/attachment", payload: { token: f.token, attachmentId } });
+  expect(publicImg.statusCode).toBe(200);
+  expect(publicImg.headers["content-type"]).toBe("image/png");
+  expect(Buffer.compare(publicImg.rawPayload, pngBytes)).toBe(0);
+
+  const staffImg = await app.inject({ method: "GET", url: `/api/pharmacy/pickups/${pickup.id}/attachments/${attachmentId}?locationId=${f.locationId}`, headers: f.headers });
+  expect(staffImg.statusCode).toBe(200);
+  expect(staffImg.headers["content-type"]).toBe("image/png");
+  expect(Buffer.compare(staffImg.rawPayload, pngBytes)).toBe(0);
+  expect(await AuditLog.countDocuments({ organizationId: f.organizationId, targetId: pickup.id, action: "PHARMACY_PICKUP_ATTACHMENT_VIEWED" })).toBe(1);
+
+  const foreign = await fixture();
+  expect((await app.inject({ method: "GET", url: `/api/pharmacy/pickups/${pickup.id}/attachments/${attachmentId}?locationId=${foreign.locationId}`, headers: foreign.headers })).statusCode).toBe(404);
+
+  const quoteRes = await app.inject({ method: "POST", url: "/api/pharmacy/sales/quote", headers: f.headers, payload: { locationId: f.locationId, pickup: { id: pickup.id, revision: 0 }, lines: f.input.lines.map(({ expectedStockRevision: _s, ...line }) => line) } });
+  expect(quoteRes.statusCode, quoteRes.body).toBe(200);
+  const billRes = await app.inject({ method: "POST", url: "/api/pharmacy/sales", headers: { ...f.headers, "idempotency-key": crypto.randomUUID() }, payload: quoteRes.json().data.issueInput });
+  expect(billRes.statusCode, billRes.body).toBe(201);
+  expect(billRes.json().data.pickup).toMatchObject({ id: pickup.id, status: "ready" });
+  expect((await status(f)).json().data).toMatchObject({ status: "ready", notes: "Please pack Paracetamol 500mg 1 strip and check photo" });
 });
