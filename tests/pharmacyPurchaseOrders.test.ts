@@ -28,6 +28,28 @@ async function posted(f: Fixture) {
   expect(result.statusCode, result.body).toBe(200);
 }
 
+it("preserves a PO-linked draft and counts its invoice once at posting, without receiving stock", async () => {
+  const f = await fixture(), po = await sent(f, 4);
+  const body = { ...f.body, supplierInvoiceNumber: `LINKED-${key()}`, purchaseOrderId: po.id };
+  const saved = await post(f, "purchases", body);
+  expect(saved.statusCode, saved.body).toBe(201);
+  const purchase = saved.json().data;
+  expect(purchase.purchaseOrderId).toBe(po.id);
+  const edit = await app.inject({ method: "PUT", url: `/api/pharmacy/purchases/${purchase.id}`, headers: f.headers, payload: { ...body, expectedRevision: 0, notes: "Confirmed source invoice" } });
+  expect(edit.statusCode, edit.body).toBe(200);
+  const requestKey = key(), postBody = { locationId: f.locationId, expectedRevision: 1, expectedSupplierRevision: 0, supplierStateCode: "27", taxMode: "sgst", costTreatment: "exclude_tax", roundOffPaise: 0, reviewReference: "Exact PO invoice review" };
+  expect((await post(f, `purchases/${purchase.id}/post`, postBody, requestKey)).statusCode).toBe(200);
+  expect((await post(f, `purchases/${purchase.id}/post`, postBody, requestKey)).statusCode).toBe(200);
+  const order = (await read(f, po.id)).json().data;
+  expect(order.invoiceCount).toBe(1);
+  expect(order.comparison[0]).toMatchObject({ invoiced: 4, received: 0, pendingInvoice: 0, pendingReceipt: 4 });
+  expect(await MedicineBatch.countDocuments({ locationId: f.locationId })).toBe(0);
+  const overflow = await post(f, "purchases", { ...body, supplierInvoiceNumber: `EXCESS-${key()}` });
+  expect(overflow.statusCode).toBe(201);
+  expect((await post(f, `purchases/${overflow.json().data.id}/post`, { ...postBody, expectedRevision: 0 })).statusCode).toBe(409);
+  expect((await PharmacyPurchaseOrder.findById(po.id))!.invoiceCount).toBe(1);
+});
+
 it("creates a reusable saved draft and stable owner reference without creating any stock, invoice or payable", async () => {
   const f = await fixture(), input = draft(f, 21), requestKey = key();
   const first = await post(f, "purchase-orders", input, requestKey); expect(first.statusCode, first.body).toBe(201);

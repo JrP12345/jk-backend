@@ -1,6 +1,7 @@
 import { Invoice } from "../models/Invoice.ts";
 import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { PharmacyReturn } from "../models/PharmacyReturn.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { Medicine } from "../models/Medicine.ts";
 import { StockMovement } from "../models/StockMovement.ts";
@@ -60,33 +61,143 @@ export async function profitabilityReport(ctx: ReportContext): Promise<ReportRes
     });
     return { rows, nextCursor, scanned: page.length, columns: reportColumns([["product", "Product"], ["reason", "Reason"], ["units", "Disposed units", "integer"], ["recordedAt", "Recorded", "date"], ["costPaise", "Written-off acquisition cost (INR)", "paise"], ["reference", "Source reference"], ["review", "Review"]]), basis: "Recorded damaged/expired physical disposals by recording date. Captured acquisition fractions are combined and rounded half up once per movement. Supplier returns, count corrections and stock merely approaching expiry are excluded. Costs may include tax according to the original receiving policy." };
   }
-  const sources = await Invoice.find({ ...owner, kind: "pharmacy", deletedAt: null, documentVersion: { $in: [1, 2] }, issuedAt: { $gte: start, $lte: end }, ...after }).sort({ _id: 1 }).limit(input.limit + 1).maxTimeMS(5000).session(session).lean();
+
+  const docFilter = input.channel === "wholesale" ? 4 : input.channel === "retail" ? { $in: [1, 2] } : { $in: [1, 2, 4] };
+  const sources = await Invoice.find({
+    ...owner,
+    kind: "pharmacy",
+    deletedAt: null,
+    status: { $ne: "cancelled" },
+    documentVersion: docFilter,
+    issuedAt: { $gte: start, $lte: end },
+    ...(input.customerId ? { "customerSnapshot.partyId": input.customerId } : {}),
+    ...after,
+  }).sort({ _id: 1 }).limit(input.limit + 1).maxTimeMS(5000).session(session).lean();
   const { page, nextCursor } = sourcePage(sources, input), invoiceIds = page.map(invoice => invoice._id);
-  const supplies = await PharmacyDispense.find({ ...owner, kind: "pharmacy", invoiceId: { $in: invoiceIds } }).limit(26).maxTimeMS(5000).session(session).lean(); requireReportBound(supplies.flatMap(row => row.lines));
-  const credits = await InvoiceCreditNote.find({ ...owner, invoiceId: { $in: invoiceIds }, issuedAt: { $lte: asOf } }).select("invoiceId baseAmountPaise payablePaise").limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(credits);
+  const [supplies, credits, returns] = await Promise.all([
+    PharmacyDispense.find({ ...owner, kind: "pharmacy", invoiceId: { $in: invoiceIds } }).limit(26).maxTimeMS(5000).session(session).lean(),
+    InvoiceCreditNote.find({ ...owner, invoiceId: { $in: invoiceIds }, issuedAt: { $lte: asOf } }).select("invoiceId baseAmountPaise payablePaise").limit(2001).maxTimeMS(5000).session(session).lean(),
+    PharmacyReturn.find({ ...owner, invoiceId: { $in: invoiceIds }, createdAt: { $lte: asOf } }).select("invoiceId inventoryMode lines").limit(2001).maxTimeMS(5000).session(session).lean(),
+  ]);
+  requireReportBound(supplies.flatMap(row => row.lines));
+  requireReportBound(credits);
+  requireReportBound(returns.flatMap(row => row.lines));
   const batches = supplies.flatMap(supply => supply.lines.flatMap(line => line.batches)); requireReportBound(batches);
-  const lots = await MedicineBatch.find({ ...owner, _id: { $in: batches.map(lot => lot.batchId) } }).limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(lots);
-  const rows: ReportRow[] = page.map(invoice => {
+  const batchIds = Array.from(new Set([
+    ...batches.map(lot => String(lot.batchId)),
+    ...returns.flatMap(r => r.lines.map(l => String(l.sourceBatchId))),
+  ]));
+  const lots = batchIds.length
+    ? await MedicineBatch.find({ ...owner, _id: { $in: batchIds } }).limit(2001).maxTimeMS(5000).session(session).lean()
+    : [];
+  requireReportBound(lots);
+
+  const rows: ReportRow[] = page.map((invoice: any) => {
     const balance = invoiceBalancePaise(invoice, true), sourceCredits = credits.filter(credit => String(credit.invoiceId) === String(invoice._id));
     if (sourceCredits.reduce((sum, credit) => sum + BigInt(credit.payablePaise), 0n) !== BigInt(balance.creditedPaise)) throw new CommandError(409, "Return credits do not reconcile with the source invoice");
     const revenue = invoice.calculation?.totals.baseAmountPaise ?? null, credit = reportNumber(sourceCredits.reduce((sum, row) => sum + BigInt(row.baseAmountPaise), 0n));
     if (revenue !== null && (!Number.isSafeInteger(revenue) || revenue < credit)) throw new CommandError(409, "Captured revenue requires review");
     let cost: number | null = null;
+    let freeSchemeCostPaise: number | null = null;
+    let restockedCostPaise: number | null = null;
+    let billedUnits: number | null = null;
+    let freeUnits: number | null = null;
+    let schemes = "";
     try {
       const supply = supplies.filter(row => String(row.invoiceId) === String(invoice._id));
-      if (supply.length !== 1 || supply[0].inventoryMode !== "tracked" || !supply[0].lines.length) throw Error();
-      cost = capturedAcquisitionCost(supply[0].lines.flatMap(line => {
+      if (supply.length !== 1 || !supply[0].lines.length) throw Error();
+      billedUnits = reportNumber(supply[0].lines.reduce((sum, line: any) => sum + BigInt(line.billedQuantity ?? line.quantity), 0n));
+      freeUnits = reportNumber(supply[0].lines.reduce((sum, line: any) => sum + BigInt(line.freeQuantity ?? 0), 0n));
+      const labels = Array.from(new Set(
+        supply[0].lines
+          .map((line: any) => line.scheme?.label || (line.freeQuantity ? `+${line.freeQuantity} free` : ""))
+          .filter(Boolean),
+      ));
+      schemes = labels.join(", ");
+      if (supply[0].inventoryMode !== "tracked") throw Error();
+
+      const allCostParts: Array<{ quantity: number; totalPaise: number; receivedBaseUnits: number }> = [];
+      const freeCostParts: Array<{ quantity: number; totalPaise: number; receivedBaseUnits: number }> = [];
+      for (const line of supply[0].lines) {
         if (!line.batches.length || line.batches.reduce((sum, batch) => sum + batch.quantity, 0) !== line.quantity) throw Error();
-        return line.batches.map(batch => {
+        for (const batch of line.batches) {
           const lot = lots.find(row => String(row._id) === String(batch.batchId));
           if (!lot || String(lot.medicineId) !== String(line.medicineId) || lot.lotVersion !== 1) throw Error();
           validateCapturedLot(lot, undefined, scope.organizationId);
-          return { quantity: batch.quantity, ...lot.costBasis! };
-        });
-      }));
+          allCostParts.push({ quantity: batch.quantity, ...lot.costBasis! });
+        }
+        for (const alloc of (line as any).pricingAllocations || []) {
+          const fq = alloc.freeQuantity ?? 0;
+          if (fq > 0 && alloc.batchId) {
+            const lot = lots.find(row => String(row._id) === String(alloc.batchId));
+            if (!lot || lot.lotVersion !== 1) throw Error();
+            validateCapturedLot(lot, undefined, scope.organizationId);
+            freeCostParts.push({ quantity: fq, ...lot.costBasis! });
+          }
+        }
+      }
+
+      const restockParts: Array<{ quantity: number; totalPaise: number; receivedBaseUnits: number }> = [];
+      for (const ret of returns.filter(r => String(r.invoiceId) === String(invoice._id))) {
+        for (const rl of ret.lines) {
+          if (rl.disposition !== "restock") continue;
+          const lot = lots.find(row => String(row._id) === String(rl.sourceBatchId));
+          if (!lot || String(lot.medicineId) !== String(rl.medicineId) || lot.lotVersion !== 1) throw Error();
+          validateCapturedLot(lot, undefined, scope.organizationId);
+          restockParts.push({ quantity: rl.quantity, ...lot.costBasis! });
+        }
+      }
+
+      cost = capturedAcquisitionCost(allCostParts);
+      freeSchemeCostPaise = capturedAcquisitionCost(freeCostParts);
+      restockedCostPaise = capturedAcquisitionCost(restockParts);
     } catch { /* Billing-only and incomplete costs are explicitly unknown. */ }
     const net = revenue === null ? null : revenue - credit;
-    return { id: String(invoice._id), number: invoice.invoiceNumber, issuedAt: reportDate(invoice.issuedAt), revenuePaise: revenue, returnBasePaise: credit, netRevenuePaise: net, costPaise: cost, marginPaise: net === null || cost === null ? null : reportNumber(BigInt(net) - BigInt(cost)), review: cost === null || net === null ? "Captured supply/cost evidence needs review" : "" };
+    const netCostPaise = cost === null || restockedCostPaise === null ? null : Math.max(0, cost - restockedCostPaise);
+    const channel = invoice.documentVersion === 4 ? "B2B" : "B2C";
+    const customer = invoice.customerSnapshot?.anonymous ? "Walk-in customer" : (invoice.taxDocument?.recipient?.name || invoice.customerSnapshot?.name || "Recorded customer");
+    return {
+      id: String(invoice._id),
+      number: invoice.invoiceNumber,
+      channel,
+      customer,
+      issuedAt: reportDate(invoice.issuedAt),
+      billedUnits,
+      freeUnits,
+      schemes,
+      revenuePaise: revenue,
+      returnBasePaise: credit,
+      netRevenuePaise: net,
+      costPaise: cost,
+      freeSchemeCostPaise,
+      restockedCostPaise,
+      netCostPaise,
+      marginPaise: net === null || netCostPaise === null ? null : reportNumber(BigInt(net) - BigInt(netCostPaise)),
+      review: netCostPaise === null || net === null ? "Captured supply/cost evidence needs review" : "",
+    };
   });
-  return { rows, nextCursor, scanned: page.length, columns: reportColumns([["number", "Invoice"], ["issuedAt", "Issued", "date"], ["revenuePaise", "Original sales excluding GST (INR)", "paise"], ["returnBasePaise", "Return credits excluding GST (INR)", "paise"], ["netRevenuePaise", "Sales after credits (INR)", "paise"], ["costPaise", "Original acquisition cost (INR)", "paise"], ["marginPaise", "Contribution after credits (INR)", "paise"], ["review", "Review"]]), basis: "Invoices issued in the selected period with all their return credits through this read. Original acquisition cost is retained while returned goods remain quarantined; it is not reversed as saleable inventory. Costs use the original receiving tax policy and are rounded half up once per invoice. Excludes expenses and separate stock write-offs; this is not net profit or a period accounting P&L. Unknown costs remain unknown." };
+  return {
+    rows,
+    nextCursor,
+    scanned: page.length,
+    columns: reportColumns([
+      ["number", "Invoice"],
+      ["channel", "Channel"],
+      ["customer", "Customer"],
+      ["issuedAt", "Issued", "date"],
+      ["billedUnits", "Billed units", "integer"],
+      ["freeUnits", "Free units", "integer"],
+      ["schemes", "Trade schemes"],
+      ["revenuePaise", "Original sales excluding GST (INR)", "paise"],
+      ["returnBasePaise", "Return credits excluding GST (INR)", "paise"],
+      ["netRevenuePaise", "Sales after credits (INR)", "paise"],
+      ["costPaise", "Original acquisition cost (INR)", "paise"],
+      ["freeSchemeCostPaise", "Free scheme COGS (INR)", "paise"],
+      ["restockedCostPaise", "Restocked COGS recovered (INR)", "paise"],
+      ["netCostPaise", "Net COGS (INR)", "paise"],
+      ["marginPaise", "Contribution after credits (INR)", "paise"],
+      ["review", "Review"],
+    ]),
+    basis: "Invoices issued in the selected period with all their return credits through this read. Original acquisition cost includes all billed and free scheme supplied units; free scheme COGS is broken out separately. Quarantined return costs remain in net COGS, while inspected restocked returns recover lot cost. Excludes expenses and separate stock write-offs. Unknown costs remain unknown.",
+  };
 }

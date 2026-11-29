@@ -68,14 +68,33 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
     const billingSupply = mode.mode === "billing_only" ? normalizeBillingSupply(body.billingSupply) : undefined;
     if (mode.mode !== "billing_only" && body.billingSupply !== undefined) throw new CommandError(400, "Tracked branches record batches through stock receipt, not catalogue adoption");
     if (billingSupply && body.sellingPricePaise > billingSupply.mrpPaise) throw new CommandError(400, "Selling price cannot exceed the printed MRP");
-    const unitDefinition = normalizeUnitDefinition(body.unitDefinition, 1);
+    const unitDefinition = normalizeUnitDefinition(body.unitDefinition ?? (source as any).unitDefinition, 1);
     if (!body.category) throw new CommandError(400, "Select the actual medicine form");
     const genericName = source.genericName || source.composition || text(body.genericName, "generic/formulation", 1, 500);
+    const { assertDpcoCeilingCompliance } = await import("./PharmacyDpcoService.ts");
+    await assertDpcoCeilingCompliance({
+      organizationId: scope.organizationId,
+      genericName,
+      unitSellingPaiseExclTax: Number(body.sellingPricePaise),
+      gstRatePercent: typeof (source as any).gstRate === "number" ? (source as any).gstRate : undefined,
+    });
+    const { assertFranchiseCatalogCompliance } = await import("./PharmacyFranchiseService.ts");
+    await assertFranchiseCatalogCompliance({
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+      genericName,
+      pricePaise: Number(body.sellingPricePaise),
+    });
     const fields = catalogueFields({ name: source.name, genericName, manufacturer: source.manufacturer, strength: source.strength, category: body.category, barcodes: source.barcodes });
     if (source.barcodes.length && await Medicine.exists({ locationId: scope.locationId, deletedAt: null, barcodes: { $in: source.barcodes } }).session(session)) throw new CommandError(409, "A branch product already uses this barcode. Review that existing product; no price or stock was changed.");
     const candidates = await Medicine.find({ locationId: scope.locationId, deletedAt: null, "searchIndex.name.grams": medicineSearchAnchor(normalizeMedicineSearch(source.name)), "searchIndex.name.value": normalizeMedicineSearch(source.name) }).select("name genericName manufacturer strength category unitDefinition").limit(100).session(session).lean();
     if (candidates.length === 100 || candidates.some(row => catalogueIdentity(row) === catalogueIdentity({ ...fields, unitDefinition }))) throw new CommandError(409, "This identity may already exist in the branch. Review the existing product before creating another.");
-    const medicine = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...fields, locationId: scope.locationId, unitDefinition, price, stockQuantity: 0, ...(billingSupply ? { billingSupply } : {}),
+    const inheritedTax = {
+      ...((source as any).hsnCode ? { hsnCode: (source as any).hsnCode } : {}),
+      ...(typeof (source as any).gstRate === "number" ? { gstRate: (source as any).gstRate } : {}),
+      ...((source as any).taxClassification ? { taxClassification: (source as any).taxClassification } : {}),
+    };
+    const medicine = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...fields, ...inheritedTax, locationId: scope.locationId, unitDefinition, price, stockQuantity: 0, ...(billingSupply ? { billingSupply } : {}),
       globalProductId: source._id, globalProductRevision: source.revision,
       catalogueSource: { provider: source.provider, sourceId: source.sourceId, release: source.source!.release, rowSha256: source.source!.rowSha256 } }, session);
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_GLOBAL_PRODUCT_ADOPTED", category: "ADMIN", targetModel: "Medicine", targetId: medicine._id,

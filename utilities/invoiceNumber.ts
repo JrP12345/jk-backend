@@ -6,7 +6,7 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 import { indiaFinancialYear } from "./indiaFinancialYear.ts";
 import { allocateConfiguredPharmacyNumber } from "../services/PharmacyInvoiceNumberingService.ts";
 import type { PharmacyNumberSnapshot } from "./pharmacyInvoiceNumberFormat.ts";
-export { indiaFinancialYear } from "./indiaFinancialYear.ts";
+export { indiaFinancialYear, sec34CreditNoteDeadline } from "./indiaFinancialYear.ts";
 
 async function nextBounded(id: string, max: number) {
   await Counter.updateOne({ id }, { $setOnInsert: { seq: 0 } }, { upsert: true });
@@ -79,5 +79,41 @@ export async function allocateOpeningBalanceNumber(locationId: string, at = new 
   return withTransaction(async () => {
     const reservation = await reserveBranchSeries(locationId), sequence = await nextBounded(`opening-balance-v1:${reservation.series}:${fiscal.start}`, 999999);
     return { statementNumber: `O${reservation.series}${fiscal.code}/${String(sequence).padStart(6, "0")}`, numberingVersion: 1, financialYear: fiscal.label, invoiceSeries: reservation.series };
+  });
+}
+
+/** Rule 55 consecutive sequential delivery challan number (<= 16 chars for GST/EWB limits). */
+export async function allocateDeliveryChallanNumber(locationId: string, at = new Date()) {
+  const fiscal = indiaFinancialYear(at);
+  return withTransaction(async () => {
+    const reservation = await reserveBranchSeries(locationId);
+    const sequence = await nextBounded(`delivery-challan-v1:${reservation.series}:${fiscal.start}`, 999999);
+    return {
+      challanNumber: `DC${reservation.series}${fiscal.code}/${String(sequence).padStart(5, "0")}`,
+      financialYear: fiscal.label,
+      series: reservation.series,
+    };
+  });
+}
+
+/** Financial-only debit/credit note sequential number (<= 16 chars: FC/FD + 4-char series + 4-char FY + / + 5 digits). */
+export async function allocateFinancialNoteNumber(
+  locationId: string,
+  noteKind: "credit_note" | "debit_note",
+  at = new Date(),
+) {
+  const fiscal = indiaFinancialYear(at);
+  const prefix = noteKind === "credit_note" ? "FC" : "FD";
+  return withTransaction(async () => {
+    const reservation = await reserveBranchSeries(locationId);
+    const sequence = await nextBounded(
+      `financial-${noteKind === "credit_note" ? "credit" : "debit"}-v1:${reservation.series}:${fiscal.start}`,
+      99999,
+    );
+    return {
+      noteNumber: `${prefix}${reservation.series}${fiscal.code}/${String(sequence).padStart(5, "0")}`,
+      financialYear: fiscal.label,
+      noteSeries: reservation.series,
+    };
   });
 }

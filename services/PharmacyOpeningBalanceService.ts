@@ -53,7 +53,7 @@ export async function createOpeningBalance(req: FastifyRequest) {
     requireStockTransaction(session);
     const recordedAt = new Date();
     if (input.sourceDate > locationDateKey(recordedAt, await getLocationTimezone(scope.locationId))) throw new CommandError(400, "Opening source cannot be dated in the future");
-    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId), partyKind = input.kind === "supplier_due" ? "supplier" : "customer";
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId, false, false), partyKind = input.kind === "supplier_due" ? "supplier" : "customer";
     const party = await PharmacyParty.findOneAndUpdate({ _id: input.partyId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: partyKind, revision: input.expectedPartyRevision, archived: false }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false });
     if (!party) throw new CommandError(409, "Opening source party or revision needs review");
     const openingBalanceId = new mongoose.Types.ObjectId(), invoiceId = input.kind === "customer_due" ? new mongoose.Types.ObjectId() : undefined, numbering = await allocateOpeningBalanceNumber(scope.locationId, recordedAt);

@@ -1,0 +1,18 @@
+import { eventBus } from "../events/eventBus.ts";
+import type { DomainEventPayload } from "../events/types.ts";
+import { processQueuedEinvoiceJob } from "./PharmacyComplianceService.ts";
+
+eventBus.subscribe("pharmacy.einvoice.generate", async (event: DomainEventPayload) => {
+  const meta = event.metadata;
+  if (!meta?.organizationId || !meta?.locationId || !meta?.targetId || !meta?.targetKind) {
+    return;
+  }
+  await processQueuedEinvoiceJob({
+    organizationId: String(meta.organizationId),
+    locationId: String(meta.locationId),
+    targetKind: meta.targetKind === "credit_note" ? "credit_note" : "invoice",
+    targetId: String(meta.targetId),
+    actorId: meta.actorId ? String(meta.actorId) : undefined,
+    requestKey: String(meta.requestKey || event.eventId || "einvoice-job"),
+  });
+});

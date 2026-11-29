@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import { CommandError } from "../services/CommandReceiptService.ts";
+import {
+  assertMandatoryRegistrationForCompliance,
+  buildNicEinvoiceJson,
+  buildNicEwbJson,
+  documentAgeCalendarDays,
+  evaluateCompliancePolicy,
+  ewayConsignmentValuePaise,
+  normalizePinCode,
+  normalizeTransporterId,
+  normalizeVehicleNumber,
+  validateDispatchPartBCompleteness,
+  validateGenuineEwbBundle,
+  validateGenuineIrnBundle,
+} from "../utilities/pharmacyCompliance.ts";
+
+describe("Pharmacy B2B GST Compliance Rules & NIC Payloads", () => {
+  it("normalizes Indian vehicle numbers, transporter IDs, and 6-digit PIN codes while rejecting invalid values", () => {
+    expect(normalizeVehicleNumber(" gj-01-ab 1234 ")).toBe("GJ01AB1234");
+    expect(() => normalizeVehicleNumber("INVALID-1")).toThrow(CommandError);
+
+    expect(normalizeTransporterId("24aaace1234f1z5")).toBe("24AAACE1234F1Z5");
+    expect(() => normalizeTransporterId("BADGSTIN")).toThrow(CommandError);
+
+    expect(normalizePinCode(" 380015 ")).toBe("380015");
+    expect(() => normalizePinCode("080015")).toThrow(CommandError);
+    expect(() => normalizePinCode("12345")).toThrow(CommandError);
+  });
+
+  it("validates authentic IRP IRN & EWB bundles and strictly rejects fake or synthetic values", () => {
+    const validIrn = "a".repeat(64);
+    const validQr = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjoiZ2VudWluZSJ9.sig123456";
+    expect(
+      validateGenuineIrnBundle({
+        irn: validIrn,
+        ackNo: "112400123456",
+        ackDt: "2026-11-29 10:15:00",
+        signedQrCode: validQr,
+      }),
+    ).toEqual({
+      irn: validIrn,
+      ackNo: "112400123456",
+      ackDt: "2026-11-29 10:15:00",
+      signedQrCode: validQr,
+    });
+
+    expect(() =>
+      validateGenuineIrnBundle({
+        irn: "not-64-hex",
+        ackNo: "112400123456",
+        ackDt: "2026-11-29 10:15:00",
+        signedQrCode: validQr,
+      }),
+    ).toThrow(CommandError);
+
+    expect(() =>
+      validateGenuineIrnBundle({
+        irn: validIrn,
+        ackNo: "112400123456",
+        ackDt: "2026-11-29 10:15:00",
+        signedQrCode: "FAKE-QR-CODE-FOR-TESTING-12345",
+      }),
+    ).toThrow(CommandError);
+
+    expect(
+      validateGenuineEwbBundle({
+        ewbNo: "141001234567",
+        ewbDate: "29/11/2026 10:20:00",
+        validUntil: "30/11/2026 23:59:00",
+      }).ewbNo,
+    ).toBe("141001234567");
+    expect(() => validateGenuineEwbBundle({ ewbNo: "12345", ewbDate: "29/11/2026" })).toThrow(CommandError);
+  });
+
+  it("evaluates E-Invoice turnover tiers, E-Way Bill exempt exclusion, and inter-state job work mandatory rule", () => {
+    // Mixed consignment: ₹40,000 taxable + ₹30,000 exempt = ₹70,000 invoice total, but Rule 138 consignment value is ₹40,000 (< ₹50k)
+    const mixedLines = [
+      { gstRate: 12, grossAmountPaise: 4_000_000 },
+      { gstRate: 0, grossAmountPaise: 3_000_000 },
+    ];
+    expect(ewayConsignmentValuePaise(mixedLines, 0)).toBe(4_000_000);
+
+    const mixedPolicy = evaluateCompliancePolicy({
+      sellerProfile: {
+        registration: "regular",
+        electronicReportingRequired: false,
+        complianceConfig: {
+          turnoverTier: "10cr_and_above",
+          eInvoiceMode: "gsp_api",
+          eWayBillEnabled: true,
+          eWayBillMode: "irp_integrated",
+          eWayInterstateThresholdPaise: 5_000_000,
+        },
+      },
+      buyerGstRegistration: "registered",
+      buyerGstin: "27AAACD1111F1Z5",
+      documentKind: "tax_invoice",
+      invoiceType: "B2B",
+      isInterstate: true,
+      lines: mixedLines,
+    });
+    expect(mixedPolicy.eInvoiceApplicable).toBe(true);
+    expect(mixedPolicy.eWayBillApplicable).toBe(false);
+
+    // Inter-state Job Work Delivery Challan: mandatory E-Way Bill EVEN BELOW ₹50,000
+    const jobWorkPolicy = evaluateCompliancePolicy({
+      sellerProfile: {
+        registration: "regular",
+        complianceConfig: {
+          turnoverTier: "10cr_and_above",
+          eInvoiceMode: "gsp_api",
+          eWayBillEnabled: true,
+          eWayBillMode: "gsp_api",
+          eWayInterstateThresholdPaise: 5_000_000,
+        },
+      },
+      documentKind: "delivery_challan",
+      movementReason: "job_work",
+      isInterstate: true,
+      lines: [{ gstRate: 12, grossAmountPaise: 1_200_000 }],
+    });
+    expect(jobWorkPolicy.eInvoiceApplicable).toBe(false);
+    expect(jobWorkPolicy.eWayBillApplicable).toBe(true);
+    expect(jobWorkPolicy.eWayBillReason).toMatch(/Rule 138\(3\)/);
+  });
+
+  it("enforces mandatory PIN/GSTIN/docNo checks and builds NIC v1.1 INV & CRN payloads", () => {
+    expect(() =>
+      assertMandatoryRegistrationForCompliance({
+        sellerProfile: { gstin: "24AAACE1234F1Z5", stateCode: "24", pincode: "" },
+        buyerSnapshot: { gstin: "27AAACD1111F1Z5", stateCode: "27", pincode: "400001" },
+        documentNumber: "B2B/26-27/0001",
+        requireEinvoiceFields: true,
+        requireEwbPinFields: false,
+      }),
+    ).toThrow(/PIN code/);
+
+    const irpJson = buildNicEinvoiceJson({
+      docType: "INV",
+      docNo: "B2B/26-27/0001",
+      issuedAt: new Date("2026-11-29T06:00:00.000Z"),
+      seller: { gstin: "24AAACE1234F1Z5", legalName: "Ekavyu Depot", address: "Sanand", city: "Ahmedabad", pincode: "380015", stateCode: "24" },
+      buyer: { gstin: "27AAACD1111F1Z5", legalName: "Mumbai Chemist", pos: "27", address: "Andheri", city: "Mumbai", pincode: "400053", stateCode: "27" },
+      lines: [{
+        slNo: 1,
+        description: "Amoxicillin 500mg",
+        hsnCode: "3004",
+        quantity: 12,
+        freeQuantity: 2,
+        unitCode: "STRIP",
+        unitRatePaise: 10000,
+        totAmtPaise: 100000,
+        discountPaise: 0,
+        assAmtPaise: 100000,
+        gstRate: 12,
+        igstPaise: 12000,
+        cgstPaise: 0,
+        sgstPaise: 0,
+        totItemValPaise: 112000,
+      }],
+      totals: {
+        assValPaise: 1000,
+        cgstValPaise: 0,
+        sgstValPaise: 0,
+        igstValPaise: 12000,
+        discountPaise: 0,
+        roundOffPaise: 0,
+        totInvValPaise: 112000,
+      },
+      ewbDetails: { transMode: "road", vehicleNo: "GJ01AB1234", distanceKm: 520 },
+    });
+    expect(irpJson.Version).toBe("1.1");
+    expect(irpJson.DocDtls).toEqual({ Typ: "INV", No: "B2B/26-27/0001", Dt: "29/11/2026" });
+    expect(irpJson.ItemList[0].FreeQty).toBe(2);
+    expect(irpJson.EwbDtls?.VehNo).toBe("GJ01AB1234");
+
+    const ewbJson = buildNicEwbJson({
+      userGstin: "24AAACE1234F1Z5",
+      docType: "CHL",
+      subSupplyType: "4",
+      docNo: "DC2627/00001",
+      docDate: new Date("2026-11-29T06:00:00.000Z"),
+      seller: { gstin: "24AAACE1234F1Z5", legalName: "Ekavyu Depot", address: "Sanand", pincode: "380015", stateCode: "24" },
+      buyer: { gstin: "27AAACD1111F1Z5", legalName: "Job Worker", address: "Pune", pincode: "411001", stateCode: "27", pos: "27" },
+      totals: { totalValuePaise: 100000, cgstPaise: 0, sgstPaise: 0, igstPaise: 12000, totInvValuePaise: 112000 },
+      dispatch: { transportMode: "rail", consignmentRef: "RR-8822", consignmentDate: "2026-11-29", distanceKm: 610 },
+      items: [{ description: "Blister Pack Batch", hsnCode: "3004", quantity: 100, unitCode: "TAB", taxablePaise: 100000, cgstRate: 0, sgstRate: 0, igstRate: 12 }],
+    });
+    expect(ewbJson.docType).toBe("CHL");
+    expect(ewbJson.subSupplyType).toBe("4");
+    expect(ewbJson.transMode).toBe("2");
+    expect(ewbJson.transDocNo).toBe("RR-8822");
+
+    expect(validateDispatchPartBCompleteness({ transportMode: "road", vehicleNo: "GJ01AB1234" })).toEqual([]);
+    expect(validateDispatchPartBCompleteness({ transportMode: "road" }).length).toBeGreaterThan(0);
+    expect(documentAgeCalendarDays(new Date("2026-10-01T00:00:00Z"), new Date("2026-11-29T00:00:00Z"))).toBeGreaterThan(30);
+  });
+});

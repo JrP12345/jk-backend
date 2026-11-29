@@ -17,6 +17,7 @@ import { Prescription } from "../models/Prescription.ts";
 import { ClinicalNote } from "../models/ClinicalNote.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { AuditLog } from "../models/AuditLog.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { StockMovement } from "../models/StockMovement.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
 import { PrescriptionSealingService } from "../services/PrescriptionSealingService.ts";
@@ -310,5 +311,42 @@ describe("Location pharmacy capability and granular authority", () => {
     expect(own.statusCode, own.body).toBe(200);
     expect(own.json().data).toMatchObject({ rootOverride: false, actions: { viewStock: true, manageSettings: false, viewCost: false } });
     expect((await capability(f, auth, foreign.locationId)).statusCode).toBe(404);
+  });
+  it("supports distributor-only branch mode (retailEnabled: false) and blocks disabling both retail and wholesale", async () => {
+    const f = await fixture(["PHARMACY_SELL", "PHARMACY_DISPENSE", "PHARMACY_VIEW_RX_QUEUE", "PHARMACY_SELL_WHOLESALE", "PHARMACY_VIEW_WHOLESALE"]);
+    await pharmacyTaxFixture(f.locationId, [f.medicine.id], f.admin.user.id);
+    await PharmacyTaxProfile.updateOne(
+      { locationId: f.locationId },
+      { $set: { registration: "regular", gstin: "27AAACE1234F1Z5", wholesaleDrugLicenceNumbers: ["MH-20B-900"] } },
+    );
+
+    const bothDisabled = await app.inject({
+      method: "PATCH",
+      url: `/api/pharmacy/locations/${f.locationId}/settings`,
+      headers: f.admin.headers,
+      payload: { enabled: true, retailEnabled: false, wholesaleEnabled: false, expectedRevision: 0, reviewReference: "Cannot disable both channels" },
+    });
+    expect(bothDisabled.statusCode).toBe(409);
+
+    const distMode = await app.inject({
+      method: "PATCH",
+      url: `/api/pharmacy/locations/${f.locationId}/settings`,
+      headers: f.admin.headers,
+      payload: { enabled: true, retailEnabled: false, wholesaleEnabled: true, expectedRevision: 0, reviewReference: "Distributor-only depot setup" },
+    });
+    expect(distMode.statusCode, distMode.body).toBe(200);
+    expect(distMode.json().data).toMatchObject({
+      enabled: true,
+      retailEnabled: false,
+      wholesaleEnabled: true,
+      actions: {
+        sell: false,
+        dispense: false,
+        viewRxQueue: false,
+        externalDispense: false,
+        sellWholesale: true,
+        viewWholesale: true,
+      },
+    });
   });
 });

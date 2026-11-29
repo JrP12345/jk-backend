@@ -18,10 +18,52 @@ export async function prepareExpiryReturns(req: FastifyRequest) {
     if (lots.length > 200) throw new CommandError(409, "More than 200 near-expiry lots require review; choose a shorter window or use the expiry report");
     const purchases = [...new Set(lots.flatMap(lot => lot.purchaseSource?.purchaseId ? [String(lot.purchaseSource.purchaseId)] : []))];
     if (purchases.length > 25) throw new CommandError(409, "More than 25 original purchases require review; choose a shorter expiry window");
-    const products = await Medicine.find({ locationId: scope.locationId, _id: { $in: lots.map(lot => lot.medicineId) } }).select("name").limit(200).maxTimeMS(5000).session(session).lean();
-    const review: Array<{ batchId: string; product: string; batch: string; units: number; reason: string }> = [], documents = [];
-    const describe = (lot: typeof lots[number], reason: string) => ({ batchId: String(lot._id), product: products.find(product => String(product._id) === String(lot.medicineId))?.name || "Unavailable product", batch: lot.batchNumber, units: lot.quantity, reason });
-    for (const lot of lots.filter(lot => !lot.purchaseSource?.purchaseId)) review.push(describe(lot, "No original supplier purchase linkage. Review opening or returned stock separately."));
+    const products = await Medicine.find({ locationId: scope.locationId, _id: { $in: lots.map(lot => lot.medicineId) } }).select("name stockRevision").limit(200).maxTimeMS(5000).session(session).lean();
+    const review: Array<{
+      batchId: string;
+      medicineId: string;
+      product: string;
+      batch: string;
+      expiryValue?: string;
+      units: number;
+      expectedStockRevision: number;
+      estimatedCostPaise: number;
+      unlinkedEligible: boolean;
+      reason: string;
+    }> = [], documents = [];
+    const describe = (lot: typeof lots[number], reason: string, unlinkedEligible = false) => {
+      const product = products.find(p => String(p._id) === String(lot.medicineId));
+      const estimatedCostPaise =
+        lot.costBasis?.totalPaise && lot.costBasis?.receivedBaseUnits
+          ? Math.round((Number(lot.costBasis.totalPaise) * lot.quantity) / Math.max(1, Number(lot.costBasis.receivedBaseUnits)))
+          : typeof lot.purchaseCost === "number" && Number.isFinite(lot.purchaseCost)
+            ? Math.round(lot.purchaseCost * 100 * lot.quantity)
+            : 0;
+      return {
+        batchId: String(lot._id),
+        medicineId: String(lot.medicineId),
+        product: product?.name || "Unavailable product",
+        batch: lot.batchNumber,
+        ...(lot.expirySnapshot?.value ? { expiryValue: lot.expirySnapshot.value } : {}),
+        units: lot.quantity,
+        expectedStockRevision: product?.stockRevision ?? 0,
+        estimatedCostPaise,
+        unlinkedEligible,
+        reason,
+      };
+    };
+    for (const lot of lots.filter(lot => !lot.purchaseSource?.purchaseId)) {
+      const canReturnUnlinked = lot.lotVersion === 1 && ["active", "expired"].includes(lot.status);
+      review.push(
+        describe(
+          lot,
+          canReturnUnlinked
+            ? "No original supplier purchase linkage (opening or unlinked stock). Can be returned to supplier under Circular 72/46/2018-GST."
+            : "Quarantined or unversioned lot requires inventory adjustment/disposal review before supplier return.",
+          canReturnUnlinked,
+        ),
+      );
+    }
     const budget = { rows: 2000, deadline };
     for (const purchaseId of purchases) {
       if (Date.now() > deadline) throw new CommandError(409, "Expiry preparation exceeded its read budget; narrow the window");

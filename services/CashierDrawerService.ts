@@ -47,7 +47,7 @@ export async function claimCashierDrawer(scope: Scope, currency: string, session
 
 export async function drawerLedger(drawer: any, session: mongoose.ClientSession | null) {
   const scope = { organizationId: drawer.organizationId, locationId: drawer.locationId };
-  const invoices = await Invoice.find({ ...scope, "payments.shiftId": drawer._id }).select("payments currency kind totalAmount amountPaid balanceDue creditedPaise refundedPaise").sort({ _id: 1 }).limit(1001).session(session).lean();
+  const invoices = await Invoice.find({ ...scope, "payments.shiftId": drawer._id }).select("payments currency kind totalAmount amountPaid balanceDue creditedPaise creditAdjustedInPaise creditAdjustedOutPaise refundedPaise").sort({ _id: 1 }).limit(1001).session(session).lean();
   const events = await PharmacyCashEvent.find({ ...scope, shiftId: drawer._id }).sort({ _id: 1 }).limit(1001).session(session).lean();
   if (invoices.length > 1000 || events.length > 1000) throw new CommandError(409, "Drawer history exceeds its review bound");
   const incoming = empty(), outgoing = empty(), eventIncoming = empty(), receiptEvidence: any[] = [], eventEvidence: any[] = [];
@@ -59,7 +59,7 @@ export async function drawerLedger(drawer: any, session: mongoose.ClientSession 
     if (String(payment.shiftId) !== String(drawer._id)) continue;
     const amount = collectionPaise(payment.amount), at = payment.paidAt;
     const identity = `${invoice._id}:${payment.operationKey}`;
-    if (invoice.currency !== drawer.currency || !amount || !["cash", "upi", "card", "other", "net-banking", "insurance", "online"].includes(payment.paymentMethod) || !payment.operationKey || identities.has(identity) || String(payment.actorId) !== String(drawer.cashierId) || !at || at < drawer.startedAt || drawer.endedAt && at > drawer.endedAt) throw new CommandError(409, "Drawer receipt evidence does not reconcile");
+    if (invoice.currency !== drawer.currency || !amount || !["cash", "upi", "card", "bank", "neft_rtgs", "cheque", "advance", "other", "net-banking", "insurance", "online"].includes(payment.paymentMethod) || !payment.operationKey || identities.has(identity) || String(payment.actorId) !== String(drawer.cashierId) || !at || at < drawer.startedAt || drawer.endedAt && at > drawer.endedAt) throw new CommandError(409, "Drawer receipt evidence does not reconcile");
     identities.add(identity); add(incoming, payment.paymentMethod, amount);
     receiptEvidence.push({ invoiceId: String(invoice._id), paymentId: String(payment._id), operationKey: payment.operationKey, amountPaise: amount, paymentMethod: payment.paymentMethod, paidAt: at.toISOString(), actorId: String(payment.actorId) });
     }

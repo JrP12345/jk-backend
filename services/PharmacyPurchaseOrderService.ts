@@ -38,6 +38,7 @@ function comparison(order: any, purchases: any[]) {
   const byProduct = new Map<string, typeof rows[number]>(rows.map((row: any) => [row.medicineId, row]));
   for (const purchase of purchases) for (const line of purchase.lines) {
     const row = byProduct.get(String(line.medicineId)), source = order.lines.find((value: any) => String(value.medicineId) === String(line.medicineId));
+    if ((!row || !source) && line.substituteApprovedReference) continue;
     if (!row || !source || line.unitSnapshot?.version !== source.unitSnapshot.version || line.unitSnapshot.baseUnit !== source.unitSnapshot.baseUnit || line.unitSnapshot.packUnit !== source.unitSnapshot.packUnit || line.unitSnapshot.unitsPerPack !== source.unitSnapshot.unitsPerPack || line.unitSnapshot.outerPackUnit !== source.unitSnapshot.outerPackUnit || line.unitSnapshot.packsPerOuter !== source.unitSnapshot.packsPerOuter) throw new CommandError(409, "Invoice products/units differ from the exact order; review substituted goods separately");
     row.invoiced = add(row.invoiced, add(line.billedBaseUnits, line.freeBaseUnits));
     const progress = purchase.receiptProgress?.find((value: any) => value.lineId === line.lineId);

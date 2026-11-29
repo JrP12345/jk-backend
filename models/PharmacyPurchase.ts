@@ -9,11 +9,14 @@ const line = new Schema({
   packs: integer, looseUnits: integer, freePacks: integer, freeLooseUnits: integer, billedBaseUnits: integer, freeBaseUnits: integer,
   baseAmountPaise: integer, discountPaise: integer, gstRateBps: integer, hsnCode: { type: String, required: true },
   sellingPricePaise: integer, mrpPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+  substituteApprovedReference: { type: String, trim: true, maxlength: 120 },
 }, { _id: false });
 const schema = new Schema({
   organizationId: { type: Schema.Types.ObjectId, required: true }, locationId: { type: Schema.Types.ObjectId, required: true },
   supplierId: { type: Schema.Types.ObjectId, required: true }, supplierSnapshot: { type: pharmacyPartySnapshotSchema, required: true },
   purchaseOrderId: { type: Schema.Types.ObjectId, ref: "PharmacyPurchaseOrder", default: undefined },
+  linkedTransferId: { type: Schema.Types.ObjectId, ref: "PharmacyTransfer", default: undefined },
+  linkedInvoiceId: { type: Schema.Types.ObjectId, ref: "Invoice", default: undefined },
   supplierInvoiceNumber: { type: String, required: true }, normalizedInvoiceNumber: { type: String, required: true },
   invoiceDate: { type: String, required: true }, invoiceFY: { type: String, required: true }, currency: { type: String, enum: ["INR"], required: true },
   statedTotalPaise: integer, lines: { type: [line], required: true }, notes: { type: String, default: "" },

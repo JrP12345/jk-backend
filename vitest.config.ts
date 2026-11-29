@@ -7,6 +7,8 @@ const unitTests = [
   "tests/pharmacyCalculationSource.test.ts",
   "tests/invoiceCalculation.test.ts",
   "tests/pharmacySupplierReadiness.test.ts",
+  "tests/pharmacyGstr1Export.test.ts",
+  "tests/pharmacyComplianceRules.test.ts",
 ];
 
 export default defineConfig({

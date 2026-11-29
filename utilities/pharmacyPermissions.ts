@@ -14,6 +14,11 @@ export const PHARMACY_PERMISSION_CATALOG = [
   ["PHARMACY_VIEW_SALES", "Read pharmacy sales without selling"],
   ["PHARMACY_VIEW_PURCHASES", "Read pharmacy purchases without purchasing"],
   ["PHARMACY_VIEW_FINANCE", "Read pharmacy dues, returns and settlements"],
+  ["PHARMACY_SELL_WHOLESALE", "Create and issue outbound wholesale / B2B pharmacy bills"],
+  ["PHARMACY_MANAGE_B2B_PARTIES", "Manage wholesale business customers and B2B party eligibility"],
+  ["PHARMACY_VIEW_WHOLESALE", "Read wholesale B2B parties and outbound wholesale records"],
+  ["PHARMACY_OVERRIDE_WHOLESALE_PRICE", "Override wholesale unit rates manually on B2B quotes"],
+  ["PHARMACY_OVERRIDE_CREDIT_LIMIT", "Authorise commercial credit limit and overdue exceptions"],
 ].map(([code, name]) => ({ code, name, category: "Pharmacy", description: name }));
 
 export const PHARMACY_ACTION_GRANTS = {
@@ -51,9 +56,14 @@ export const PHARMACY_ACTION_GRANTS = {
   moveTillCash: ["PHARMACY_MOVE_TILL_CASH", "PHARMACY_APPROVE_REFUND", "MANAGE_ORGANIZATION"],
   viewReports: ["PHARMACY_VIEW_REPORTS", "MANAGE_ORGANIZATION"],
   transferStock: ["PHARMACY_TRANSFER", "MANAGE_ORGANIZATION"],
+  viewWholesale: ["PHARMACY_VIEW_WHOLESALE", "PHARMACY_SELL_WHOLESALE", "MANAGE_ORGANIZATION"],
+  sellWholesale: ["PHARMACY_SELL_WHOLESALE", "MANAGE_ORGANIZATION"],
+  manageWholesaleParties: ["PHARMACY_MANAGE_B2B_PARTIES", "PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
+  overrideWholesalePrice: ["PHARMACY_OVERRIDE_WHOLESALE_PRICE", "PHARMACY_MANAGE_SETTINGS", "MANAGE_ORGANIZATION"],
+  overrideCreditPolicy: ["PHARMACY_OVERRIDE_CREDIT_LIMIT", "MANAGE_ORGANIZATION"],
 } as const;
 export type PharmacyAction = keyof typeof PHARMACY_ACTION_GRANTS;
-export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "externalDispense", "managePurchases", "sell", "collect", "openingBalances"]);
+export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "manageWholesaleParties", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "externalDispense", "managePurchases", "sell", "sellWholesale", "collect", "openingBalances"]);
 export function pharmacyAllows(permissions: ReadonlySet<string>, action: PharmacyAction, root = false) {
   return root || PHARMACY_ACTION_GRANTS[action].some(code => permissions.has(code));
 }
@@ -65,4 +75,5 @@ export const PHARMACY_ROLE_PRESETS = [
   { name: "pharmacy_stock_manager", label: "Pharmacy stock manager", permissions: ["PHARMACY_VIEW_STOCK", "PHARMACY_MANAGE_CATALOG", "PHARMACY_RECEIVE_STOCK", "PHARMACY_ADJUST_STOCK", "PHARMACY_VIEW_COST", "PHARMACY_PURCHASE", "PHARMACY_VIEW_REPORTS"] },
   { name: "pharmacy_cashier", label: "Pharmacy cashier", permissions: ["PHARMACY_VIEW_STOCK", "PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT", "PHARMACY_CLOSE_TILL", "PHARMACY_MOVE_TILL_CASH"] },
   { name: "pharmacy_counter_sales", label: "Counter sales only", permissions: ["PHARMACY_SELL", "PHARMACY_COLLECT_PAYMENT", "PHARMACY_CLOSE_TILL"] },
+  { name: "pharmacy_wholesale_operator", label: "Wholesale B2B operator", permissions: ["PHARMACY_VIEW_STOCK", "PHARMACY_VIEW_WHOLESALE", "PHARMACY_MANAGE_B2B_PARTIES", "PHARMACY_SELL_WHOLESALE", "PHARMACY_VIEW_SALES", "PHARMACY_COLLECT_PAYMENT"] },
 ].map(preset => ({ ...preset, description: `${preset.label}; location grants and professional evidence are checked separately`, permissions: ["VIEW_LOCATIONS", ...preset.permissions] }));

@@ -37,7 +37,14 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     if (medicine) assertSaleAllowed(medicine);
     if (!medicine?.unitDefinition || medicine.unitDefinition.version !== line.expectedUnitVersion || !billingOnly && enforceVersions && medicine.stockRevision !== line.expectedStockRevision) throw new CommandError(409, "Product, units or stock changed; refresh the sale");
     const prescribed = external?.document.lines.find(allowed => allowed.medicineId === line.medicineId);
-    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1) throw new CommandError(409, "Only reviewed ordinary products can use patient-optional counter issue; prescribed or restricted supplies need their authorized workflow");
+    const isControlledReviewed =
+      ["schedule_x", "narcotic"].includes(medicine.scheduleType || "") &&
+      Boolean(input.scheduleXControl) &&
+      (!retainStock || input.scheduleXControl?.vaultCustodyVerified === true) &&
+      medicine.dispensingReview?.scheduleType === medicine.scheduleType &&
+      Boolean(medicine.dispensingReview.confirmedAt && medicine.dispensingReview.confirmedBy && medicine.dispensingReview.reviewReference) &&
+      medicine.dispensingRevision >= 1;
+    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : !isControlledReviewed && (medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1)) throw new CommandError(409, "Only reviewed ordinary products can use patient-optional counter issue; prescribed or restricted supplies need their authorized workflow");
     let allocations: SupplyAllocation[];
     if (billingOnly) {
       if (!medicine.billingSupply) throw new CommandError(409, `Record billing supply batch, expiry and MRP for ${medicine.name} in the catalogue`);
@@ -94,6 +101,7 @@ export async function quoteCounterSale(req: FastifyRequest) {
         batches: line.pricingAllocations.map((lot: any) => ({ batchId: lot.batchId, batchNumber: lot.batchNumber, quantity: lot.quantity, expiryValue: lot.expiryValue, expiryPrecision: lot.expiryPrecision, sellingPricePaise: toPaise(lot.unitPrice), mrpPaise: lot.mrpPaise })) })),
       issueInput: { locationId: scope.locationId, ...(input.pickup ? { pickup: input.pickup } : {}), expectedInventoryMode: prepared.inventoryMode, expectedProfileRevision: issuer.revision, expectedTotalPaise: prepared.calculation.totals.payablePaise, expectedQuoteHash: prepared.quoteHash,
         ...(input.externalPrescription ? { externalPrescription: input.externalPrescription } : {}),
+        ...(input.scheduleXControl ? { scheduleXControl: input.scheduleXControl } : {}),
         ...(customer ? { customerId: customer.id, expectedCustomerRevision: customer.revision } : {}), invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise, lines: prepared.versions } };
   }, { readConcern: { level: "snapshot" } });
 }

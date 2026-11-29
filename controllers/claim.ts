@@ -59,11 +59,11 @@ export async function createClaimController(req: FastifyRequest, reply: FastifyR
     }
 
     if (invoiceId) {
-      const invoice = await Invoice.findOne({ _id: invoiceId, kind: { $ne: "pharmacy" } }).lean() as any;
+      const invoice = await Invoice.findOne({ _id: invoiceId }).lean() as any;
       if (!invoice) return reply.code(404).send(errorResponse("Invoice not found"));
       const invoiceAccess = await checkOperationalRecordAccess(req, invoice);
       if (!invoiceAccess.allowed) return sendTenantError(reply, invoiceAccess);
-      if (invoice.patientId.toString() !== patientId || invoice.locationId.toString() !== locationId) {
+      if ((invoice.patientId && invoice.patientId.toString() !== patientId) || invoice.locationId.toString() !== locationId) {
         return reply.code(400).send(errorResponse("Invoice does not match the claim patient and location"));
       }
     }

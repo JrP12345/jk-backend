@@ -27,11 +27,11 @@ export interface StockAllocation {
 /** A prospective aggregate checkpoint; it makes no claim about historical lot provenance. */
 export async function appendStockMovement(
   medicine: StockSnapshot,
-  kind: "opening_receipt" | "receipt" | "dispense" | "adjustment" | "sales_return" | "purchase_return" | "transfer_out" | "transfer_in" | "transfer_return",
+  kind: "opening_receipt" | "receipt" | "dispense" | "adjustment" | "sales_return" | "purchase_return" | "transfer_out" | "transfer_in" | "transfer_return" | "challan_out" | "challan_return",
   afterQuantity: number,
   allocations: StockAllocation[],
   session: mongoose.ClientSession | null,
-  options: { reason?: StockAdjustmentInput["reason"]; notes?: string; actorId?: string; clientRequestId?: string; returnId?: string; purchaseSource?: { purchaseId: string; purchaseLineId: string; receiptId: string }; transferSource?: { transferId: string; eventId: string } } = {},
+  options: { reason?: StockAdjustmentInput["reason"] | "challan_out" | "challan_return"; disposition?: "quarantine_return" | "restock_return" | "challan_out" | "challan_return"; notes?: string; actorId?: string; clientRequestId?: string; returnId?: string; purchaseSource?: { purchaseId: string; purchaseLineId: string; receiptId: string }; transferSource?: { transferId: string; eventId: string }; wholesaleSupply?: { billedQuantity: number; freeQuantity: number; schemeLabel?: string } } = {},
 ) {
   requireStockTransaction(session);
   const location = await Location.findOne({ _id: medicine.locationId, isActive: { $ne: false } }).session(session);
@@ -53,8 +53,9 @@ export async function appendStockMovement(
   return createWithSession<InstanceType<typeof StockMovement>>(StockMovement, {
     ...common, kind, stockMode, revision: revision + 1, beforeQuantity: medicine.stockQuantity, afterQuantity,
     quantityDelta: afterQuantity - medicine.stockQuantity, allocations, reason,
-    disposition: kind === "adjustment" ? (["damaged", "expired"].includes(reason) ? "write_off" : "count_correction") : kind === "sales_return" ? "quarantine_return" : kind === "purchase_return" ? "supplier_return" : kind,
+    disposition: options.disposition ?? (kind === "adjustment" ? (["damaged", "expired"].includes(reason) ? "write_off" : "count_correction") : kind === "sales_return" ? "quarantine_return" : kind === "purchase_return" ? "supplier_return" : kind),
     notes: options.notes, clientRequestId: options.clientRequestId, purchaseSource: options.purchaseSource, returnId: options.returnId, transferSource: options.transferSource,
+    ...(options.wholesaleSupply ? { wholesaleSupply: options.wholesaleSupply } : {}),
   }, session);
 }
 
@@ -148,6 +149,21 @@ export async function adjustMedicineStock(
       action: "MEDICINE_STOCK_ADJUSTMENT", targetId: medicine._id, targetModel: "Medicine",
       details: { movementId: movement._id, oldQuantity, newQuantity: input.newQuantity, adjustmentDelta: delta,
         revision: movement.revision, reason: input.reason, notes: input.notes?.trim() || null } }, session);
+    if ((input.reason === "damaged" || input.reason === "expired") && delta < 0) {
+      const { recordWriteOffItcReversalInTransaction } = await import("./PharmacyItcService.ts");
+      const unitCostPaise = Math.max(0, Math.round(Number((batch as any)?.unitCostPaise ?? ((medicine as any).costPrice ?? 0) * 100)));
+      const gstRatePercent = Math.max(0, Number(medicine.gstRate ?? 0));
+      await recordWriteOffItcReversalInTransaction({
+        organizationId: authority.organizationId,
+        locationId: authority.locationId,
+        actorId: authority.actorId,
+        movementId: String(movement._id),
+        reason: input.reason,
+        costPaise: unitCostPaise * Math.abs(delta),
+        gstRatePercent,
+        notes: input.notes?.trim(),
+      }, session);
+    }
     await pinActivePharmacyLocation(authority.locationId, session, delta > 0, true);
     return String(movement._id);
   }));

@@ -19,6 +19,24 @@ const MedicineSchema = new Schema({
   stockLedgerStartedAt: { type: Date, default: null },
   price: { type: Number, required: true, min: 0, validate: Number.isFinite }, // retail selling price
   costPrice: { type: Number, min: 0, validate: Number.isFinite }, // absent on a zero-stock catalogue item with no acquisition cost
+  wholesalePricing: {
+    type: new Schema({
+      defaultRatePaise: { type: Number, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
+      ptrPaise: { type: Number, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
+      ptsPaise: { type: Number, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
+      schemes: {
+        type: [new Schema({
+          label: { type: String, required: true, trim: true, maxlength: 40 },
+          buyQuantity: { type: Number, required: true, min: 1, max: 1_000_000, validate: Number.isSafeInteger },
+          freeQuantity: { type: Number, required: true, min: 1, max: 1_000_000, validate: Number.isSafeInteger },
+          unit: { type: String, enum: ["base", "pack"], required: true, default: "base" },
+          active: { type: Boolean, required: true, default: true },
+        }, { _id: false })],
+        default: undefined,
+      },
+    }, { _id: false }),
+    default: undefined,
+  },
   expiryDate: { type: Date },
   batchNumber: { type: String },
   billingSupply: { type: new Schema({ batchNumber: { type: String, required: true, maxlength: 100 },
@@ -44,6 +62,7 @@ const MedicineSchema = new Schema({
     default: "general"
   },
   reorderLevel: { type: Number, default: 20, min: 0, validate: Number.isSafeInteger },
+  binLocation: { type: String, trim: true, maxlength: 40 },
   dispensingRevision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
   dispensingReview: { scheduleType: String, reviewReference: String, confirmedBy: { type: Schema.Types.ObjectId, ref: "User" }, confirmedAt: Date },
   hsnCode: { type: String, default: "3004" },
@@ -52,6 +71,21 @@ const MedicineSchema = new Schema({
   taxClassification: {
     hsnCode: String, unitCode: String, gstRate: Number, treatment: { type: String, enum: ["taxable", "exempt", "nil_rated"] },
     reviewReference: String, confirmedBy: { type: Schema.Types.ObjectId, ref: "User" }, confirmedAt: Date,
+  },
+  specialtyProfile: {
+    mode: { type: String, enum: ["standard", "compounding", "ltc_blister", "veterinary", "ayush", "radiopharmacy"], default: "standard" },
+    beyondUseHours: { type: Number, min: 1 },
+    blisterCycleDays: { type: Number, min: 1 },
+    withdrawalPeriodDays: { type: Number, min: 0 },
+    species: { type: String, trim: true, maxlength: 80 },
+    ayushSystem: { type: String, enum: ["ayurveda", "unani", "siddha", "homeopathy"] },
+    isotopeHalfLifeHours: { type: Number, min: 0.01 },
+    initialActivityMbq: { type: Number, min: 0 },
+    professionalValidation: {
+      validated: { type: Boolean, default: false },
+      validatedByRef: { type: String, trim: true, maxlength: 120 },
+      validatedAt: { type: Date },
+    },
   },
   deletedAt: { type: Date, default: null, index: true },
   createdAt: { type: Date, default: Date.now }

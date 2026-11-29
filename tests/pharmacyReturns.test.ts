@@ -89,4 +89,49 @@ describe("Source-bound pharmacy returns, credits and physical quarantine", () =>
     const free = allocateSourceCredit([{ lineId: "free", quantity: 2, baseAmountPaise: 0, cgstPaise: 0, sgstPaise: 0, lots: [{ batchId: "a", quantity: 2, unitPricePaise: 0 }] }], 1);
     expect(cumulativeSourceCredit(free[0], 0, 2).payablePaise).toBe(1);
   });
+  it("enforces CGST Sec 34(2) 30 Nov deadline on GST credit notes and requires commercial zero-GST credit past deadline", async () => {
+    const f = await fixture();
+    await Invoice.collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(f.invoiceId) },
+      {
+        $set: {
+          issuedAt: new Date("2024-06-15T06:00:00Z"),
+          "calculation.totals.baseAmountPaise": 1800,
+          "calculation.totals.cgstPaise": 100,
+          "calculation.totals.sgstPaise": 100,
+          "items.0.baseAmountPaise": 1800,
+          "items.0.cgstPaise": 100,
+          "items.0.sgstPaise": 100,
+        },
+      },
+    );
+    const { PharmacyDispense } = await import("../models/PharmacyDispense.ts");
+    await PharmacyDispense.collection.updateOne(
+      { invoiceId: new mongoose.Types.ObjectId(f.invoiceId) },
+      { $set: { "lines.0.baseAmountPaise": 1800, "lines.0.cgstPaise": 100, "lines.0.sgstPaise": 100 } },
+    );
+    const src = await get(f);
+    expect(src.statusCode, src.body).toBe(200);
+    expect(src.json().data.sec34GstExpired).toBe(true);
+    expect(src.json().data.sec34GstDeadline).toBe("2025-11-30");
+
+    const row = src.json().data.lines[0];
+    const basePayload = {
+      locationId: f.locationId,
+      reason: "Expired bottle returned post-deadline",
+      reviewReference: "SEC34-REVIEW",
+      confirmedQuarantine: true,
+      lines: [{ sourceLineId: row.sourceLineId, sourceBatchId: row.sourceBatchId, quantity: 1, condition: "expired" }],
+    };
+    const rejectedGst = await post(f, { ...basePayload, noteKind: "gst_credit_note" }, key(), "/quote");
+    expect(rejectedGst.statusCode).toBe(409);
+    expect(rejectedGst.json().message).toMatch(/Sec 34\(2\)/);
+
+    const allowedComm = await post(f, { ...basePayload, noteKind: "commercial_credit_note" }, key(), "/quote");
+    expect(allowedComm.statusCode, allowedComm.body).toBe(200);
+    expect(allowedComm.json().data.noteKind).toBe("commercial_credit_note");
+    expect(allowedComm.json().data.totals.cgstPaise).toBe(0);
+    expect(allowedComm.json().data.totals.sgstPaise).toBe(0);
+    expect(allowedComm.json().data.totals.payablePaise).toBe(900);
+  });
 });

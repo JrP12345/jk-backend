@@ -1,0 +1,225 @@
+import mongoose, { Schema } from "mongoose";
+import { pharmacyPartySnapshotSchema } from "./PharmacyParty.ts";
+
+export const CHALLAN_MOVEMENT_REASONS = [
+  "sale_on_approval",
+  "quantity_unknown",
+  "stock_transfer_same_state",
+  "job_work",
+  "exhibition_or_testing",
+] as const;
+export type ChallanMovementReason = (typeof CHALLAN_MOVEMENT_REASONS)[number];
+
+export const CONVERTIBLE_CHALLAN_REASONS = new Set<ChallanMovementReason>([
+  "sale_on_approval",
+  "quantity_unknown",
+]);
+
+export const CHALLAN_STATUSES = [
+  "open",
+  "dispatched",
+  "partial",
+  "converted",
+  "returned",
+] as const;
+
+const batchAllocationSchema = new Schema({
+  batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch", required: true },
+  batchNumber: { type: String, required: true },
+  expiryDate: { type: Date, required: true },
+  expiryPrecision: { type: String, required: true },
+  expiryValue: { type: String, required: true },
+  mrpPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  unitRatePaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  billedQuantity: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  freeQuantity: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  quantity: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  convertedQuantity: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  returnedQuantity: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+}, { _id: false });
+
+const challanLineSchema = new Schema({
+  lineId: { type: String, required: true },
+  medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true },
+  description: { type: String, required: true },
+  manufacturer: { type: String },
+  hsnCode: { type: String, required: true },
+  unitCode: { type: String, required: true },
+  taxTreatment: { type: String, enum: ["taxable", "exempt", "nil_rated"], required: true },
+  gstRate: { type: Number, required: true, min: 0 },
+  unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number },
+  priceBasis: { type: String, enum: ["ptr", "pts", "wholesale_default", "manual", "contract"], required: true },
+  packs: { type: Number, min: 0, validate: Number.isSafeInteger },
+  looseUnits: { type: Number, min: 0, validate: Number.isSafeInteger },
+  billedQuantity: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  freePacks: { type: Number, min: 0, validate: Number.isSafeInteger },
+  freeLooseUnits: { type: Number, min: 0, validate: Number.isSafeInteger },
+  freeQuantity: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  scheme: {
+    type: new Schema({
+      mode: { type: String, enum: ["none", "manual", "configured", "preset"], required: true },
+      label: { type: String, trim: true, maxlength: 40 },
+      buyQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+      freeQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+      unit: { type: String, enum: ["base", "pack"] },
+    }, { _id: false }),
+    default: undefined,
+  },
+  billedRateNumeratorPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  billedRateDenominatorUnits: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  quantity: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  tradeDiscountBps: { type: Number, default: 0, min: 0, max: 10000, validate: Number.isSafeInteger },
+  lineDiscountPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  taxableAmountPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  cgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  sgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  utgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  igstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  totalAmountPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  convertedQuantity: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  returnedQuantity: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  batches: { type: [batchAllocationSchema], required: true },
+}, { _id: true });
+
+const schema = new Schema({
+  organizationId: { type: Schema.Types.ObjectId, ref: "Organization", required: true },
+  locationId: { type: Schema.Types.ObjectId, ref: "Location", required: true },
+  challanNumber: { type: String, required: true },
+  financialYear: { type: String, required: true },
+  series: { type: String, required: true },
+  issuedAt: { type: Date, required: true, immutable: true },
+  movementReason: { type: String, enum: [...CHALLAN_MOVEMENT_REASONS], required: true },
+  reasonNotes: { type: String, maxlength: 500 },
+  status: { type: String, enum: ["open", "dispatched", "partial", "converted", "returned"], default: "open", required: true },
+  revision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  stockDeducted: { type: Boolean, default: true, required: true },
+  operationKey: { type: String, required: true },
+  inventoryMode: { type: String, enum: ["tracked", "billing_only"], required: true },
+  sellerSnapshot: {
+    legalName: { type: String, required: true },
+    address: { type: String, required: true },
+    city: String,
+    pincode: String,
+    stateCode: { type: String, required: true },
+    gstin: { type: String, required: true },
+    wholesaleDrugLicenceNumbers: [String],
+    authorisedSignatory: { type: String, required: true },
+    profileRevision: { type: Number, required: true },
+  },
+  buyerId: { type: Schema.Types.ObjectId, ref: "PharmacyParty", required: false },
+  destinationLocationId: { type: Schema.Types.ObjectId, ref: "Location" },
+  transferId: { type: Schema.Types.ObjectId, ref: "PharmacyTransfer" },
+  buyerSnapshot: { type: pharmacyPartySnapshotSchema, required: true },
+  placeOfSupply: { type: String, required: true },
+  taxMode: { type: String, enum: ["sgst", "utgst", "igst"], required: true },
+  isInterstate: { type: Boolean, required: true },
+  supplyBasis: { type: String, enum: ["billing_state", "shipping_state"], required: true },
+  totals: {
+    invoiceDiscountPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+    taxablePaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+    cgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+    sgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+    utgstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+    igstPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+    roundOffPaise: { type: Number, default: 0, min: -99, max: 99, validate: Number.isSafeInteger },
+    payablePaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  },
+  lines: { type: [challanLineSchema], required: true },
+  dispatch: {
+    type: new Schema({
+      mode: { type: String, enum: ["counter_pickup", "delivery"], default: "delivery" },
+      status: { type: String, enum: ["not_dispatched", "packed", "dispatched", "in_transit", "delivered"], default: "not_dispatched" },
+      revision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+      shippingAddress: String,
+      shippingCity: String,
+      shippingStateCode: String,
+      shippingPinCode: String,
+      transporterName: String,
+      transporterId: String,
+      transportMode: { type: String, enum: ["road", "rail", "air", "ship"] },
+      vehicleNo: String,
+      vehicleType: { type: String, enum: ["regular", "over_dimensional"] },
+      consignmentRef: String,
+      consignmentDate: String,
+      distanceKm: { type: Number, min: 0, validate: Number.isSafeInteger },
+      packageCount: { type: Number, min: 1, validate: Number.isSafeInteger },
+      grossWeightKg: { type: Number, min: 0 },
+      packingNotes: String,
+      packedAt: Date,
+      dispatchedAt: Date,
+      deliveredAt: Date,
+      updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    }, { _id: false }),
+    default: undefined,
+  },
+  eWayBill: {
+    type: new Schema({
+      applicable: { type: Boolean, default: false },
+      mandatoryReason: { type: String, maxlength: 200 },
+      thresholdPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+      status: { type: String, enum: ["not_applicable", "pending", "part_b_pending", "generated", "failed", "cancelled"], default: "not_applicable" },
+      providerMode: { type: String, enum: ["none", "irp_integrated", "gsp_api", "manual_portal"] },
+      ewbNo: { type: String, trim: true },
+      ewbDate: { type: String, trim: true },
+      validUntil: { type: String, trim: true },
+      transMode: { type: String, enum: ["road", "rail", "air", "ship"] },
+      transporterId: { type: String, trim: true },
+      transporterName: { type: String, trim: true },
+      transDocNo: { type: String, trim: true },
+      transDocDate: { type: String, trim: true },
+      vehicleNo: { type: String, trim: true },
+      vehicleType: { type: String, enum: ["regular", "over_dimensional"] },
+      distanceKm: { type: Number, min: 0, validate: Number.isSafeInteger },
+      errorMessage: { type: String, maxlength: 500 },
+      cancelReason: { type: String, maxlength: 200 },
+      cancelledAt: { type: Date },
+      updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    }, { _id: false }),
+    default: undefined,
+  },
+  convertedInvoiceId: { type: Schema.Types.ObjectId, ref: "Invoice", default: undefined },
+  convertedInvoiceNumber: { type: String },
+  convertedAt: { type: Date },
+  convertedBy: { type: Schema.Types.ObjectId, ref: "User" },
+  conversions: {
+    type: [
+      new Schema(
+        {
+          invoiceId: { type: Schema.Types.ObjectId, ref: "Invoice", required: true },
+          invoiceNumber: { type: String, required: true },
+          convertedAt: { type: Date, required: true },
+          convertedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          totalPaise: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+          units: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+        },
+        { _id: false },
+      ),
+    ],
+    default: undefined,
+  },
+  returnedAt: { type: Date },
+  returnedBy: { type: Schema.Types.ObjectId, ref: "User" },
+  returnReason: { type: String },
+  partialReturns: {
+    type: [
+      new Schema(
+        {
+          returnedAt: { type: Date, required: true },
+          returnedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          reason: { type: String, required: true },
+          units: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+        },
+        { _id: false },
+      ),
+    ],
+    default: undefined,
+  },
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+}, { timestamps: true });
+
+schema.index({ organizationId: 1, challanNumber: 1 }, { unique: true });
+schema.index({ organizationId: 1, locationId: 1, operationKey: 1 }, { unique: true });
+schema.index({ organizationId: 1, locationId: 1, buyerId: 1, issuedAt: -1, _id: -1 });
+schema.index({ organizationId: 1, locationId: 1, status: 1, _id: -1 });
+
+export const PharmacyDeliveryChallan = mongoose.model("PharmacyDeliveryChallan", schema);

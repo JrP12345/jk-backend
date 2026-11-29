@@ -29,7 +29,8 @@ export async function requestPharmacyReportExport(req: FastifyRequest) {
     if (pending.length >= 3) throw new CommandError(409, "Wait for your pending branch exports before requesting another");
     // Serialize the per-actor queue bound against competing requests.
     await User.updateOne({ _id: scope.actorId }, { $inc: { __v: 1 } }, { session, timestamps: false });
-    const { kind, ...filters } = input;
+    const { kind, gstRateBps, ...restFilters } = input;
+    const filters = { ...restFilters, ...(gstRateBps !== undefined ? { gstRate: gstRateBps / 100 } : {}) };
     const row = await createWithSession(PharmacyReportExport, { ...scope, kind, filters, state: "queued", expiresAt: new Date(Date.now() + 7 * 86400000) }, session);
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_REPORT_EXPORT_REQUESTED", category: "ADMIN", targetModel: "PharmacyReportExport", targetId: row._id, details: { kind: input.kind } }, session);
     return String(row._id);

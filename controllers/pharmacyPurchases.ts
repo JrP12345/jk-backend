@@ -10,6 +10,10 @@ import { PharmacyInventoryError } from "../utilities/pharmacyInventory.ts";
 import { purchaseScope, scopedParty, scopedPurchase, savePharmacyParty, savePharmacyPurchaseDraft } from "../services/PharmacyPurchaseDraftService.ts";
 import { object, identifier } from "../schemas/pharmacyPurchases.ts";
 import { successResponse, errorResponse, escapeRegex } from "../utilities/helpers.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
+import { Location } from "../models/Location.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { B2B_CUSTOMER_TYPES, evaluateWholesaleEligibility, PHARMACY_CUSTOMER_TYPES } from "../utilities/pharmacyWholesaleEligibility.ts";
 
 function dto(row: any) { const value = typeof row.toObject === "function" ? row.toObject() : row; const { _id, __v: _version, normalizedName: _name, normalizedInvoiceNumber: _invoice, ...fields } = value; return { ...fields, id: String(_id) }; }
 function failure(reply: FastifyReply, error: unknown) {
@@ -36,14 +40,18 @@ export async function listPharmacyPurchaseProducts(req: FastifyRequest, reply: F
 async function list(req: FastifyRequest, reply: FastifyReply, parties: boolean) {
   reply.header("Cache-Control", "no-store");
   try {
-    const query = object(req.query, ["locationId", "cursor", "limit", "search", "kind", "archived", "supplierId", "status", "unlinked", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
+    const query = object(req.query, ["locationId", "cursor", "limit", "search", "kind", "customerType", "archived", "supplierId", "status", "unlinked", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     const limit = query.limit === undefined ? 25 : Number(query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || query.search !== undefined && (typeof query.search !== "string" || query.search.length > 100) ||
-        query.kind !== undefined && !["supplier", "customer"].includes(query.kind) || query.archived !== undefined && !["true", "false"].includes(query.archived) ||
+        query.kind !== undefined && !["supplier", "customer"].includes(query.kind) ||
+        query.customerType !== undefined && query.customerType !== "b2b" && !(PHARMACY_CUSTOMER_TYPES as readonly string[]).includes(query.customerType) ||
+        query.archived !== undefined && !["true", "false"].includes(query.archived) ||
         query.status !== undefined && !["draft", "posted"].includes(query.status) || query.unlinked !== undefined && query.unlinked !== "true" || parties && (query.supplierId !== undefined || query.status !== undefined || query.unlinked !== undefined)) throw new CommandError(400, "Invalid list filters or page size");
     const filter: any = { organizationId: scope.organizationId, ...(parties ? { locationIds: scope.locationId, archived: query.archived === "true" } : { locationId: scope.locationId }),
       ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) };
     if (parties && query.kind) filter.kinds = query.kind;
+    if (parties && query.customerType === "b2b") filter.customerType = { $in: [...B2B_CUSTOMER_TYPES] };
+    else if (parties && query.customerType) filter.customerType = query.customerType;
     if (!parties && query.supplierId) filter.supplierId = identifier(query.supplierId);
     if (!parties && query.status) filter.status = query.status;
     if (!parties && query.unlinked === "true") filter.purchaseOrderId = { $exists: false };
@@ -54,6 +62,23 @@ async function list(req: FastifyRequest, reply: FastifyReply, parties: boolean) 
   } catch (error) { return failure(reply, error); }
 }
 export async function readPharmacyParty(req: FastifyRequest, reply: FastifyReply) { return read(req, reply, true); }
+export async function readPharmacyPartyWholesaleEligibility(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    const id = (req.params as { id: string }).id, locationId = (req.query as { locationId?: string }).locationId;
+    const { scope, party } = await scopedParty(req, id, locationId);
+    const [sellerProfile, location] = await Promise.all([
+      PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).lean(),
+      Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
+    ]);
+    const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
+    return reply.send(successResponse({
+      partyId: String(party._id),
+      customerType: party.customerType || "retail",
+      ...evaluateWholesaleEligibility({ sellerProfile, capability: location?.pharmacyCapability, party, todayKey }),
+    }));
+  } catch (error) { return failure(reply, error); }
+}
 export async function readPharmacyPurchase(req: FastifyRequest, reply: FastifyReply) { return read(req, reply, false); }
 async function read(req: FastifyRequest, reply: FastifyReply, parties: boolean) {
   reply.header("Cache-Control", "no-store");

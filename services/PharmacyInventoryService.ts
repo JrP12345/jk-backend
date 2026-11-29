@@ -20,9 +20,11 @@ type CounterMedicine = InstanceType<typeof Medicine>;
 type CounterBatch = InstanceType<typeof MedicineBatch>;
 type CounterBatchWrite = { batch: CounterBatch; beforeQuantity: number; beforeStatus: CounterBatch["status"] };
 type CounterBatchWrites = Map<string, CounterBatchWrite>;
+export type CounterBatchAllocation = { batchId: string; quantity: number };
 const counterPreparations = new WeakMap<CounterStockPreparation, {
   medicine: CounterMedicine; batches: CounterBatch[]; quantity: number; locationId: string;
   session: mongoose.ClientSession; transaction: object; locationPin?: { done: boolean }; batchWrites?: CounterBatchWrites;
+  selectedAllocations?: CounterBatchAllocation[];
 }>();
 
 function transactionIdentity(session: mongoose.ClientSession): object {
@@ -34,9 +36,9 @@ function transactionIdentity(session: mongoose.ClientSession): object {
 }
 
 /** Fresh read shared by pricing and allocation. No client/cache evidence is accepted. */
-export async function prepareCounterStock(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain = false, validateLot = createCapturedLotValidator()) {
+export async function prepareCounterStock(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain = false, validateLot = createCapturedLotValidator(), batchAllocations?: CounterBatchAllocation[]) {
   const inventory = await MedicineBatch.find({ medicineId: medicine._id }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(5001).session(session);
-  return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, inventory);
+  return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, inventory, undefined, undefined, batchAllocations);
 }
 
 /** Read the usual counter cart in one bounded query, preserving the per-product review limit. */
@@ -53,10 +55,10 @@ export async function createCounterStockPreparer(medicines: CounterMedicine[], s
   const owned = new Set(medicines), locationPin = { done: false };
   const transaction = session?.inTransaction() ? transactionIdentity(session) : null;
   const batchWrites = retain && batchPersistence ? new Map<string, CounterBatchWrite>() : undefined;
-  const prepare = async (medicine: CounterMedicine, quantity: number) => {
+  const prepare = async (medicine: CounterMedicine, quantity: number, batchAllocations?: CounterBatchAllocation[]) => {
     if (!owned.has(medicine) || session && (!session.inTransaction() || transaction !== transactionIdentity(session))) throw new PharmacyInventoryError("Counter stock read changed; refresh the sale");
     const rows = grouped ? grouped.get(String(medicine._id)) || [] : await MedicineBatch.find({ medicineId: medicine._id }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(5001).session(session);
-    return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, rows, locationPin, batchWrites);
+    return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, rows, locationPin, batchWrites, batchAllocations);
   };
   return Object.assign(prepare, { commitBatches: async () => {
     if (!batchWrites?.size) return;
@@ -76,25 +78,49 @@ export async function createCounterStockPreparer(medicines: CounterMedicine[], s
   } });
 }
 
-function prepareCounterInventory(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain: boolean, validateLot: ReturnType<typeof createCapturedLotValidator>, inventory: CounterBatch[], locationPin?: { done: boolean }, batchWrites?: CounterBatchWrites) {
+function prepareCounterInventory(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain: boolean, validateLot: ReturnType<typeof createCapturedLotValidator>, inventory: CounterBatch[], locationPin?: { done: boolean }, batchWrites?: CounterBatchWrites, batchAllocations?: CounterBatchAllocation[]) {
   assertSaleAllowed(medicine);
   if (String(medicine.locationId) !== scope.locationId || medicine.deletedAt) throw new PharmacyInventoryError("Medicine is not assigned to the selected location", 404);
   if (!inventory.length || inventory.length > 5000 || inventory.some(lot => lot.lotVersion !== 1 || String(lot.locationId) !== scope.locationId || String(lot.organizationId) !== scope.organizationId)) throw new CommandError(409, "Counter stock needs captured owned lots within the review bound");
   for (const lot of inventory) validateLot(lot, medicine.unitDefinition, scope.organizationId);
   if (!Number.isSafeInteger(medicine.stockQuantity) || medicine.stockQuantity < 0 || inventory.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n) !== BigInt(medicine.stockQuantity)) throw new CommandError(409, "Counter lot and aggregate stock do not reconcile");
   const now = new Date(), batches = inventory.filter(batch => !saleBlocked(batch) && batch.status === "active" && batch.expiryDate > now && batch.quantity > 0);
-  let remaining = quantity;
   const selected: Array<{ batch: CounterBatch; quantity: number }> = [];
-  for (const batch of batches) {
-    if (!remaining) break;
-    const take = Math.min(remaining, batch.quantity); selected.push({ batch, quantity: take }); remaining -= take;
+  if (batchAllocations?.length) {
+    const byId = new Map(batches.map(batch => [String(batch._id), batch]));
+    const seen = new Set<string>();
+    let sum = 0;
+    for (const allocation of batchAllocations) {
+      if (!Number.isSafeInteger(allocation.quantity) || allocation.quantity <= 0 || seen.has(allocation.batchId)) {
+        throw new CommandError(400, `Invalid batch allocation quantity for ${medicine.name}`);
+      }
+      seen.add(allocation.batchId);
+      const batch = byId.get(allocation.batchId);
+      if (!batch || batch.quantity < allocation.quantity) {
+        throw new CommandError(409, `Selected batch for ${medicine.name} is unavailable, expired, blocked, or has insufficient stock`);
+      }
+      selected.push({ batch, quantity: allocation.quantity });
+      sum += allocation.quantity;
+    }
+    if (sum !== quantity) {
+      throw new CommandError(400, `Allocated batch quantities (${sum}) must match requested quantity (${quantity}) for ${medicine.name}`);
+    }
+  } else {
+    let remaining = quantity;
+    for (const batch of batches) {
+      if (!remaining) break;
+      const take = Math.min(remaining, batch.quantity); selected.push({ batch, quantity: take }); remaining -= take;
+    }
+    if (remaining) throw new CommandError(409, "Insufficient eligible batch stock; refresh the sale");
   }
-  if (remaining) throw new CommandError(409, "Insufficient eligible batch stock; refresh the sale");
   let preparation: CounterStockPreparation | undefined;
   if (retain) {
     requireStockTransaction(session);
     preparation = Object.freeze({ [counterProof]: true as const });
-    counterPreparations.set(preparation, { medicine, batches, quantity, locationId: scope.locationId, session: session!, transaction: transactionIdentity(session!), locationPin, batchWrites });
+    counterPreparations.set(preparation, {
+      medicine, batches, quantity, locationId: scope.locationId, session: session!, transaction: transactionIdentity(session!), locationPin, batchWrites,
+      ...(batchAllocations?.length ? { selectedAllocations: selected.map(row => ({ batchId: String(row.batch._id), quantity: row.quantity })) } : {}),
+    });
   }
   return { selected, preparation };
 }
@@ -122,6 +148,12 @@ export interface DispenseAuditContext extends RestrictedSupplyContext {
   invoiceId?: string | mongoose.Types.ObjectId;
   dispensedBy?: string | mongoose.Types.ObjectId;
   dispensedByName?: string;
+  notes?: string;
+  wholesaleSupply?: {
+    billedQuantity: number;
+    freeQuantity: number;
+    schemeLabel?: string;
+  };
 }
 
 export interface BatchAddInput {
@@ -262,9 +294,10 @@ export async function dispenseMedicineFEFO(
     const restricted = prepared?.medicine.scheduleType === "general" ? null : await prepareRestrictedSupply(medicineId, locationId, dispenseQuantity, auditContext);
 
     const now = new Date();
-    const batches = prepared ? prepared.batches.filter(batch => !saleBlocked(batch) && batch.status === "active" && batch.expiryDate > now && batch.quantity > 0) : await MedicineBatch.find({
+    const batches = prepared ? prepared.batches.filter(batch => !saleBlocked(batch) && (batch as any).stockOwnership !== "consignment" && batch.status === "active" && batch.expiryDate > now && batch.quantity > 0) : await MedicineBatch.find({
       medicineId,
       locationId,
+      stockOwnership: { $ne: "consignment" },
       "saleControl.blocked": { $ne: true },
       status: "active",
       expiryDate: { $gt: now },
@@ -316,8 +349,8 @@ export async function dispenseMedicineFEFO(
         throw new PharmacyInventoryError(`Insufficient stock or concurrent modification for medicine ${medicine.name}`, 409);
       }
       await recordRestrictedSupply(restricted, [{ batchNumber: medicine.batchNumber || "", expiryDate: medicine.expiryDate || undefined, quantity: dispenseQuantity }]);
-      await appendStockMovement(medicine, "dispense", medicine.stockQuantity - dispenseQuantity, [], session,
-        { actorId: auditContext?.dispensedBy ? String(auditContext.dispensedBy) : undefined });
+      await appendStockMovement(medicine, auditContext?.movementKind || "dispense", medicine.stockQuantity - dispenseQuantity, [], session,
+        { actorId: auditContext?.dispensedBy ? String(auditContext.dispensedBy) : undefined, reason: auditContext?.movementKind === "challan_out" ? "challan_out" : undefined, disposition: auditContext?.movementKind === "challan_out" ? "challan_out" : undefined, notes: auditContext?.notes, wholesaleSupply: auditContext?.wholesaleSupply });
       const storedTax = await Medicine.findOne({ _id: medicine._id, locationId }).select("hsnCode gstRate").lean().session(session);
       await pinLocation();
       return { dispensedBatches: [], totalCost: dispenseQuantity * medicine.price, pricedAllocations: [{
@@ -331,34 +364,48 @@ export async function dispenseMedicineFEFO(
       throw new PharmacyInventoryError(`Insufficient batch stock. Required: ${dispenseQuantity}, Available: ${structuredQuantity}`, 409);
     }
 
-    let remainingToDispense = dispenseQuantity;
+    const allocationsToDeduct: Array<{ batch: CounterBatch; quantity: number }> = [];
+    if (prepared?.selectedAllocations?.length) {
+      const byBatchId = new Map(batches.map(batch => [String(batch._id), batch]));
+      for (const wanted of prepared.selectedAllocations) {
+        const target = byBatchId.get(wanted.batchId);
+        if (!target || target.quantity < wanted.quantity) {
+          throw new PharmacyInventoryError(`Selected batch for ${medicine.name} has insufficient stock; refresh the sale`, 409);
+        }
+        allocationsToDeduct.push({ batch: target, quantity: wanted.quantity });
+      }
+    } else {
+      let remainingToDispense = dispenseQuantity;
+      for (const batch of batches) {
+        if (remainingToDispense <= 0) break;
+        const qtyFromThisBatch = Math.min(batch.quantity, remainingToDispense);
+        allocationsToDeduct.push({ batch, quantity: qtyFromThisBatch });
+        remainingToDispense -= qtyFromThisBatch;
+      }
+      if (remainingToDispense !== 0) {
+        throw new PharmacyInventoryError("Unable to allocate the requested quantity from medicine batches", 409);
+      }
+    }
+
     const dispensedBatches: Array<{ batchId: string; batchNumber: string; quantity: number }> = [];
     let totalCost = 0;
     // Read before saving hydrated batches, since save may persist schema defaults.
     const storedTaxRows = prepared ? batches : await MedicineBatch.find({ _id: { $in: batches.map(batch => batch._id) }, medicineId, locationId })
       .select("hsnCode gstRate").lean().session(session);
 
-    for (const batch of batches) {
-      if (remainingToDispense <= 0) break;
-
-      const qtyFromThisBatch = Math.min(batch.quantity, remainingToDispense);
+    for (const { batch, quantity: qtyFromThisBatch } of allocationsToDeduct) {
       const beforeQuantity = batch.quantity, beforeStatus = batch.status;
       batch.quantity -= qtyFromThisBatch;
       if (batch.quantity === 0) batch.status = "depleted";
       if (prepared?.batchWrites) prepared.batchWrites.set(String(batch._id), { batch, beforeQuantity, beforeStatus });
       else await batch.save(queryOptions);
 
-      remainingToDispense -= qtyFromThisBatch;
       dispensedBatches.push({
         batchId: batch._id.toString(),
         batchNumber: batch.batchNumber,
         quantity: qtyFromThisBatch,
       });
       totalCost += qtyFromThisBatch * batch.sellingPrice;
-    }
-
-    if (remainingToDispense !== 0) {
-      throw new PharmacyInventoryError("Unable to allocate the requested quantity from medicine batches", 409);
     }
 
     const updated = await Medicine.findOneAndUpdate(
@@ -373,11 +420,11 @@ export async function dispenseMedicineFEFO(
 
     await recordRestrictedSupply(restricted, dispensedBatches.map(lot => ({ ...lot, expiryDate: batches.find(batch => String(batch._id) === lot.batchId)!.expiryDate })));
 
-    await appendStockMovement(medicine, "dispense", medicine.stockQuantity - dispenseQuantity,
+    await appendStockMovement(medicine, auditContext?.movementKind || "dispense", medicine.stockQuantity - dispenseQuantity,
       originalBatchQuantities.filter(original => original.quantity !== original.batch.quantity).map(original => ({
         batchId: original.batch._id, beforeQuantity: original.quantity, afterQuantity: original.batch.quantity,
         quantityDelta: original.batch.quantity - original.quantity,
-      })), session, { actorId: auditContext?.dispensedBy ? String(auditContext.dispensedBy) : undefined });
+      })), session, { actorId: auditContext?.dispensedBy ? String(auditContext.dispensedBy) : undefined, reason: auditContext?.movementKind === "challan_out" ? "challan_out" : undefined, disposition: auditContext?.movementKind === "challan_out" ? "challan_out" : undefined, notes: auditContext?.notes, wholesaleSupply: auditContext?.wholesaleSupply });
     // Lean reads preserve missing legacy tax fields; hydrated schema defaults must not become tax evidence.
     await pinLocation();
     return { dispensedBatches, totalCost, pricedAllocations: dispensedBatches.map(allocation => {

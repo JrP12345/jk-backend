@@ -20,9 +20,18 @@ export async function requirePharmacyStaff(req: FastifyRequest, reply: FastifyRe
 }
 
 export function requirePharmacyAction(action: PharmacyAction) {
+  return requireAnyPharmacyAction([action]);
+}
+
+export function requireAnyPharmacyAction(actions: PharmacyAction[]) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!await pharmacyRequestAllows(req, action)) return reply.code(403).send(errorResponse("Pharmacy action permission is required"));
-    if (!PHARMACY_NEW_ACTIVITY.has(action) || action === "dispense" || action === "adjustStock") return;
+    let matched: PharmacyAction | undefined;
+    for (const action of actions) {
+      if (await pharmacyRequestAllows(req, action)) { matched = action; break; }
+    }
+    if (!matched) return reply.code(403).send(errorResponse("Pharmacy action permission is required"));
+    const requiresActiveLocation = actions.every(action => PHARMACY_NEW_ACTIVITY.has(action));
+    if (!requiresActiveLocation || matched === "dispense" || matched === "adjustStock") return;
     const params = req.params as { id?: string };
     const body = req.body as { locationId?: string; medicineId?: string } | undefined;
     const query = req.query as { locationId?: string };
@@ -38,7 +47,7 @@ export function requirePharmacyAction(action: PharmacyAction) {
     const location = await Location.findById(locationId).select("pharmacyCapability").lean();
     if (location?.pharmacyCapability?.enabled === false) return reply.code(409).send(errorResponse("Pharmacy is disabled at this location"));
     // Mutation checks belong inside recorded transactions, after replay lookup.
-    if (action === "viewRxQueue") {
+    if (matched === "viewRxQueue") {
       if (!access.organizationId) return reply.code(404).send(errorResponse("Organization not found"));
       const entitlement = await getOrganizationProductEntitlements(access.organizationId);
       if (entitlement.enforcement && (!entitlement.active || !entitlement.pharmacyLocationIds.includes(locationId))) return reply.code(402).send(errorResponse("An active pharmacy product is required for new dispensing work"));

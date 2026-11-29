@@ -25,7 +25,14 @@ export function invoiceExtractionProjection(raw: unknown) {
   const items = fields.Items?.valueArray;
   if (!Array.isArray(items) || !items.length || items.length > 100) throw new CommandError(409, "OCR requires 1 to 100 explicit invoice items; use manual entry for other documents");
   return { supplier: content(fields.VendorName), invoiceNumber: content(fields.InvoiceId), invoiceDate: content(fields.InvoiceDate), invoiceTotal: content(fields.InvoiceTotal),
-    rows: items.map((item: any, index: number) => { const row = item?.valueObject || {}; return { line: index + 1, description: content(row.Description), productCode: content(row.ProductCode), quantity: content(row.Quantity), unit: content(row.Unit), unitPrice: content(row.UnitPrice), amount: content(row.Amount), taxRate: content(row.TaxRate), confidencePercent: typeof item.confidence === "number" && item.confidence >= 0 && item.confidence <= 1 ? Math.round(item.confidence * 100) : null }; }) };
+    rows: items.map((item: any, index: number) => {
+      const row = item?.valueObject || {};
+      const rawQty = content(row.Quantity);
+      const plusMatch = rawQty.match(/^\s*(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)\s*$/);
+      const quantity = plusMatch ? plusMatch[1] : rawQty;
+      const freeQuantity = content(row.FreeQuantity) || content(row.SchemeFree) || content(row.FreeQty) || (plusMatch ? plusMatch[2] : "0");
+      return { line: index + 1, description: content(row.Description), productCode: content(row.ProductCode), quantity, freeQuantity, unit: content(row.Unit), unitPrice: content(row.UnitPrice), amount: content(row.Amount), taxRate: content(row.TaxRate), confidencePercent: typeof item.confidence === "number" && item.confidence >= 0 && item.confidence <= 1 ? Math.round(item.confidence * 100) : null };
+    }) };
 }
 async function json(response: Response) {
   const reader = response.body?.getReader(); if (!reader) throw Error("Empty provider response");

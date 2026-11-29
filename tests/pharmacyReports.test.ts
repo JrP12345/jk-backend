@@ -109,7 +109,32 @@ describe("Bounded source-based pharmacy reports and reviewed CSV", () => {
     expect((await get(f, "stock", `&organizationId=${other.organizationId}`)).statusCode).toBe(403);
   });
   it("returns only authorized catalogue choices and retains report continuity after pharmacy capability disable", async () => {
-    const f = await fixture(["PHARMACY_VIEW_REPORTS", "PHARMACY_VIEW_STOCK"]), catalogue = await app.inject({ method: "GET", url: `/api/pharmacy/reports?locationId=${f.locationId}`, headers: f.headers }); expect(catalogue.statusCode).toBe(200); expect(catalogue.json().data.items.map((row: any) => row.kind)).not.toContain("valuation");
+    const f = await fixture(["PHARMACY_VIEW_REPORTS", "PHARMACY_VIEW_STOCK", "PHARMACY_VIEW_SALES"]), catalogue = await app.inject({ method: "GET", url: `/api/pharmacy/reports?locationId=${f.locationId}`, headers: f.headers }); expect(catalogue.statusCode).toBe(200); expect(catalogue.json().data.items.map((row: any) => row.kind)).not.toContain("valuation");
+    const { PharmacyTaxProfile } = await import("../models/PharmacyTaxProfile.ts");
+    await PharmacyTaxProfile.updateOne(
+      { organizationId: f.organizationId, locationId: f.locationId },
+      { $set: { registration: "composition" } },
+    );
+    const compCatalogue = await app.inject({ method: "GET", url: `/api/pharmacy/reports?locationId=${f.locationId}`, headers: f.headers });
+    expect(compCatalogue.statusCode).toBe(200);
+    const compKinds = compCatalogue.json().data.items.map((row: any) => row.kind);
+    expect(compKinds).not.toContain("gstr1_b2b");
+    expect(compKinds).not.toContain("gstr1_cdn");
+    expect(compKinds).not.toContain("gstr1_hsn");
+    const filteredGstr1Export = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/reports/gstr1/json-export",
+      headers: f.headers,
+      payload: {
+        kind: "gstr1_b2b",
+        filters: {
+          locationId: f.locationId,
+          expectedDigest: "a".repeat(64),
+          customerId: String(new mongoose.Types.ObjectId()),
+        },
+      },
+    });
+    expect(filteredGstr1Export.statusCode).toBe(400);
     await Location.updateOne({ _id: f.locationId }, { $set: { "pharmacyCapability.enabled": false } }); expect((await get(f, "stock")).statusCode).toBe(200);
   });
   it("exports only the reviewed page, neutralizes formulas/CR and requires transactional audit", async () => {

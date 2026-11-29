@@ -1,4 +1,3 @@
-import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { invoiceBalancePaise } from "./InvoicePaymentService.ts";
 import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
@@ -67,7 +66,11 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     let creditDueAt: Date | undefined;
     const newCredit = input.expectedTotalPaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0);
     const ownerOverride = Boolean(input.creditOverrideReference);
-    if (ownerOverride && req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may override customer credit policy");
+    if (ownerOverride && req.user?.role !== "root") {
+      if (!await pharmacyRequestAllows(req, "overrideCreditPolicy")) {
+        throw new CommandError(403, "Credit override permission (PHARMACY_OVERRIDE_CREDIT_LIMIT or organization owner) is required");
+      }
+    }
     let customer: { anonymous: boolean; partyId?: mongoose.Types.ObjectId; revision?: number; name?: string; address?: string; phone?: string } = { anonymous: true };
     if (pickup) customer = { anonymous: true, name: decryptField(pickup.customerNameCiphertext), phone: decryptField(pickup.phoneCiphertext) };
     if (input.customerId) {
@@ -79,7 +82,7 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
         if (policy.termsDays) creditDueAt = new Date(now.getTime() + policy.termsDays * 86400000);
         if (policy.limitPaise != null || policy.blockOverdue) {
           // The customer write above serializes competing new credit across all of this customer's branches.
-          const invoices = await Invoice.find({ organizationId: scope.organizationId, kind: "pharmacy", "customerSnapshot.partyId": party._id, deletedAt: null, status: { $in: ["unpaid", "partially_paid"] } }).select("kind currency totalAmount amountPaid balanceDue creditedPaise refundedPaise payments.amount payments.operationKey creditDueAt").limit(2001).maxTimeMS(3000).session(session).lean();
+          const invoices = await Invoice.find({ organizationId: scope.organizationId, kind: "pharmacy", "customerSnapshot.partyId": party._id, deletedAt: null, status: { $in: ["unpaid", "partially_paid"] } }).select("kind currency totalAmount amountPaid balanceDue creditedPaise creditAdjustedInPaise creditAdjustedOutPaise refundedPaise payments.amount payments.operationKey creditDueAt").limit(2001).maxTimeMS(3000).session(session).lean();
           if (invoices.length > 2000 || invoices.reduce((sum, invoice) => sum + invoice.payments.length, 0) > 5000) throw new CommandError(409, "Customer credit history exceeds its safe review budget; settle or review outstanding invoices");
           let outstanding = 0n, overdue = false;
           for (const invoice of invoices) { if (invoice.currency !== "INR") throw new CommandError(409, "Customer credit currency needs review"); const balance = invoiceBalancePaise(invoice, true).balancePaise; outstanding += BigInt(balance); if (balance > 0 && invoice.creditDueAt && invoice.creditDueAt <= now) overdue = true; }
@@ -93,16 +96,27 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     if (prepared.calculation.totals.payablePaise !== input.expectedTotalPaise || input.confirmationMode === "current_total" && prepared.captured.some(line => line.grossAmountPaise - line.discountPaise !== input.lines.find(wanted => wanted.lineId === line.calculationLineId)?.expectedLineTotalPaise)) throw new CommandError(409, "Current prices differ from the confirmed amounts; review the updated sale", { code: "COUNTER_TOTAL_CHANGED" });
     const invoiceId = new mongoose.Types.ObjectId(), dispenseId = new mongoose.Types.ObjectId(), issuedAt = new Date();
     const captured = prepared.captured.map(line => ({ ...line, _id: new mongoose.Types.ObjectId() })), calculation = prepared.calculation;
+    const sx = input.scheduleXControl;
+    const sxFields = sx && typeof sx === "object" ? {
+      vaultCustodyVerified: sx.vaultCustodyVerified === true,
+      ...(typeof sx.prescriptionCopyRef === "string" ? { prescriptionCopyRef: sx.prescriptionCopyRef } : {}),
+      ...(typeof sx.prescriberName === "string" ? { prescriberName: sx.prescriberName } : {}),
+      ...(typeof sx.prescriberRegNo === "string" ? { prescriberRegNo: sx.prescriberRegNo } : {}),
+    } : {};
+    if (sx?.vaultCustodyVerified === true && req.user?.role !== "root" && !await pharmacyRequestAllows(req, "dispense")) {
+      throw new CommandError(403, "Schedule X / narcotic dispensing permission (PHARMACY_DISPENSE_RESTRICTED) is required");
+    }
     await timings.measure("stock", async () => { for (const line of captured) {
       if (prepared.inventoryMode === "billing_only") {
-        if (external) {
-          const reviewed = await prepareRestrictedSupply(String(line.medicineId), scope.locationId, line.quantity, { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedBy: scope.actorId, dispensedAt: issuedAt, externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 });
+        if (external || sx?.vaultCustodyVerified) {
+          const reviewed = await prepareRestrictedSupply(String(line.medicineId), scope.locationId, line.quantity, { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedBy: scope.actorId, dispensedAt: issuedAt, ...(external ? { externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}), ...sxFields });
           await recordRestrictedSupply(reviewed, line.pricingAllocations.map((lot: any) => ({ batchNumber: lot.batchNumber, expiryDate: lot.expiryDate, quantity: lot.quantity })));
         }
         continue;
       }
       const result = await dispenseMedicineFEFO(String(line.medicineId), scope.locationId, line.quantity, session, { dispensedBy: scope.actorId,
-        ...(external ? { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedAt: issuedAt, externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}) }, prepared.stockPreparations.get(line.calculationLineId));
+        organizationId: scope.organizationId, invoiceId, dispenseId, dispensedAt: issuedAt,
+        ...(external ? { externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}), ...sxFields }, prepared.stockPreparations.get(line.calculationLineId));
       if (JSON.stringify(result.dispensedBatches) !== JSON.stringify(line.batches)) throw new CommandError(409, "Eligible lots changed; refresh the sale");
     }
       await prepared.commitStockBatches?.();
@@ -116,6 +130,7 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     // Retain the existing boundary for identified recipient evidence at high invoice values.
     if (totals.payablePaise >= 5_000_000 && (!customer.name || !customer.address) && !external) throw new CommandError(409, "Record actual recipient name/address before this high-value counter invoice");
     const invoice = new Invoice({ _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation, creditAtIssuePaise: totals.payablePaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0), ...(creditDueAt ? { creditDueAt } : {}),
+      ...(ownerOverride ? { creditOverride: { reference: input.creditOverrideReference, reason: "Counter credit policy override", approvedBy: scope.actorId, approvedAt: issuedAt } } : {}),
       organizationId: scope.organizationId, locationId: scope.locationId, currency: "INR", documentVersion: 2, issuedAt, ...numbering, taxDocument,
       items: lines.map(line => ({ pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, calculationLineId: line.calculationLineId, description: line.description,
         quantity: line.quantity, amount: line.amount, totalItemAmount: line.lineAmount, hsnSacCode: line.hsnSacCode, gstRate: line.gstRate, unitCode: line.unitCode, taxTreatment: line.taxTreatment,

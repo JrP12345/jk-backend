@@ -2,7 +2,15 @@ import mongoose, { Schema } from "mongoose";
 import { pharmacyTaxAmounts } from "./pharmacyDocumentSchema.ts";
 
 const quantity = { type: Number, required: true, min: 1, validate: Number.isSafeInteger };
+const nonNegativeInt = { type: Number, min: 0, validate: Number.isSafeInteger };
 const money = { type: Number, required: true, min: 0, validate: Number.isFinite };
+const schemeSnapshot = new Schema({
+  mode: { type: String, enum: ["none", "manual", "preset", "configured"], required: true },
+  label: { type: String, maxlength: 40 },
+  buyQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+  freeQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+  unit: { type: String, enum: ["base", "pack"] },
+}, { _id: false });
 const line = new Schema({
   ...pharmacyTaxAmounts,
   taxTreatment: String,
@@ -10,8 +18,23 @@ const line = new Schema({
   taxReviewReference: String,
   calculationLineId: String,
   unitSnapshot: { version: Number, baseUnit: String, packUnit: String, unitsPerPack: Number, outerPackUnit: String, packsPerOuter: Number },
+  manufacturer: String,
+  wholesalePriceBasis: String,
+  tradeDiscountBps: { type: Number, min: 0, max: 10000, validate: Number.isSafeInteger },
+  lineDiscountPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+  packs: nonNegativeInt,
+  looseUnits: nonNegativeInt,
+  billedQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+  freePacks: nonNegativeInt,
+  freeLooseUnits: nonNegativeInt,
+  freeQuantity: nonNegativeInt,
+  billedRateNumeratorPaise: nonNegativeInt,
+  billedRateDenominatorUnits: { type: Number, min: 1, validate: Number.isSafeInteger },
+  scheme: { type: schemeSnapshot, default: undefined },
   pricingAllocations: [new Schema({ batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch" }, batchNumber: String,
-    expiryDate: Date, expiryPrecision: String, expiryValue: String, mrpPaise: Number, quantity, unitPrice: money, hsnCode: String, gstRate: Number }, { _id: false })],
+    expiryDate: Date, expiryPrecision: String, expiryValue: String, mrpPaise: Number, unitRatePaise: Number,
+    billedQuantity: nonNegativeInt, freeQuantity: nonNegativeInt,
+    quantity, unitPrice: money, hsnCode: String, gstRate: Number }, { _id: false })],
   medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true },
   description: { type: String, required: true },
   quantity,
@@ -80,8 +103,14 @@ schema.pre("validate", function () {
         (!retail && item.prescriptions.reduce((sum, rx) => sum + rx.quantity, 0) !== item.quantity) ||
         (retail && (!item.calculationLineId || !item.unitSnapshot || (this.inventoryMode === "tracked" ? !item.batches.length : item.batches.length !== 0 || item.pricingAllocations.length !== 1 || Boolean(item.pricingAllocations[0]?.batchId)))) ||
         (item.batches.length > 0 && item.batches.reduce((sum, batch) => sum + batch.quantity, 0) !== item.quantity) ||
+        ((item.billedQuantity !== undefined || item.freeQuantity !== undefined) && (!Number.isSafeInteger(item.billedQuantity) || item.billedQuantity! < 1 || !Number.isSafeInteger(item.freeQuantity) || item.freeQuantity! < 0 || item.billedQuantity! + item.freeQuantity! !== item.quantity)) ||
+        (item.pricingAllocations.some(lot => lot.billedQuantity !== undefined || lot.freeQuantity !== undefined) && (
+          item.pricingAllocations.some(lot => !Number.isSafeInteger(lot.billedQuantity) || lot.billedQuantity! < 0 || !Number.isSafeInteger(lot.freeQuantity) || lot.freeQuantity! < 0 || lot.billedQuantity! + lot.freeQuantity! !== lot.quantity) ||
+          (item.billedQuantity !== undefined && item.pricingAllocations.reduce((s, lot) => s + (lot.billedQuantity ?? 0), 0) !== item.billedQuantity) ||
+          (item.freeQuantity !== undefined && item.pricingAllocations.reduce((s, lot) => s + (lot.freeQuantity ?? 0), 0) !== item.freeQuantity)
+        )) ||
         Math.abs(item.amount * item.quantity - (item.baseAmountPaise != null ? item.baseAmountPaise / 100 : item.lineAmount)) > 0.000001 ||
-        (item.grossAmountPaise !== undefined && (item.baseAmountPaise! + item.cgstPaise! + item.sgstPaise! !== item.grossAmountPaise || item.lineAmount !== item.grossAmountPaise / 100)))) {
+        (item.grossAmountPaise !== undefined && (item.baseAmountPaise! + item.cgstPaise! + item.sgstPaise! + (item.utgstPaise ?? 0) + (item.igstPaise ?? 0) !== item.grossAmountPaise || item.lineAmount !== item.grossAmountPaise / 100)))) {
     throw new Error("Dispense source quantities and amounts do not reconcile");
   }
 });

@@ -1,5 +1,5 @@
 import { CommandError } from "../services/CommandReceiptService.ts";
-export type TransferAction = "create" | "approve" | "dispatch" | "receive" | "resolve" | "cancel";
+export type TransferAction = "create" | "approve" | "prepare_documents" | "dispatch" | "receive" | "resolve" | "cancel";
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
 export interface TransferInput {
   locationId: string; expectedRevision?: number; destinationLocationId?: string; sourceMedicineId?: string; destinationMedicineId?: string; sourceBatchId?: string;

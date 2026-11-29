@@ -89,11 +89,13 @@ export async function getCounterInvoice(req: FastifyRequest, reply: FastifyReply
 export async function listCounterInvoices(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   try {
-    const query = object(req.query, ["locationId", "cursor", "customerId", "search", "status", "startDate", "endDate", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
+    const query = object(req.query, ["locationId", "cursor", "customerId", "search", "status", "invoiceType", "startDate", "endDate", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     const customerId = query.customerId === undefined ? undefined : identifier(query.customerId);
     const search = query.search === undefined ? "" : text(query.search, "sale search", 0, 100);
     const status = query.status === undefined ? "all" : text(query.status, "sale status", 1, 20);
     if (!["all", "paid", "unpaid"].includes(status)) throw new CommandError(400, "Invalid sale payment filter");
+    const invoiceType = query.invoiceType === undefined ? "all" : text(query.invoiceType, "invoice type", 1, 10);
+    if (!["all", "B2B", "B2C"].includes(invoiceType)) throw new CommandError(400, "Invalid invoice type filter");
     if ((query.startDate === undefined) !== (query.endDate === undefined)) throw new CommandError(400, "Choose both sale dates");
     const startDate = query.startDate === undefined ? undefined : calendarDate(query.startDate);
     const endDate = query.endDate === undefined ? undefined : calendarDate(query.endDate);
@@ -115,6 +117,7 @@ export async function listCounterInvoices(req: FastifyRequest, reply: FastifyRep
     }
     if (customerId && !await PharmacyParty.exists({ _id: customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer" })) throw new CommandError(404, "Customer not found at this branch");
     const rows = await Invoice.find({ kind: "pharmacy", organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null,
+      ...(invoiceType !== "all" ? { invoiceType } : {}),
       ...(customerId ? { "customerSnapshot.partyId": customerId } : {}),
       ...(period ? { issuedAt: { $gte: locationDayRange(period.startDate, period.timezone).start, $lte: locationDayRange(period.endDate, period.timezone).end } } : {}),
       ...(trimmedSearch ? { $or: [
@@ -124,7 +127,7 @@ export async function listCounterInvoices(req: FastifyRequest, reply: FastifyRep
       ] } : {}),
       ...(status === "paid" ? { status: "paid" } : status === "unpaid" ? { status: { $in: ["unpaid", "partially_paid"] } } : {}),
       ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {})
-    }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion").sort({ _id: -1 }).limit(26).maxTimeMS(3000).lean();
+    }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion invoiceType placeOfSupply isInterstate").sort({ _id: -1 }).limit(26).maxTimeMS(3000).lean();
     const page = rows.slice(0, 25);
     return reply.send(successResponse({ ...(customerId ? { customerId, locationId: scope.locationId } : {}), ...(period ? { period } : {}), items: page.map(({ _id, ...fields }: any) => ({ ...fields, id: String(_id) })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
   } catch (error) { return searchFailure(reply, error, "Sale"); }

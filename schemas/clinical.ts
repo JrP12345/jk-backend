@@ -24,6 +24,27 @@ export const createMedicineSchema = {
       stockQuantity: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
       price: { type: "number", minimum: 0 },
       costPrice: { type: "number", minimum: 0 },
+      wholesalePricing: { type: "object", additionalProperties: false, properties: {
+        defaultRatePaise: { type: "integer", minimum: 0, maximum: 100_000_000_000 },
+        ptrPaise: { type: "integer", minimum: 0, maximum: 100_000_000_000 },
+        ptsPaise: { type: "integer", minimum: 0, maximum: 100_000_000_000 },
+        schemes: {
+          type: "array",
+          maxItems: 10,
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["label", "buyQuantity", "freeQuantity", "unit"],
+            properties: {
+              label: { type: "string", minLength: 1, maxLength: 40 },
+              buyQuantity: { type: "integer", minimum: 1, maximum: 1_000_000 },
+              freeQuantity: { type: "integer", minimum: 1, maximum: 1_000_000 },
+              unit: { type: "string", enum: ["base", "pack"] },
+              active: { type: "boolean" },
+            },
+          },
+        },
+      } },
       expiryDate: { type: "string", minLength: 1 },
       batchNumber: { type: "string", minLength: 1 },
       billingSupply: { type: "object", additionalProperties: false, required: ["batchNumber", "expiry", "mrpPaise"], properties: {

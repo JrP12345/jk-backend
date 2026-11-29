@@ -11,6 +11,13 @@ const schema = new Schema({
   transportReference: { type: String, required: true, immutable: true }, reviewReference: { type: String, required: true, immutable: true },
   createdBy: id("User"), approvedBy: { type: Schema.Types.ObjectId, ref: "User" }, approvedAt: Date, dispatchedAt: Date,
   status: { type: String, enum: ["draft", "approved", "in_transit", "closed", "cancelled"], required: true, default: "draft" },
+  transferTaxKind: { type: String, enum: ["same_gstin_challan", "inter_branch_igst_invoice", "inter_branch_same_state_invoice"], default: "same_gstin_challan" },
+  challanId: { type: Schema.Types.ObjectId, ref: "PharmacyDeliveryChallan" },
+  challanNumber: { type: String },
+  interBranchInvoiceId: { type: Schema.Types.ObjectId, ref: "Invoice" },
+  interBranchInvoiceNumber: { type: String },
+  destinationPurchaseId: { type: Schema.Types.ObjectId, ref: "PharmacyPurchase" },
+  destinationPurchaseInvoiceNumber: { type: String },
   revision: { ...count, default: 0 }, dispatchedQuantity: { ...count, default: 0 }, receivedQuantity: { ...count, default: 0 },
   quarantinedQuantity: { ...count, default: 0 }, lostQuantity: { ...count, default: 0 }, returnedQuantity: { ...count, default: 0 },
 }, { timestamps: true });
@@ -36,7 +43,7 @@ for (const operation of ["deleteOne", "deleteMany", "findOneAndDelete", "replace
 export const PharmacyTransfer = mongoose.model("PharmacyTransfer", schema);
 
 const eventSchema = new Schema({ organizationId: id("Organization"), transferId: id("PharmacyTransfer"), locationId: id("Location"), actorId: id("User"),
-  revision: count, action: { type: String, enum: ["create", "approve", "dispatch", "receive", "resolve", "cancel"], required: true },
+  revision: count, action: { type: String, enum: ["create", "approve", "prepare_documents", "dispatch", "receive", "resolve", "cancel"], required: true },
   quantity: count, disposition: String, reviewReference: { type: String, required: true }, operationKey: { type: String, required: true },
   batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch" }, createdAt: { type: Date, default: Date.now, immutable: true },
 });

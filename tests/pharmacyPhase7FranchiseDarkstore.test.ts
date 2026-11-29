@@ -1,0 +1,253 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
+import { beforeAll, describe, expect, it } from "vitest";
+import { app } from "../index.ts";
+import { Invoice } from "../models/Invoice.ts";
+import { Location } from "../models/Location.ts";
+import { Medicine } from "../models/Medicine.ts";
+import { OrgMember } from "../models/OrgMember.ts";
+import { Organization } from "../models/Organization.ts";
+import { PharmacyGlobalProduct } from "../models/PharmacyGlobalProduct.ts";
+import { Role } from "../models/Role.ts";
+import { User } from "../models/User.ts";
+import { createAuthSession } from "../utilities/helpers.ts";
+
+const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+
+beforeAll(async () => {
+  await app.ready();
+  await Promise.all(Object.values(mongoose.models).map(m => m.init()));
+});
+
+async function setupOrg(name: string) {
+  const organizationId = (
+    await Organization.create({ name: `${name} ${uid()}`, city: "Ahmedabad", countryCode: "IN", currency: "INR" })
+  ).id;
+  const locationId = (
+    await Location.create({
+      organizationId,
+      name: `${name} Branch`,
+      city: "Ahmedabad",
+      facilityType: "pharmacy",
+      pharmacyCapability: { enabled: true, retailEnabled: true, wholesaleEnabled: true, inventoryMode: "tracked", revision: 1 },
+    })
+  ).id;
+  const permissions = [
+    "MANAGE_ORGANIZATION",
+    "MANAGE_MEDICINES",
+    "PHARMACY_MANAGE_CATALOG",
+    "PHARMACY_VIEW_PURCHASES",
+    "PHARMACY_MANAGE_PURCHASES",
+    "PHARMACY_VIEW_SALES",
+    "PHARMACY_SELL",
+    "PHARMACY_VIEW_REPORTS",
+  ];
+  const roleName = `fd_role_${uid()}`;
+  await Role.create({ organizationId, name: roleName, permissions });
+  const user = await User.create({
+    name: "Franchise Darkstore Tester",
+    email: `fd_${uid()}@example.com`,
+    role: roleName,
+  });
+  await OrgMember.create({ organizationId, userId: user.id, role: roleName, locationAccess: { mode: "all", locationIds: [] } });
+  const session = await createAuthSession({
+    id: user.id,
+    role: roleName,
+    email: user.email!,
+    organization_id: organizationId,
+  });
+  return { organizationId, locationId, userId: user.id, token: session.accessToken };
+}
+
+describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
+  it("enforces HQ catalog lock on franchisee adoption and reconciles royalty/pooled rebates", async () => {
+    const hq = await setupOrg("HQ");
+    const franchisee = await setupOrg("Franchisee");
+
+    const agRes = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/franchise/agreements",
+      headers: { authorization: `Bearer ${hq.token}` },
+      payload: {
+        locationId: hq.locationId,
+        franchiseeOrganizationId: franchisee.organizationId,
+        franchiseeLocationId: franchisee.locationId,
+        agreementCode: "FR-LOCK-01",
+        royaltyBps: 400,
+        pooledRebateBps: 150,
+        catalogLocked: true,
+        approvedCatalogItems: [{ genericName: "Paracetamol", maxPricePaise: 3500, allowPriceOverride: false }],
+      },
+    });
+    expect(agRes.statusCode).toBe(201);
+    const agreementId = agRes.json().data._id;
+
+    const unapprovedGlobal = await PharmacyGlobalProduct.create({
+      provider: "reviewed",
+      sourceId: `UNAPP-${uid()}`,
+      name: `Unapproved Drug ${uid()}`,
+      genericName: "Azithromycin",
+      source: { release: "2026", reference: "CDCI", licenceSha256: "a", reviewReference: "r", fileSha256: "b", rowSha256: "c", importedAt: new Date() },
+    });
+
+    const blockedAdopt = await app.inject({
+      method: "POST",
+      url: `/api/pharmacy/catalogue/global/${unapprovedGlobal.id}/adopt`,
+      headers: { authorization: `Bearer ${franchisee.token}` },
+      payload: {
+        locationId: franchisee.locationId,
+        expectedRevision: 1,
+        sellingPricePaise: 2000,
+        category: "tablet",
+        unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+        confirmedIdentity: true,
+      },
+    });
+    expect(blockedAdopt.statusCode).toBe(409);
+    expect(blockedAdopt.json().message).toContain("Franchise catalog lock");
+
+    const approvedGlobal = await PharmacyGlobalProduct.create({
+      provider: "reviewed",
+      sourceId: `APP-${uid()}`,
+      name: `Approved Para ${uid()}`,
+      genericName: "Paracetamol",
+      source: { release: "2026", reference: "CDCI", licenceSha256: "a", reviewReference: "r", fileSha256: "b", rowSha256: "c", importedAt: new Date() },
+    });
+
+    const okAdopt = await app.inject({
+      method: "POST",
+      url: `/api/pharmacy/catalogue/global/${approvedGlobal.id}/adopt`,
+      headers: { authorization: `Bearer ${franchisee.token}` },
+      payload: {
+        locationId: franchisee.locationId,
+        expectedRevision: 1,
+        sellingPricePaise: 3000,
+        category: "tablet",
+        unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+        confirmedIdentity: true,
+      },
+    });
+    expect(okAdopt.statusCode).toBe(200);
+
+    await Invoice.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      organizationId: new mongoose.Types.ObjectId(franchisee.organizationId),
+      locationId: new mongoose.Types.ObjectId(franchisee.locationId),
+      kind: "pharmacy",
+      invoiceNumber: `FR-INV-${uid()}`,
+      subtotal: 20000,
+      taxAmount: 0,
+      totalAmount: 20000,
+      status: "unpaid",
+      items: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const recRes = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/franchise/royalty-reconcile",
+      headers: { authorization: `Bearer ${hq.token}` },
+      payload: { locationId: hq.locationId, agreementId, periodLabel: "2026-11", reference: "NOV-SETTLE-1" },
+    });
+    expect(recRes.statusCode).toBe(201);
+    expect(recRes.json().data.royaltyPaise).toBe(80000);
+    expect(recRes.json().data.pooledRebatePaise).toBe(30000);
+  });
+
+  it("executes dark-store bin/wave picking, pharmacist approval gate, pack verify, handover, and RTO failure resolution", async () => {
+    const ctx = await setupOrg("DarkStore");
+    const auth = { authorization: `Bearer ${ctx.token}` };
+
+    const medA = await Medicine.create({
+      locationId: ctx.locationId,
+      name: `Med A ${uid()}`,
+      genericName: "Amox",
+      category: "tablet",
+      scheduleType: "schedule_h",
+      binLocation: "B-04",
+      price: 100,
+      stockQuantity: 10,
+      unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+    });
+    const medB = await Medicine.create({
+      locationId: ctx.locationId,
+      name: `Med B ${uid()}`,
+      genericName: "Para",
+      category: "tablet",
+      scheduleType: "general",
+      binLocation: "A-01",
+      price: 50,
+      stockQuantity: 10,
+      unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+    });
+
+    const unapprovedWave = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/courier/wave-pick",
+      headers: auth,
+      payload: {
+        locationId: ctx.locationId,
+        waveCode: "W01",
+        recipientName: "Online Customer",
+        recipientPincode: "380015",
+        pharmacistApproved: false,
+        lines: [
+          { medicineId: medA.id, quantity: 2 },
+          { medicineId: medB.id, quantity: 1 },
+        ],
+      },
+    });
+    expect(unapprovedWave.statusCode).toBe(409);
+
+    const waveRes = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/courier/wave-pick",
+      headers: auth,
+      payload: {
+        locationId: ctx.locationId,
+        waveCode: "W01",
+        recipientName: "Online Customer",
+        recipientPincode: "380015",
+        pharmacistApproved: true,
+        lines: [
+          { medicineId: medA.id, quantity: 2 },
+          { medicineId: medB.id, quantity: 1 },
+        ],
+      },
+    });
+    expect(waveRes.statusCode).toBe(201);
+    expect(waveRes.json().data.pickLines[0].binLocation).toBe("A-01");
+    expect(waveRes.json().data.pickLines[1].binLocation).toBe("B-04");
+    const shipmentId = waveRes.json().data._id;
+
+    const packRes = await app.inject({
+      method: "POST",
+      url: `/api/pharmacy/courier/shipments/${shipmentId}/pack-verify`,
+      headers: auth,
+      payload: { locationId: ctx.locationId },
+    });
+    expect(packRes.statusCode).toBe(200);
+    expect(packRes.json().data.status).toBe("packed");
+
+    const handRes = await app.inject({
+      method: "POST",
+      url: `/api/pharmacy/courier/shipments/${shipmentId}/handover`,
+      headers: auth,
+      payload: { locationId: ctx.locationId, riderHandoverRef: "RIDER-88", provider: "manual" },
+    });
+    expect(handRes.statusCode).toBe(200);
+    expect(handRes.json().data.status).toBe("booked");
+
+    const failRes = await app.inject({
+      method: "POST",
+      url: `/api/pharmacy/courier/shipments/${shipmentId}/resolve-failure`,
+      headers: auth,
+      payload: { locationId: ctx.locationId, status: "rto", remarks: "Customer unavailable", returnRestocked: true, paymentReconciled: true },
+    });
+    expect(failRes.statusCode).toBe(200);
+    expect(failRes.json().data.status).toBe("rto");
+    expect(failRes.json().data.returnRestocked).toBe(true);
+    expect(failRes.json().data.paymentReconciled).toBe(true);
+  });
+});

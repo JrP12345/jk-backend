@@ -2,8 +2,24 @@ import { object, identifier, whole, text } from "./pharmacyPurchases.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { pharmacyCollectionInput } from "./pharmacyCollections.ts";
 import { externalPrescriptionReference } from "./pharmacyExternalPrescriptions.ts";
+function parseScheduleXControl(raw: unknown) {
+  if (raw === undefined) return undefined;
+  const sx = object(raw, ["vaultCustodyVerified", "prescriptionCopyRef", "prescriberName", "prescriberRegNo"]);
+  return {
+    vaultCustodyVerified: sx.vaultCustodyVerified === true,
+    ...(typeof sx.prescriptionCopyRef === "string" && sx.prescriptionCopyRef.trim()
+      ? { prescriptionCopyRef: text(sx.prescriptionCopyRef, "duplicate prescription copy reference", 2, 120) }
+      : {}),
+    ...(typeof sx.prescriberName === "string" && sx.prescriberName.trim()
+      ? { prescriberName: text(sx.prescriberName, "prescriber name", 2, 120) }
+      : {}),
+    ...(typeof sx.prescriberRegNo === "string" && sx.prescriberRegNo.trim()
+      ? { prescriberRegNo: text(sx.prescriberRegNo, "prescriber registration number", 2, 100) }
+      : {}),
+  };
+}
 export function pharmacySaleInput(raw: unknown) {
-  const body = object(raw, ["locationId", "expectedInventoryMode", "pickup", "externalPrescription", "confirmationMode", "includeDocument", "expectedProfileRevision", "expectedTotalPaise", "expectedQuoteHash", "customerId", "expectedCustomerRevision", "invoiceDiscountPaise", "roundOffPaise", "lines", "payment", "creditOverrideReference", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "expectedInventoryMode", "pickup", "externalPrescription", "confirmationMode", "includeDocument", "expectedProfileRevision", "expectedTotalPaise", "expectedQuoteHash", "customerId", "expectedCustomerRevision", "invoiceDiscountPaise", "roundOffPaise", "lines", "payment", "creditOverrideReference", "scheduleXControl", "organizationId", "organization_id"]);
   if (body.expectedInventoryMode !== undefined && !["tracked", "billing_only"].includes(String(body.expectedInventoryMode))) throw new CommandError(400, "Invalid inventory mode");
   const pickup = body.pickup === undefined ? undefined : externalPrescriptionReference(body.pickup);
   if (pickup && (body.payment !== undefined || body.customerId !== undefined || body.externalPrescription !== undefined)) throw new CommandError(400, "Prepare a pickup bill without payment or another prescription/customer source; collect payment at handover");
@@ -30,6 +46,7 @@ export function pharmacySaleInput(raw: unknown) {
   const collected = payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0);
   if (payment && (payment.locationId !== body.locationId || payment.expectedPaymentRevision !== 0 || payment.expectedBalancePaise !== body.expectedTotalPaise ||
       !Number.isSafeInteger(collected) || collected! > body.expectedTotalPaise || !body.customerId && collected !== body.expectedTotalPaise)) throw new CommandError(400, "Counter payment must settle this new bill's confirmed total; only a recorded customer may retain a balance");
+  const scheduleXControl = parseScheduleXControl(body.scheduleXControl);
   return { locationId: identifier(body.locationId), ...(pickup ? { pickup } : {}), confirmationMode: currentTotal ? "current_total" as const : undefined, expectedProfileRevision: currentTotal ? undefined : whole(body.expectedProfileRevision, "issuer profile revision", Number.MAX_SAFE_INTEGER), expectedTotalPaise: whole(body.expectedTotalPaise, "confirmed total"),
     ...(body.includeDocument === true ? { includeDocument: true as const } : {}),
     ...(body.expectedInventoryMode !== undefined ? { expectedInventoryMode: body.expectedInventoryMode as "tracked" | "billing_only" } : {}),
@@ -37,12 +54,13 @@ export function pharmacySaleInput(raw: unknown) {
     ...(body.expectedQuoteHash !== undefined ? { expectedQuoteHash: body.expectedQuoteHash as string } : {}),
     ...(body.customerId !== undefined ? { customerId: identifier(body.customerId), expectedCustomerRevision: whole(body.expectedCustomerRevision, "customer revision", Number.MAX_SAFE_INTEGER - 1) } : {}),
     ...(creditOverrideReference ? { creditOverrideReference } : {}),
+    ...(scheduleXControl ? { scheduleXControl } : {}),
     invoiceDiscountPaise: body.invoiceDiscountPaise === undefined ? 0 : whole(body.invoiceDiscountPaise, "invoice discount"), roundOffPaise: roundOffPaise as number, lines, ...(payment ? { payment } : {}) };
 }
 
 /** A quote accepts intent only; all prices, units and revisions come from current records. */
 export function pharmacyQuoteInput(raw: unknown) {
-  const body = object(raw, ["locationId", "expectedInventoryMode", "pickup", "externalPrescription", "customerId", "invoiceDiscountPaise", "roundOffPaise", "lines", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "expectedInventoryMode", "pickup", "externalPrescription", "customerId", "invoiceDiscountPaise", "roundOffPaise", "lines", "scheduleXControl", "organizationId", "organization_id"]);
   if (!Array.isArray(body.lines)) throw new CommandError(400, "Select product lines before requesting a quote");
   const normalized = pharmacySaleInput({ ...body, expectedProfileRevision: 0, expectedTotalPaise: 0,
     ...(body.customerId !== undefined ? { expectedCustomerRevision: 0 } : {}),

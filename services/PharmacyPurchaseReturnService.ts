@@ -3,12 +3,14 @@ import type { FastifyRequest } from "fastify";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { PharmacyPurchaseReceipt } from "../models/PharmacyPurchaseReceipt.ts";
 import { PharmacyPurchaseReturn } from "../models/PharmacyPurchaseReturn.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { Medicine } from "../models/Medicine.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
 import { AuditLog } from "../models/AuditLog.ts";
-import { purchaseReturnInput } from "../schemas/pharmacyPurchaseReturns.ts";
+import { purchaseReturnInput, unlinkedSupplierReturnInput } from "../schemas/pharmacyPurchaseReturns.ts";
 import { identifier } from "../schemas/pharmacyPurchases.ts";
+import { allocateDeliveryChallanNumber } from "../utilities/invoiceNumber.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { allocateSourceCredit } from "./InvoiceCalculationService.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
@@ -18,6 +20,7 @@ import { requireStockTransaction, stockRevisionFilter } from "../utilities/pharm
 import { validateCapturedLot } from "../utilities/pharmacyLot.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
+import { recordSupplierReturnItcReversalInTransaction } from "./PharmacyItcService.ts";
 
 type Scope = Awaited<ReturnType<typeof purchaseScope>>;
 const operationScope = (scope: Scope) => `pharmacy-purchase-return:${scope.organizationId}:${scope.locationId}`;
@@ -120,13 +123,224 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
       const { expectedStockRevision: _stock, ...captured } = line; lines.push({ ...captured, movementId: movement._id });
     }
     purchase.settlementRevision++; await purchase.save({ session });
-    await createWithSession(PharmacyPurchaseReturn, { _id: returnId, organizationId: scope.organizationId, locationId: scope.locationId, purchaseId, supplierId: purchase.supplierId, supplierInvoiceNumber: purchase.supplierInvoiceNumber, actorId: scope.actorId, operationKey: key, settlementRevision: purchase.settlementRevision, createdAt: new Date(), reason: input.reason, reviewReference: input.reviewReference, expectedCreditPaise: prepared.expectedCreditPaise, lines }, session);
-    await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_PURCHASE_RETURN", category: "BILLING", targetModel: "PharmacyPurchaseReturn", targetId: returnId, details: { purchaseId, expectedCreditPaise: prepared.expectedCreditPaise, settlementRevision: purchase.settlementRevision, supplierCreditConfirmed: false } }, session);
+    const issuedAt = new Date();
+    const circularDocumentNumber =
+      input.circularDocumentNumber ||
+      (input.circularMode === "circular_72_option_b_challan"
+        ? (await allocateDeliveryChallanNumber(scope.locationId, issuedAt)).challanNumber
+        : undefined);
+    await createWithSession(
+      PharmacyPurchaseReturn,
+      {
+        _id: returnId,
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        returnKind: "purchase_linked",
+        purchaseId,
+        supplierId: purchase.supplierId,
+        supplierInvoiceNumber: purchase.supplierInvoiceNumber,
+        actorId: scope.actorId,
+        operationKey: key,
+        settlementRevision: purchase.settlementRevision,
+        circularMode: input.circularMode,
+        ...(circularDocumentNumber ? { circularDocumentNumber } : {}),
+        createdAt: issuedAt,
+        reason: input.reason,
+        reviewReference: input.reviewReference,
+        expectedCreditPaise: prepared.expectedCreditPaise,
+        lines,
+      },
+      session,
+    );
+    await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_PURCHASE_RETURN", category: "BILLING", targetModel: "PharmacyPurchaseReturn", targetId: returnId, details: { purchaseId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, circularDocumentNumber, settlementRevision: purchase.settlementRevision, supplierCreditConfirmed: false } }, session);
+    const calcTotals = (purchase.posting as any)?.calculation?.totals;
+    if (prepared.expectedCreditPaise > 0 && calcTotals && calcTotals.payablePaise > 0) {
+      const ratio = prepared.expectedCreditPaise / calcTotals.payablePaise;
+      await recordSupplierReturnItcReversalInTransaction({
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        actorId: scope.actorId,
+        returnId: String(returnId),
+        supplierId: purchase.supplierId,
+        supplierGstin: purchase.supplierSnapshot?.gstin || undefined,
+        invoiceNumber: purchase.supplierInvoiceNumber,
+        taxablePaise: Math.round((calcTotals.taxablePaise || 0) * ratio),
+        cgstPaise: Math.round((calcTotals.cgstPaise || 0) * ratio),
+        sgstPaise: Math.round((calcTotals.sgstPaise || 0) * ratio),
+        igstPaise: Math.round((calcTotals.igstPaise || 0) * ratio),
+        reason: input.reason,
+      }, session);
+    }
     await pinPharmacyContinuityLocation(scope.locationId, session);
-    const data = { returnId: String(returnId), purchaseId, locationId: scope.locationId, expectedCreditPaise: prepared.expectedCreditPaise, supplierCreditConfirmed: false, settlementRevision: purchase.settlementRevision, requestKey: key };
+    const data = { returnId: String(returnId), purchaseId, locationId: scope.locationId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, ...(circularDocumentNumber ? { circularDocumentNumber } : {}), supplierCreditConfirmed: false, settlementRevision: purchase.settlementRevision, requestKey: key };
     const saved = await OperationReceipt.updateOne({ scope: operationScope(scope), key }, { $set: { responseCiphertext: JSON.stringify({ version: 1, actorId: scope.actorId, data }) } }).session(session);
     if (saved.matchedCount !== 1) throw new CommandError(409, "Supplier return reservation changed; keep the same reference");
     return String(returnId);
   }), { writeConcern: { w: "majority" } });
   return { ...await recoverPurchaseReturn(req, input.locationId, key), replayed: command.replayed };
+}
+
+export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
+  const input = unlinkedSupplierReturnInput(req.body);
+  const scope = await purchaseScope(req, input.locationId);
+  const key = req.headers["idempotency-key"];
+  if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{8,100}$/.test(key)) {
+    throw new CommandError(428, "A stable Idempotency-Key is required for supplier expiry return");
+  }
+
+  const command = await executeRecordedCommand(
+    operationScope(scope),
+    key,
+    { actorId: scope.actorId, returnKind: "unlinked_expiry", ...input },
+    () =>
+      withTransaction(async session => {
+        requireStockTransaction(session);
+        const party = await PharmacyParty.findOne({
+          _id: input.supplierId,
+          organizationId: scope.organizationId,
+          locationIds: scope.locationId,
+          kinds: "supplier",
+          archived: false,
+        }).session(session);
+        if (!party) throw new CommandError(404, "Target supplier was not found at this branch");
+
+        const returnId = new mongoose.Types.ObjectId();
+        const issuedAt = new Date();
+        const lines: any[] = [];
+
+        for (const reqLot of input.lots) {
+          const batch = await MedicineBatch.findOne({
+            _id: reqLot.batchId,
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+          }).session(session);
+          if (!batch || batch.lotVersion !== 1 || !["active", "expired"].includes(batch.status) || batch.quantity < reqLot.quantity) {
+            throw new CommandError(409, "Unlinked return lot unavailable, insufficient quantity, or requires review");
+          }
+          const medicine = await Medicine.findOne({
+            _id: batch.medicineId,
+            locationId: scope.locationId,
+          }).session(session);
+          if (!medicine?.unitDefinition || medicine.stockRevision !== reqLot.expectedStockRevision) {
+            throw new CommandError(409, "Product stock changed; refresh expiry preparation before returning");
+          }
+          const inventory = await MedicineBatch.find({ medicineId: medicine._id }).limit(5001).session(session);
+          if (inventory.length > 5000 || inventory.some(lot => lot.lotVersion !== 1 || String(lot.locationId) !== scope.locationId)) {
+            throw new CommandError(409, "Supplier lot history needs inventory review");
+          }
+          for (const lot of inventory) validateCapturedLot(lot, medicine.unitDefinition, scope.organizationId);
+          if (inventory.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n) !== BigInt(medicine.stockQuantity)) {
+            throw new CommandError(409, "Supplier lots and physical aggregate do not reconcile");
+          }
+          const nextBatchQty = batch.quantity - reqLot.quantity;
+          const changed = await MedicineBatch.findOneAndUpdate(
+            { _id: batch._id, quantity: batch.quantity },
+            { $set: { quantity: nextBatchQty, status: nextBatchQty === 0 ? "depleted" : batch.status } },
+            { session },
+          );
+          if (!changed) throw new CommandError(409, "Supplier batch changed; refresh expiry preparation");
+          const updated = await Medicine.findOneAndUpdate(
+            { _id: medicine._id, locationId: scope.locationId, stockQuantity: medicine.stockQuantity, ...stockRevisionFilter(medicine.stockRevision) },
+            { $inc: { stockQuantity: -reqLot.quantity, stockRevision: 1 }, $set: { stockLedgerStartedAt: medicine.stockLedgerStartedAt || issuedAt } },
+            { session, returnDocument: "after" },
+          );
+          if (!updated) throw new CommandError(409, "Product stock changed; refresh expiry preparation");
+          const movement = await appendStockMovement(
+            medicine,
+            "purchase_return",
+            updated.stockQuantity,
+            [{ batchId: batch._id, beforeQuantity: batch.quantity, afterQuantity: nextBatchQty, quantityDelta: -reqLot.quantity }],
+            session,
+            {
+              actorId: scope.actorId,
+              clientRequestId: key,
+              returnId: String(returnId),
+              notes: `${input.circularMode}: ${input.reason}`,
+            },
+          );
+          lines.push({
+            batchId: batch._id,
+            medicineId: medicine._id,
+            batchNumber: batch.batchNumber,
+            quantity: reqLot.quantity,
+            expectedCreditPaise: reqLot.expectedCreditPaise,
+            movementId: movement._id,
+          });
+        }
+
+        const totalLineExpected = lines.reduce((sum, l) => sum + l.expectedCreditPaise, 0);
+        if (input.expectedCreditPaise !== totalLineExpected && lines.length === 1) {
+          lines[0].expectedCreditPaise = input.expectedCreditPaise;
+        }
+        const reconciledExpected = lines.reduce((sum, l) => sum + l.expectedCreditPaise, 0);
+        const circularDocumentNumber =
+          input.circularDocumentNumber ||
+          (input.circularMode === "circular_72_option_b_challan"
+            ? (await allocateDeliveryChallanNumber(scope.locationId, issuedAt)).challanNumber
+            : undefined);
+
+        await createWithSession(
+          PharmacyPurchaseReturn,
+          {
+            _id: returnId,
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            returnKind: "unlinked_expiry",
+            supplierId: party._id,
+            actorId: scope.actorId,
+            operationKey: key,
+            settlementRevision: 0,
+            circularMode: input.circularMode,
+            ...(circularDocumentNumber ? { circularDocumentNumber } : {}),
+            createdAt: issuedAt,
+            reason: input.reason,
+            reviewReference: input.reviewReference,
+            expectedCreditPaise: reconciledExpected,
+            lines,
+          },
+          session,
+        );
+
+        await createWithSession(
+          AuditLog,
+          {
+            organizationId: scope.organizationId,
+            userId: scope.actorId,
+            action: "PHARMACY_PURCHASE_RETURN",
+            category: "BILLING",
+            targetModel: "PharmacyPurchaseReturn",
+            targetId: returnId,
+            details: {
+              returnKind: "unlinked_expiry",
+              supplierId: party._id,
+              circularMode: input.circularMode,
+              circularDocumentNumber,
+              expectedCreditPaise: reconciledExpected,
+            },
+          },
+          session,
+        );
+        await pinPharmacyContinuityLocation(scope.locationId, session);
+        return String(returnId);
+      }),
+    { writeConcern: { w: "majority" } },
+  );
+
+  const saved = await PharmacyPurchaseReturn.findOne({
+    _id: command.resultId,
+    organizationId: scope.organizationId,
+    locationId: scope.locationId,
+  }).lean();
+  if (!saved) throw new CommandError(409, "Committed unlinked supplier return is not visible");
+  return {
+    returnId: String(saved._id),
+    returnKind: saved.returnKind,
+    supplierId: String(saved.supplierId),
+    locationId: String(saved.locationId),
+    circularMode: saved.circularMode,
+    ...(saved.circularDocumentNumber ? { circularDocumentNumber: saved.circularDocumentNumber } : {}),
+    expectedCreditPaise: saved.expectedCreditPaise,
+    createdAt: saved.createdAt,
+    replayed: command.replayed,
+  };
 }

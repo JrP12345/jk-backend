@@ -23,7 +23,7 @@ export async function getCounterOverview(req: FastifyRequest, reply: FastifyRepl
     const owned = { organizationId: new mongoose.Types.ObjectId(scope.organizationId), locationId: new mongoose.Types.ObjectId(scope.locationId) };
     const canStock = await pharmacyRequestAllows(req, "viewStock"), canTill = await pharmacyRequestAllows(req, "viewTill");
     const result = await withTransaction(async session => {
-      const sales = { ...owned, kind: "pharmacy", deletedAt: null, documentVersion: { $in: [1, 2] }, issuedAt: { $gte: start, $lte: asOf }, status: { $ne: "cancelled" } };
+      const sales = { ...owned, kind: "pharmacy", deletedAt: null, documentVersion: { $in: [1, 2, 4] }, issuedAt: { $gte: start, $lte: asOf }, status: { $ne: "cancelled" } };
       const [totals] = await Invoice.aggregate([{ $match: sales }, { $group: { _id: null, bills: { $sum: 1 }, salesPaise: { $sum: "$calculation.totals.payablePaise" }, captured: { $sum: { $cond: [{ $isNumber: "$calculation.totals.payablePaise" }, 1, 0] } } } }]).session(session).option({ maxTimeMS: 5000 });
       if (totals && (totals.captured !== totals.bills || !Number.isSafeInteger(totals.salesPaise) || totals.salesPaise < 0)) throw new CommandError(409, "Sales summary source needs review");
       const recent = await Invoice.find(sales).select("invoiceNumber issuedAt status calculation.totals.payablePaise").sort({ issuedAt: -1, _id: -1 }).limit(3).maxTimeMS(5000).session(session).lean();

@@ -52,17 +52,19 @@ export async function recordPharmacyCollection(scope: Scope, invoiceId: string, 
     if (!invoice || invoice.currency !== "INR") throw new CommandError(404, "Counter invoice not found");
     const before = invoiceBalancePaise(invoice, true), revision = invoice.paymentRevision ?? 0;
     if (!Number.isSafeInteger(revision) || revision < 0 || revision !== input.expectedPaymentRevision || before.balancePaise !== input.expectedBalancePaise) throw new CommandError(409, "Collection balance or revision changed; reload before receiving more money");
-    const drawer = await claimCashierDrawer(scope, invoice.currency, session);
-    if (capturedPaidAt && (!ownsOfflineDrawer(String(drawer!._id), scope.locationId) || !Number.isFinite(capturedPaidAt.getTime()) || capturedPaidAt > new Date(Date.now() + 60_000) || !invoice.issuedAt || capturedPaidAt < invoice.issuedAt)) throw new CommandError(409, "Captured collection time requires verified offline ownership and the original invoice time");
+    const bankOnlyB2B = invoice.documentVersion === 4 && input.entries.every(entry => ["bank", "neft_rtgs", "cheque"].includes(entry.paymentMethod));
+    const drawer = await claimCashierDrawer(scope, invoice.currency, session, !bankOnlyB2B);
+    if (capturedPaidAt && (!drawer || !ownsOfflineDrawer(String(drawer._id), scope.locationId) || !Number.isFinite(capturedPaidAt.getTime()) || capturedPaidAt > new Date(Date.now() + 60_000) || !invoice.issuedAt || capturedPaidAt < invoice.issuedAt)) throw new CommandError(409, "Captured collection time requires verified offline ownership and the original invoice time");
     const receiptId = new mongoose.Types.ObjectId(), paidAt = capturedPaidAt || new Date();
-    const result = appendInvoiceCollection(invoice, input.entries, { key, actorId: scope.actorId, receiptId, shiftId: drawer!._id, paidAt, strictLedger: true });
+    const result = appendInvoiceCollection(invoice, input.entries, { key, actorId: scope.actorId, receiptId, ...(drawer ? { shiftId: drawer._id } : {}), paidAt, strictLedger: true });
     if ((full || invoice.customerSnapshot?.anonymous) && result.balancePaise !== 0) throw new CommandError(409, "Full settlement is required for an anonymous customer or full-pay command; identified customers may retain a balance");
     invoice.paymentRevision = revision + 1;
     await invoice.save({ session });
     const cash = input.entries.filter(entry => entry.paymentMethod === "cash").reduce((sum, entry) => sum + entry.amountPaise, 0), cashChangePaise = input.cashTenderedPaise - cash;
     const receipt = await createWithSession<InstanceType<typeof InvoiceCollectionReceipt>>(InvoiceCollectionReceipt, {
       _id: receiptId, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, invoiceNumber: invoice.invoiceNumber, actorId: scope.actorId,
-      operationKey: key, currency: "INR", paidAt, ...result, creditedPaise: before.creditedPaise, revision: invoice.paymentRevision, shiftId: drawer!._id, drawerCode: drawer!.drawerCode,
+      operationKey: key, currency: "INR", paidAt, ...result, creditedPaise: before.creditedPaise, revision: invoice.paymentRevision,
+      ...(drawer ? { shiftId: drawer._id, drawerCode: drawer.drawerCode } : {}),
       cashTenderedPaise: input.cashTenderedPaise, cashChangePaise, evidenceMode: providerEvidence ? "provider_verified" : "staff_confirmed_manual", ...(providerEvidence ? { providerEvidence } : {}), entries: input.entries,
     }, session);
     await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: "PHARMACY_INVOICE_COLLECTION", category: "BILLING", targetModel: "InvoiceCollectionReceipt", targetId: receiptId,

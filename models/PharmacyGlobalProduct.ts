@@ -11,6 +11,10 @@ const schema = new Schema({
   sourceIds: { product: String, generic: String, supplier: String, substances: [String], dosageForms: [String], routes: [String] },
   sourceUpdatedOn: { type: String, default: "" },
   packSize: { type: String, maxlength: 200, default: "" }, barcodes: { type: [String], default: [] },
+  hsnCode: { type: String, trim: true, maxlength: 16 },
+  gstRate: { type: Number, min: 0, max: 28 },
+  taxClassification: { type: String, enum: ["taxable", "exempt", "nil_rated"], default: undefined },
+  unitDefinition: { type: Schema.Types.Mixed, default: undefined },
   revision: { type: Number, required: true, default: 1, min: 1, validate: Number.isSafeInteger },
   active: { type: Boolean, required: true, default: true },
   // Operator-reviewed catalogue availability survives later provider imports.

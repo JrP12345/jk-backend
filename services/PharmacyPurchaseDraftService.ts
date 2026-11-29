@@ -1,7 +1,9 @@
 import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import type { FastifyRequest } from "fastify";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
+import { PharmacyPurchaseOrder } from "../models/PharmacyPurchaseOrder.ts";
 import { Organization } from "../models/Organization.ts";
 import { Medicine } from "../models/Medicine.ts";
 import { AuditLog } from "../models/AuditLog.ts";
@@ -40,10 +42,17 @@ function requestKey(req: FastifyRequest) {
 export async function savePharmacyParty(req: FastifyRequest, id?: string, retail?: { createSeparateConfirmed: boolean }) {
   const input = partyInput(req.body, Boolean(id)), scope = await purchaseScope(req, input.locationId);
   const { locationId, expectedRevision, ...fields } = input;
+  const canManageSuppliers = await pharmacyRequestAllows(req, "managePurchases");
+  if (!canManageSuppliers && fields.kinds.includes("supplier")) {
+    throw new CommandError(403, "Pharmacy purchase permission is required to create or assign the supplier role");
+  }
   if ((fields.creditPolicy !== undefined || fields.memberDiscountBps !== undefined) && req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may change customer credit policy or member pricing");
   const save = () => withTransaction(async session => {
     requireStockTransaction(session);
     const current = id ? (await scopedParty(req, id, locationId)).party : null;
+    if (current && !canManageSuppliers && current.kinds.includes("supplier")) {
+      throw new CommandError(403, "Pharmacy purchase permission is required to modify supplier records");
+    }
     // Serialize business identities independently of deployment-time index preparation.
     const ownerLock = await Organization.updateOne({ _id: scope.organizationId }, { $inc: { __v: 1 } }, { session, timestamps: false });
     if (ownerLock.matchedCount !== 1) throw new CommandError(404, "Organization not found");
@@ -63,9 +72,11 @@ export async function savePharmacyParty(req: FastifyRequest, id?: string, retail
     const values = { ...fields, normalizedName: fields.name.normalize("NFKC").toLowerCase().replace(/\s+/g, " "), updatedBy: scope.actorId };
     let result;
     if (current) {
-      const { gstin, licence, ...present } = values;
+      const { gstin, licence, stateCode, shippingAddress, shippingStateCode, customerType, ...present } = values;
       result = await PharmacyParty.findOneAndUpdate({ _id: current._id, organizationId: scope.organizationId, locationIds: scope.locationId, revision: expectedRevision },
-        { $set: { ...present, ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}) }, $unset: { ...(!gstin ? { gstin: 1 } : {}), ...(!licence ? { licence: 1 } : {}) }, $inc: { revision: 1 } }, { session, returnDocument: "after", runValidators: true });
+        { $set: { ...present, customerType: customerType ?? (values.kinds.includes("customer") ? (current.customerType || "retail") : "retail"), ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), ...(stateCode ? { stateCode } : {}), ...(shippingAddress ? { shippingAddress } : {}), ...(shippingStateCode ? { shippingStateCode } : {}) },
+          $unset: { ...(!gstin ? { gstin: 1 } : {}), ...(!licence ? { licence: 1 } : {}), ...(!stateCode ? { stateCode: 1 } : {}), ...(!shippingAddress ? { shippingAddress: 1 } : {}), ...(!shippingStateCode ? { shippingStateCode: 1 } : {}) }, $inc: { revision: 1 } },
+        { session, returnDocument: "after", runValidators: true });
       if (!result) throw new CommandError(409, "Business party changed; reload before saving");
     } else result = await createWithSession<InstanceType<typeof PharmacyParty>>(PharmacyParty, { ...values, organizationId: scope.organizationId, createdBy: scope.actorId }, session);
     await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: current ? "PHARMACY_PARTY_UPDATED" : "PHARMACY_PARTY_CREATED", targetModel: "PharmacyParty", targetId: result._id, category: "ADMIN", details: { revision: result.revision, archived: result.archived, kinds: result.kinds, ...(fields.creditPolicy !== undefined ? { creditPolicy: fields.creditPolicy } : {}) } }, session);
@@ -83,6 +94,12 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
     if (organization?.currency !== "INR" || organization.countryCode !== "IN") throw new CommandError(409, "Purchase drafts require an explicitly configured India/INR organization");
     const current = id ? (await scopedPurchase(req, id, input.locationId)).draft : null;
     if (current && (current.status !== "draft" || current.revision !== input.expectedRevision)) throw new CommandError(409, "Purchase draft changed; reload before saving");
+    if (current?.linkedTransferId) throw new CommandError(409, "Transfer purchase facts are captured from the dispatch; resolve them through the transfer workflow");
+    if (current?.purchaseOrderId && String(current.purchaseOrderId) !== input.purchaseOrderId) throw new CommandError(409, "Retain the purchase order linked to this draft");
+    if (input.purchaseOrderId) {
+      const order = await PharmacyPurchaseOrder.findOne({ _id: input.purchaseOrderId, organizationId: scope.organizationId, locationId: scope.locationId, supplierId: input.supplierId, state: { $nin: ["draft", "cancelled", "rejected", "closed"] } }).session(session);
+      if (!order || input.lines.some(line => !order.lines.some(source => String(source.medicineId) === line.medicineId && source.unitSnapshot?.version === line.expectedUnitVersion))) throw new CommandError(409, "Choose exact products and units from an open order for this supplier and branch");
+    }
     const supplier = (await scopedParty(req, input.supplierId, input.locationId)).party;
     const today = locationDateKey(new Date(), await getLocationTimezone(input.locationId));
     if (supplier.archived || !supplier.kinds.includes("supplier") || !supplier.licence?.number || supplier.licence.validUntil && supplier.licence.validUntil < today) throw new CommandError(409, "Choose an active supplier with recorded licence details and no recorded expiry in the past");
@@ -92,6 +109,15 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
     if (await PharmacyPurchase.exists({ organizationId: scope.organizationId, supplierId: input.supplierId, invoiceFY: input.invoiceFY, normalizedInvoiceNumber: input.normalizedInvoiceNumber,
       ...(current ? { _id: { $ne: current._id } } : {}) }).session(session)) throw new CommandError(409, "This supplier invoice already exists in the business; reopen the existing record");
     const medicines = await Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: input.locationId, deletedAt: null }).session(session);
+    const { assertFranchiseCatalogCompliance } = await import("./PharmacyFranchiseService.ts");
+    for (const m of medicines) {
+      await assertFranchiseCatalogCompliance({
+        organizationId: scope.organizationId,
+        locationId: input.locationId,
+        genericName: m.genericName || m.name,
+        pricePaise: Math.round(Number((m as any).price || 0) * 100),
+      });
+    }
     const lines = input.lines.map(line => {
       const medicine = medicines.find(row => String(row._id) === line.medicineId), unit = medicine?.unitDefinition;
       if (!medicine || !unit || unit.version !== line.expectedUnitVersion) throw new CommandError(409, "A product or its units changed; reload the draft products");
@@ -114,6 +140,7 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
         unitPrice: { numeratorPaise: line.baseAmountPaise, denominatorUnits: line.billedBaseUnits + line.freeBaseUnits },
         lineDiscountPaise: line.discountPaise, gstRateBps: line.gstRateBps })) });
     const values = { ...fields, supplierSnapshot, lines, calculation, currency: "INR", updatedBy: scope.actorId };
+    if (current?.purchaseOrderId) delete values.purchaseOrderId;
     let result;
     if (current) {
       result = await PharmacyPurchase.findOneAndUpdate({ _id: current._id, organizationId: scope.organizationId, locationId: scope.locationId, status: "draft", revision: input.expectedRevision },

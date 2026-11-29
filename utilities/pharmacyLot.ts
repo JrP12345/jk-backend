@@ -82,7 +82,7 @@ function validateLotSnapshot(lot: any, unit: any, organizationId: string | undef
       !amount(cost.totalPaise) || !Number.isSafeInteger(cost.receivedBaseUnits) || cost.receivedBaseUnits <= 0 || cost.currency !== "INR" ||
       !amount(lot.sellingPricePaise) || lot.mrpPaise !== undefined && (!amount(lot.mrpPaise) || lot.sellingPricePaise > lot.mrpPaise) ||
       !Number.isSafeInteger(lot.quantity) || lot.quantity < 0 ||
-      !Number.isSafeInteger(lot.receivedQuantity) || lot.receivedQuantity <= 0 || (lot.receiptKind === "return" ? !lot.returnSource?.returnId || !lot.returnSource?.originalBatchId || !lot.returnSource?.invoiceId || lot.status !== "quarantined" || lot.quantity > lot.receivedQuantity
+      !Number.isSafeInteger(lot.receivedQuantity) || lot.receivedQuantity <= 0 || (lot.receiptKind === "return" ? !lot.returnSource?.returnId || (!lot.returnSource?.unlinked && (!lot.returnSource?.originalBatchId || !lot.returnSource?.invoiceId)) || (lot.returnDisposition === "restocked" ? !["active", "depleted", "expired"].includes(lot.status) : lot.status !== "quarantined") || lot.quantity > lot.receivedQuantity
         : lot.receiptKind === "transfer" ? ![lot.transferSource?.transferId, lot.transferSource?.eventId, lot.transferSource?.originalBatchId].every(id => /^[a-f\d]{24}$/i.test(String(id))) : lot.receivedQuantity !== cost.receivedBaseUnits) ||
       lot.purchaseCost !== cost.totalPaise / cost.receivedBaseUnits / 100 || lot.sellingPrice !== lot.sellingPricePaise / 100 ||
       (lot.mrpPaise === undefined ? lot.mrp != null : lot.mrp !== lot.mrpPaise / 100) ||

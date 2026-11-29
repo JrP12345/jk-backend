@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { readPurchaseReturnSource, quotePurchaseReturn, commitPurchaseReturn, recoverPurchaseReturn } from "../services/PharmacyPurchaseReturnService.ts";
+import { readPurchaseReturnSource, quotePurchaseReturn, commitPurchaseReturn, commitUnlinkedSupplierReturn, recoverPurchaseReturn } from "../services/PharmacyPurchaseReturnService.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { PharmacyInventoryError } from "../utilities/pharmacyInventory.ts";
 import { successResponse, errorResponse } from "../utilities/helpers.ts";
@@ -16,6 +16,9 @@ export async function previewSupplierReturn(req: FastifyRequest, reply: FastifyR
 }
 export async function postSupplierReturn(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store"); try { return reply.code(201).send(successResponse(await commitPurchaseReturn(req, (req.params as { id: string }).id))); } catch (error) { return failure(reply, error); }
+}
+export async function postUnlinkedSupplierReturn(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store"); try { return reply.code(201).send(successResponse(await commitUnlinkedSupplierReturn(req))); } catch (error) { return failure(reply, error); }
 }
 export async function recoverSupplierReturn(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store"); try { return reply.send(successResponse(await recoverPurchaseReturn(req, (req.query as { locationId?: string }).locationId, (req.params as { key: string }).key))); } catch (error) { return failure(reply, error); }

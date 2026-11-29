@@ -5,14 +5,14 @@ import { CommandError } from "./CommandReceiptService.ts";
 import { inclusiveTax, toPaise, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
 
-export async function loadPharmacyIssuer(organizationId: string, locationId: string, readOnly = false) {
+export async function loadPharmacyIssuer(organizationId: string, locationId: string, readOnly = false, forCounterIssue = true) {
   const organization = await Organization.findById(organizationId).select("countryCode currency").lean();
   if (organization?.countryCode !== "IN" || organization.currency !== "INR") throw new CommandError(409, "Pharmacy document issue requires an explicit India/INR organization profile");
   const issuer = readOnly ? await PharmacyTaxProfile.findOne({ organizationId, locationId })
     : await PharmacyTaxProfile.findOneAndUpdate({ organizationId, locationId }, { $inc: { __v: 1 } }, { returnDocument: "after" });
   if (!issuer) throw new CommandError(409, "Configure and review the pharmacy issuer tax profile before dispensing");
   if (!issuer.confirmedAt || !issuer.confirmedBy || !Number.isSafeInteger(issuer.revision) || issuer.revision < 1) throw new CommandError(409, "Pharmacy issuer review evidence is incomplete");
-  validatePharmacyProfile(issuer);
+  validatePharmacyProfile(issuer, forCounterIssue);
   return issuer;
 }
 

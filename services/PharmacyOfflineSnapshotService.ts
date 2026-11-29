@@ -78,7 +78,7 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
         if (!products.length) break;
         scannedProducts += products.length;
         if (scannedProducts > MAX_PRODUCTS) throw new CommandError(409, "Branch exceeds the reviewed 10,000-product offline preparation bound");
-        const reviewed = products.filter(product => !saleBlocked(product) && product.scheduleType === "general" && product.dispensingRevision >= 1 && product.dispensingReview?.scheduleType === "general" &&
+        const reviewed = products.filter(product => !saleBlocked(product) && product.scheduleType === "general" && !["compounding", "radiopharmacy"].includes((product as any).specialtyProfile?.mode || "standard") && product.dispensingRevision >= 1 && product.dispensingReview?.scheduleType === "general" &&
           product.dispensingReview.confirmedBy && product.dispensingReview.confirmedAt && product.dispensingReview.reviewReference);
         const inventory = reviewed.length ? await MedicineBatch.find({ medicineId: { $in: reviewed.map(product => product._id) } }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(MAX_LOTS - scannedLots + 1) : [];
         scannedLots += inventory.length;

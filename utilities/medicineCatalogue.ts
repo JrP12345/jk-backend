@@ -3,6 +3,58 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 export const MEDICINE_FORMS = ["tablet", "capsule", "syrup", "injection", "ointment", "drops", "inhaler", "other"] as const;
 export const MEDICINE_BASE_UNITS = ["tablet", "capsule", "ml", "g", "piece", "dose"] as const;
 export const MEDICINE_PACK_UNITS = ["strip", "box", "bottle", "vial", "tube", "ampoule", "sachet", "pack", "piece"] as const;
+export interface WholesaleSchemeDefinition {
+  label: string;
+  buyQuantity: number;
+  freeQuantity: number;
+  unit: "base" | "pack";
+  active: boolean;
+}
+
+export function normalizeWholesaleSchemes(input: unknown): WholesaleSchemeDefinition[] {
+  if (!Array.isArray(input) || input.length > 10) {
+    throw new CommandError(400, "Provide up to 10 same-product wholesale schemes");
+  }
+  const seenLabels = new Set<string>();
+  return input.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new CommandError(400, "Each wholesale scheme must be an object");
+    }
+    const row = item as Record<string, unknown>;
+    const rawLabel = typeof row.label === "string" ? row.label.trim() : "";
+    if (!rawLabel || rawLabel.length > 40 || /[\p{Cc}\p{Cf}]/u.test(rawLabel)) {
+      throw new CommandError(400, "Wholesale scheme label must be 1 to 40 visible characters");
+    }
+    const labelKey = rawLabel.toLowerCase();
+    if (seenLabels.has(labelKey)) {
+      throw new CommandError(400, "Wholesale scheme labels on a product must be distinct");
+    }
+    seenLabels.add(labelKey);
+    const buyQuantity = row.buyQuantity;
+    const freeQuantity = row.freeQuantity;
+    if (typeof buyQuantity !== "number" || !Number.isSafeInteger(buyQuantity) || buyQuantity < 1 || buyQuantity > 1_000_000) {
+      throw new CommandError(400, "Scheme buy quantity must be a whole integer between 1 and 1,000,000");
+    }
+    if (typeof freeQuantity !== "number" || !Number.isSafeInteger(freeQuantity) || freeQuantity < 1 || freeQuantity > 1_000_000) {
+      throw new CommandError(400, "Scheme free quantity must be a whole integer between 1 and 1,000,000");
+    }
+    const unit = row.unit === undefined ? "base" : row.unit;
+    if (unit !== "base" && unit !== "pack") {
+      throw new CommandError(400, "Wholesale scheme unit must be base or pack");
+    }
+    if (row.active !== undefined && typeof row.active !== "boolean") {
+      throw new CommandError(400, "Wholesale scheme active flag must be boolean");
+    }
+    return {
+      label: rawLabel,
+      buyQuantity,
+      freeQuantity,
+      unit,
+      active: row.active ?? true,
+    };
+  });
+}
+
 /** Run before schema coercion: null or numeric strings cannot become stock or money. */
 export function assertMedicineBodyTypes(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new CommandError(400, "A medicine object is required");
@@ -15,6 +67,16 @@ export function assertMedicineBodyTypes(input: unknown) {
     if (body[key] !== undefined && typeof body[key] !== "string") throw new CommandError(400, `${key} must be a string`);
   }
   if (body.barcodes !== undefined) normalizeBarcodes(body.barcodes);
+  if (body.wholesalePricing !== undefined) {
+    if (!body.wholesalePricing || typeof body.wholesalePricing !== "object" || Array.isArray(body.wholesalePricing)) throw new CommandError(400, "Wholesale pricing must be an object");
+    const pricing = body.wholesalePricing as Record<string, unknown>;
+    for (const rateKey of ["defaultRatePaise", "ptrPaise", "ptsPaise"]) {
+      if (pricing[rateKey] !== undefined && (typeof pricing[rateKey] !== "number" || !Number.isSafeInteger(pricing[rateKey]) || (pricing[rateKey] as number) < 0 || (pricing[rateKey] as number) > 100_000_000_000)) {
+        throw new CommandError(400, `${rateKey} must be a non-negative integer paise value`);
+      }
+    }
+    if (pricing.schemes !== undefined) normalizeWholesaleSchemes(pricing.schemes);
+  }
   if (body.unitDefinition !== undefined) {
     if (!body.unitDefinition || typeof body.unitDefinition !== "object" || Array.isArray(body.unitDefinition)) throw new CommandError(400, "An explicit unit definition is required");
     const unit = body.unitDefinition as Record<string, unknown>;
@@ -58,5 +120,18 @@ export function catalogueFields(body: Record<string, unknown>) {
     result.reorderLevel = body.reorderLevel;
   }
   if (body.barcodes !== undefined) result.barcodes = normalizeBarcodes(body.barcodes);
+  if (body.wholesalePricing !== undefined) {
+    const pricing = body.wholesalePricing as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {};
+    for (const rateKey of ["defaultRatePaise", "ptrPaise", "ptsPaise"] as const) {
+      if (typeof pricing[rateKey] === "number" && Number.isSafeInteger(pricing[rateKey]) && (pricing[rateKey] as number) >= 0) {
+        normalized[rateKey] = pricing[rateKey] as number;
+      }
+    }
+    if (pricing.schemes !== undefined) {
+      normalized.schemes = normalizeWholesaleSchemes(pricing.schemes);
+    }
+    result.wholesalePricing = normalized;
+  }
   return result;
 }

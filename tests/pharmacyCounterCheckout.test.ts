@@ -24,6 +24,15 @@ async function confirmed(f: Fixture, paymentMethod: "cash" | "upi" | "card" = "c
     cashTenderedPaise: paymentMethod === "cash" ? 2500 : 0, entries: [{ componentId: crypto.randomUUID(), amountPaise: 2000, paymentMethod, ...(paymentMethod !== "cash" ? { referenceNumber: "VERIFIED-123" } : {}) }] } };
 }
 const save = (f: Fixture, payload: object, key = crypto.randomUUID()) => app.inject({ method: "POST", url: "/api/pharmacy/sales", headers: { ...f.headers, "idempotency-key": key }, payload });
+it.each([false, true])("requires the shared credit-override grant for a counter exception (%s)", async granted => {
+  const f = await fixture(["PHARMACY_SELL", ...(granted ? ["PHARMACY_OVERRIDE_CREDIT_LIMIT"] : [])]);
+  const party = await PharmacyParty.create({ organizationId: f.organizationId, locationIds: [f.locationId], kinds: ["customer"], name: "Credit customer", normalizedName: "credit customer", address: "Recorded customer address", gstRegistration: "unregistered", creditPolicy: { limitPaise: 0, blockOverdue: false }, createdBy: f.user.id, updatedBy: f.user.id });
+  const res = await save(f, { ...f.input, customerId: party.id, expectedCustomerRevision: 0, creditOverrideReference: "Approved seasonal credit" });
+  expect(res.statusCode, res.body).toBe(granted ? 201 : 403);
+  const invoice = await Invoice.findOne({ organizationId: f.organizationId });
+  if (granted) expect(invoice?.creditOverride?.reference).toBe("Approved seasonal credit");
+  else { expect(invoice).toBeNull(); expect((await Medicine.findById(f.medicine.id))!.stockQuantity).toBe(10); }
+});
 async function emptySale(f: Fixture) {
   expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(0);
   expect(await PharmacyDispense.countDocuments({ organizationId: f.organizationId })).toBe(0);

@@ -23,12 +23,21 @@ export interface IMedicineBatch extends Document {
   lotVersion?: number; receiptLineId?: string; receiptKind?: "opening" | "receipt" | "return" | "transfer"; receivedAt?: Date; receivedQuantity?: number;
   offlineImportRevision?: { authorityId: string; revision: number };
   transferSource?: { transferId: mongoose.Types.ObjectId; eventId: mongoose.Types.ObjectId; originalBatchId: mongoose.Types.ObjectId };
-  returnSource?: { returnId: mongoose.Types.ObjectId; originalBatchId: mongoose.Types.ObjectId; invoiceId: mongoose.Types.ObjectId };
+  returnSource?: { returnId: mongoose.Types.ObjectId; originalBatchId?: mongoose.Types.ObjectId; invoiceId?: mongoose.Types.ObjectId; unlinked?: boolean };
+  returnDisposition?: "quarantined" | "restocked";
+  quarantineReason?: string;
+  quarantinedAt?: Date;
   unitSnapshot?: { version: number; baseUnit: string; packUnit: string; unitsPerPack: number; outerPackUnit?: string; packsPerOuter?: number };
   costBasis?: { totalPaise: number; receivedBaseUnits: number; currency: string };
   expirySnapshot?: { precision: "day" | "month"; value: string; timezone: string; cutoff: Date };
-  sellingPricePaise?: number; mrpPaise?: number; openingSourceReference?: string;
+  sellingPricePaise?: number; mrpPaise?: number; ptrPaise?: number; ptsPaise?: number; openingSourceReference?: string;
   purchaseSource?: { purchaseId: mongoose.Types.ObjectId; purchaseLineId: string; receiptId: mongoose.Types.ObjectId };
+  inwardChallanId?: mongoose.Types.ObjectId;
+  stockOwnership: "owned" | "consignment";
+  principalPartyId?: mongoose.Types.ObjectId;
+  consignmentAuthRef?: string;
+  gs1QrData?: { gtin?: string; serial?: string; rawQr?: string };
+  coldChainExcursions?: Array<{ recordedTempC: number; minTempC?: number; maxTempC?: number; outOfRange?: boolean; durationMinutes?: number; notes: string; recordedBy: mongoose.Types.ObjectId; recordedAt: Date }>;
 }
 
 const medicineBatchSchema = new Schema<IMedicineBatch>(
@@ -37,7 +46,8 @@ const medicineBatchSchema = new Schema<IMedicineBatch>(
     lotVersion: { type: Number, enum: [1], immutable: true },
     offlineImportRevision: { type: new Schema({ authorityId: { type: String, required: true }, revision: { type: Number, required: true, min: 1, validate: Number.isSafeInteger } }, { _id: false }), default: undefined },
     purchaseSource: { type: new Schema({ purchaseId: { type: Schema.Types.ObjectId, required: true }, purchaseLineId: { type: String, required: true }, receiptId: { type: Schema.Types.ObjectId, required: true } }, { _id: false }), immutable: true, default: undefined },
-    returnSource: { type: new Schema({ returnId: { type: Schema.Types.ObjectId, required: true }, originalBatchId: { type: Schema.Types.ObjectId, required: true }, invoiceId: { type: Schema.Types.ObjectId, required: true } }, { _id: false }), immutable: true, default: undefined },
+    returnSource: { type: new Schema({ returnId: { type: Schema.Types.ObjectId, required: true }, originalBatchId: { type: Schema.Types.ObjectId }, invoiceId: { type: Schema.Types.ObjectId }, unlinked: { type: Boolean } }, { _id: false }), immutable: true, default: undefined },
+    returnDisposition: { type: String, enum: ["quarantined", "restocked"], immutable: true, default: undefined },
     transferSource: { type: new Schema({ transferId: { type: Schema.Types.ObjectId, required: true }, eventId: { type: Schema.Types.ObjectId, required: true }, originalBatchId: { type: Schema.Types.ObjectId, required: true } }, { _id: false }), immutable: true, default: undefined },
     receiptLineId: { type: String, immutable: true }, receiptKind: { type: String, enum: ["opening", "receipt", "return", "transfer"], immutable: true },
     receivedAt: { type: Date, immutable: true }, receivedQuantity: { type: Number, immutable: true }, openingSourceReference: { type: String, immutable: true },
@@ -45,6 +55,28 @@ const medicineBatchSchema = new Schema<IMedicineBatch>(
     costBasis: { type: new Schema({ totalPaise: Number, receivedBaseUnits: Number, currency: String }, { _id: false }), immutable: true, default: undefined },
     expirySnapshot: { type: new Schema({ precision: { type: String, enum: ["day", "month"] }, value: String, timezone: String, cutoff: Date }, { _id: false }), immutable: true, default: undefined },
     sellingPricePaise: { type: Number, immutable: true }, mrpPaise: { type: Number, immutable: true },
+    ptrPaise: { type: Number, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
+    ptsPaise: { type: Number, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
+    inwardChallanId: { type: Schema.Types.ObjectId, ref: "PharmacyInwardChallan" },
+    stockOwnership: { type: String, enum: ["owned", "consignment"], default: "owned", required: true },
+    principalPartyId: { type: Schema.Types.ObjectId, ref: "PharmacyParty" },
+    consignmentAuthRef: { type: String, trim: true, maxlength: 120 },
+    gs1QrData: { type: new Schema({ gtin: String, serial: String, rawQr: String }, { _id: false }), default: undefined },
+    coldChainExcursions: {
+      type: [new Schema({
+        recordedTempC: { type: Number, required: true },
+        minTempC: Number,
+        maxTempC: Number,
+        outOfRange: Boolean,
+        durationMinutes: Number,
+        notes: { type: String, required: true },
+        recordedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+        recordedAt: { type: Date, required: true },
+      }, { _id: false })],
+      default: undefined,
+    },
+    quarantineReason: { type: String, trim: true, maxlength: 300 },
+    quarantinedAt: { type: Date },
     organizationId: {
       type: Schema.Types.ObjectId,
       ref: "Organization",

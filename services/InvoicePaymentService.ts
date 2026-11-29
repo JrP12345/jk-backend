@@ -6,10 +6,20 @@ export function invoiceBalancePaise(invoice: any, requireLedger = false) {
   const total = collectionPaise(invoice.totalAmount), paid = collectionPaise(invoice.amountPaid ?? 0);
   if (total === null || paid === null || paid > total) throw new CommandError(409, "Invoice amounts require review before collection");
   const credited = invoice.kind === "pharmacy" ? invoice.creditedPaise ?? 0 : 0;
-  if (!Number.isSafeInteger(credited) || credited < 0 || credited > total) throw new CommandError(409, "Invoice credits require review before collection");
-  const balance = Math.max(0, total - paid - credited);
-  const refunded = invoice.kind === "pharmacy" ? invoice.refundedPaise ?? 0 : 0, refundable = Math.max(0, paid - (total - credited));
-  if (!Number.isSafeInteger(refunded) || refunded < 0 || refunded > refundable) throw new CommandError(409, "Invoice refund evidence requires review");
+  const adjustedIn = invoice.kind === "pharmacy" ? invoice.creditAdjustedInPaise ?? 0 : 0;
+  const adjustedOut = invoice.kind === "pharmacy" ? invoice.creditAdjustedOutPaise ?? 0 : 0;
+  if (!Number.isSafeInteger(credited) || credited < 0 || credited > total ||
+      !Number.isSafeInteger(adjustedIn) || adjustedIn < 0 || adjustedIn > total ||
+      !Number.isSafeInteger(adjustedOut) || adjustedOut < 0 || adjustedOut > credited) {
+    throw new CommandError(409, "Invoice credits require review before collection");
+  }
+  const settledByCredit = credited + adjustedIn;
+  const balance = Math.max(0, total - paid - settledByCredit);
+  const refunded = invoice.kind === "pharmacy" ? invoice.refundedPaise ?? 0 : 0;
+  const grossRefundable = Math.max(0, paid - Math.max(0, total - settledByCredit));
+  if (!Number.isSafeInteger(refunded) || refunded < 0 || refunded + adjustedOut > grossRefundable) {
+    throw new CommandError(409, "Invoice refund or credit transfer evidence requires review");
+  }
   if (invoice.balanceDue !== undefined && collectionPaise(invoice.balanceDue) !== balance) throw new CommandError(409, "Invoice balance does not reconcile");
   if (requireLedger) {
     let sum = 0n; const identities = new Set<string>();
@@ -21,11 +31,11 @@ export function invoiceBalancePaise(invoice: any, requireLedger = false) {
     }
     if (sum !== BigInt(paid)) throw new CommandError(409, "Receipt ledger differs from the paid balance");
   }
-  return { totalPaise: total, paidPaise: paid, creditedPaise: credited, balancePaise: balance, refundedPaise: refunded, refundPayablePaise: refundable - refunded };
+  return { totalPaise: total, paidPaise: paid, creditedPaise: credited, creditAdjustedInPaise: adjustedIn, creditAdjustedOutPaise: adjustedOut, balancePaise: balance, refundedPaise: refunded, refundPayablePaise: grossRefundable - refunded - adjustedOut };
 }
-export interface CollectionEntry { componentId: string; amountPaise: number; paymentMethod: string; referenceNumber?: string; notes?: string }
+export interface CollectionEntry { componentId: string; amountPaise: number; paymentMethod: string; referenceNumber?: string; chequeDate?: string; bankName?: string; notes?: string }
 /** Shared exact-money mutation. Caller authorizes and saves/audits inside its transaction. */
-export function appendInvoiceCollection(invoice: any, entries: CollectionEntry[], context: { key: string; actorId: string; receiptId?: mongoose.Types.ObjectId; shiftId?: mongoose.Types.ObjectId; paidAt: Date; strictLedger?: boolean }) {
+export function appendInvoiceCollection(invoice: any, entries: CollectionEntry[], context: { key: string; actorId: string; receiptId?: mongoose.Types.ObjectId; cashEventId?: mongoose.Types.ObjectId; shiftId?: mongoose.Types.ObjectId; paidAt: Date; strictLedger?: boolean }) {
   if (["cancelled", "refunded"].includes(invoice.status)) throw new CommandError(409, "Invoice cannot accept collections");
   const balance = invoiceBalancePaise(invoice, context.strictLedger);
   if (!entries.length || entries.length > 10 || !Number.isFinite(context.paidAt.getTime())) throw new CommandError(400, "Invalid receipt components or collection date");
@@ -44,6 +54,9 @@ export function appendInvoiceCollection(invoice: any, entries: CollectionEntry[]
   invoice.payments ||= [];
   for (const entry of entries) invoice.payments.push({ amount: entry.amountPaise / 100, paymentMethod: entry.paymentMethod,
     operationKey: entries.length === 1 ? context.key : `${context.key}:${entry.componentId}`, componentId: entry.componentId,
-    receiptId: context.receiptId, shiftId: context.shiftId, actorId: context.actorId, paidAt: context.paidAt, referenceNumber: entry.referenceNumber, notes: entry.notes });
+    ...(context.receiptId ? { receiptId: context.receiptId } : {}),
+    ...(context.cashEventId ? { cashEventId: context.cashEventId } : {}),
+    ...(context.shiftId ? { shiftId: context.shiftId } : {}),
+    actorId: context.actorId, paidAt: context.paidAt, referenceNumber: entry.referenceNumber, notes: entry.notes });
   return { collectedPaise, paidPaise, balancePaise, status: invoice.status as "paid" | "partially_paid" };
 }

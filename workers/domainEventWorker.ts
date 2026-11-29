@@ -4,6 +4,7 @@ import "../notifications/services/NotificationService.ts";
 import '../services/AppointmentCommunicationEvents.ts';
 import '../services/PaymentReceiptEvents.ts';
 import '../services/DoctorAssignmentRecoveryEvents.ts';
+import '../services/PharmacyComplianceEvents.ts';
 import { startCrmReminderJob, stopCrmReminderJob } from '../jobs/crmReminderJob.ts';
 import { startWorkerHealthServer } from "../utilities/workerHealthServer.ts";
 

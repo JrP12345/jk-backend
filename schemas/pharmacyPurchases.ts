@@ -1,4 +1,5 @@
 import { CommandError } from "../services/CommandReceiptService.ts";
+import { PHARMACY_CUSTOMER_TYPES, DRUG_LICENCE_FORM_TYPES } from "../utilities/pharmacyWholesaleEligibility.ts";
 
 const invalid = (message: string): never => { throw new CommandError(400, message); };
 export function object(input: unknown, keys: string[]) {
@@ -20,16 +21,50 @@ export function calendarDate(value: unknown) {
   return date;
 }
 export function partyInput(raw: unknown, editing: boolean) {
-  const body = object(raw, ["locationId", "locationIds", "name", "kinds", "address", "phone", "email", "gstRegistration", "gstin", "licence", "creditPolicy", "memberDiscountBps", "archived", "expectedRevision", "organizationId", "organization_id"]);
-  for (const key of ["phone", "email", "gstin"]) if (body[key] !== undefined && typeof body[key] !== "string") return invalid(`Invalid ${key}`);
+  const body = object(raw, ["locationId", "locationIds", "name", "kinds", "customerType", "routeBeat", "address", "city", "pincode", "stateCode", "shippingAddress", "shippingCity", "shippingPincode", "shippingStateCode", "phone", "email", "gstRegistration", "gstin", "licence", "creditPolicy", "memberDiscountBps", "archived", "expectedRevision", "organizationId", "organization_id"]);
+  for (const key of ["phone", "email", "gstin", "city", "pincode", "stateCode", "shippingAddress", "shippingCity", "shippingPincode", "shippingStateCode"]) if (body[key] !== undefined && typeof body[key] !== "string") return invalid(`Invalid ${key}`);
   if (editing && (body.locationIds === undefined || typeof body.archived !== "boolean")) return invalid("A party edit must preserve explicit branch visibility and archive status");
   if (!Array.isArray(body.kinds) || !body.kinds.length || body.kinds.length > 2 || new Set(body.kinds).size !== body.kinds.length || body.kinds.some((value: unknown) => !["supplier", "customer"].includes(value as string))) return invalid("Select supplier, customer or both");
+  if (body.routeBeat !== undefined && !body.kinds.includes("customer")) return invalid("Route / beat applies only to customers");
+  const routeBeat = body.routeBeat === undefined ? undefined : text(body.routeBeat, "route / beat", 0, 100);
+  let customerType: string | undefined;
+  if (body.customerType !== undefined) {
+    if (typeof body.customerType !== "string" || !(PHARMACY_CUSTOMER_TYPES as readonly string[]).includes(body.customerType)) return invalid("Invalid customer type");
+    if (body.customerType !== "retail" && !body.kinds.includes("customer")) return invalid("Business customer type requires the customer role");
+    customerType = body.customerType;
+  }
   if (!["registered", "unregistered"].includes(body.gstRegistration)) return invalid("Select the actual GST registration status");
   const gstin = body.gstRegistration === "registered" ? text(body.gstin, "GSTIN", 15, 15).toUpperCase() : undefined;
   if (gstin && !/^(0[1-9]|[12][0-9]|3[0-8])[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin) || !gstin && body.gstin) return invalid("GSTIN does not match the registration selection");
+  const rawStateCode = typeof body.stateCode === "string" && body.stateCode.trim() ? text(body.stateCode, "state code", 2, 2) : undefined;
+  if (rawStateCode && !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(rawStateCode)) return invalid("State code must be a valid 2-digit Indian GST state code (01–38)");
+  if (gstin && rawStateCode && gstin.slice(0, 2) !== rawStateCode) return invalid("GSTIN state prefix must match the party state code");
+  const stateCode = rawStateCode ?? (gstin ? gstin.slice(0, 2) : undefined);
+  const city = typeof body.city === "string" && body.city.trim() ? text(body.city, "city", 2, 100) : undefined;
+  const pincode = typeof body.pincode === "string" && body.pincode.trim() ? text(body.pincode, "PIN code", 6, 6) : undefined;
+  if (pincode && !/^[1-9][0-9]{5}$/.test(pincode)) return invalid("PIN code must be a valid 6-digit Indian postal code");
+  const shippingAddress = typeof body.shippingAddress === "string" && body.shippingAddress.trim() ? text(body.shippingAddress, "shipping address", 3, 500) : undefined;
+  const shippingCity = typeof body.shippingCity === "string" && body.shippingCity.trim() ? text(body.shippingCity, "shipping city", 2, 100) : undefined;
+  const shippingPincode = typeof body.shippingPincode === "string" && body.shippingPincode.trim() ? text(body.shippingPincode, "shipping PIN code", 6, 6) : undefined;
+  if (shippingPincode && !/^[1-9][0-9]{5}$/.test(shippingPincode)) return invalid("Shipping PIN code must be a valid 6-digit Indian postal code");
+  const shippingStateCode = typeof body.shippingStateCode === "string" && body.shippingStateCode.trim() ? text(body.shippingStateCode, "shipping state code", 2, 2) : undefined;
+  if (shippingStateCode && !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(shippingStateCode)) return invalid("Shipping state code must be a valid 2-digit Indian GST state code (01–38)");
   let licence;
-  if (body.licence !== undefined) { const value = object(body.licence, ["number", "validUntil"]); licence = { number: text(value.number, "supplier licence", 3, 80), ...(value.validUntil !== undefined ? { validUntil: calendarDate(value.validUntil) } : {}) }; }
+  if (body.licence !== undefined) {
+    const value = object(body.licence, ["number", "validUntil", "formType"]);
+    if (value.formType !== undefined && (typeof value.formType !== "string" || !(DRUG_LICENCE_FORM_TYPES as readonly string[]).includes(value.formType))) return invalid("Invalid drug licence form type");
+    licence = {
+      number: text(value.number, "drug licence", 3, 80),
+      ...(value.validUntil !== undefined ? { validUntil: calendarDate(value.validUntil) } : {}),
+      ...(value.formType !== undefined ? { formType: value.formType } : {}),
+    };
+  }
   if (body.kinds.includes("supplier") && !licence) return invalid("Record the actual supplier licence number");
+  if (customerType && customerType !== "retail") {
+    if (!licence) return invalid("Record the buyer drug licence or institutional registration number");
+    if ((customerType === "distributor" || customerType === "stockist") && licence.formType && licence.formType !== "20B_21B") return invalid("Distributors and stockists require Form 20B / 21B wholesale licence");
+    if (customerType === "chemist" && licence.formType && !["20_21", "20B_21B"].includes(licence.formType)) return invalid("Retail chemists require Form 20 / 21 or Form 20B / 21B drug licence");
+  }
   let creditPolicy: { limitPaise?: number; termsDays?: number; blockOverdue: boolean } | null | undefined;
   if (body.memberDiscountBps !== undefined && !body.kinds.includes("customer")) return invalid("Member pricing applies only to customers");
   const memberDiscountBps = body.memberDiscountBps === undefined ? undefined : whole(body.memberDiscountBps, "member discount basis points", 10000);
@@ -51,7 +86,11 @@ export function partyInput(raw: unknown, editing: boolean) {
   if (body.archived !== undefined && typeof body.archived !== "boolean") return invalid("Archived must be boolean");
   const phone = body.phone ? text(body.phone, "phone", 3, 30) : "", email = body.email ? text(body.email, "email", 3, 200) : "";
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return invalid("Invalid email");
-  return { locationId, locationIds: locations, name: text(body.name, "party name", 2, 200), kinds: [...body.kinds].sort() as string[], address: text(body.address, "address", 3, 500), phone, email,
+  return { locationId, locationIds: locations, name: text(body.name, "party name", 2, 200), kinds: [...body.kinds].sort() as string[],
+    ...(customerType ? { customerType } : {}), ...(routeBeat !== undefined ? { routeBeat } : {}), address: text(body.address, "address", 3, 500),
+    ...(city ? { city } : {}), ...(pincode ? { pincode } : {}),
+    ...(stateCode ? { stateCode } : {}), ...(shippingAddress ? { shippingAddress } : {}), ...(shippingCity ? { shippingCity } : {}), ...(shippingPincode ? { shippingPincode } : {}), ...(shippingStateCode ? { shippingStateCode } : {}),
+    phone, email,
     gstRegistration: body.gstRegistration as "registered" | "unregistered", ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), ...(creditPolicy !== undefined ? { creditPolicy } : {}), ...(memberDiscountBps !== undefined ? { memberDiscountBps } : {}), archived: body.archived ?? false,
     ...(editing ? { expectedRevision: whole(body.expectedRevision, "party revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };
 }
@@ -68,7 +107,7 @@ export function purchaseLineInput(rawLine: unknown) {
     baseAmountPaise: amount, discountPaise: discount, gstRateBps: whole(line.gstRateBps, "GST basis points", 10000), hsnCode, sellingPricePaise: selling, ...(mrp !== undefined ? { mrpPaise: mrp } : {}) };
 }
 export function draftInput(raw: unknown, editing: boolean) {
-  const body = object(raw, ["locationId", "supplierId", "expectedSupplierRevision", "supplierInvoiceNumber", "invoiceDate", "statedTotalPaise", "lines", "notes", "expectedRevision", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "supplierId", "purchaseOrderId", "expectedSupplierRevision", "supplierInvoiceNumber", "invoiceDate", "statedTotalPaise", "lines", "notes", "expectedRevision", "organizationId", "organization_id"]);
   if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 100) return invalid("A purchase draft needs 1 to 100 lines");
   const seen = new Set<string>();
   const lines = body.lines.map((rawLine: unknown) => {
@@ -81,6 +120,7 @@ export function draftInput(raw: unknown, editing: boolean) {
   const invoiceNumber = text(body.supplierInvoiceNumber, "supplier invoice number", 1, 80).normalize("NFKC");
   if (/[\p{Cc}\p{Cf}]/u.test(invoiceNumber)) return invalid("Supplier invoice identity cannot contain hidden format or control characters");
   return { locationId: identifier(body.locationId), supplierId: identifier(body.supplierId), expectedSupplierRevision: whole(body.expectedSupplierRevision, "supplier revision", Number.MAX_SAFE_INTEGER),
+    ...(body.purchaseOrderId !== undefined ? { purchaseOrderId: identifier(body.purchaseOrderId) } : {}),
     supplierInvoiceNumber: invoiceNumber, normalizedInvoiceNumber: invoiceNumber.toUpperCase().replace(/\s+/g, ""), invoiceDate, invoiceFY: `${year}-${year + 1}`,
     statedTotalPaise: whole(body.statedTotalPaise, "stated supplier total"), lines, notes: body.notes === undefined ? "" : text(body.notes, "notes", 0, 1000),
     ...(editing ? { expectedRevision: whole(body.expectedRevision, "draft revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };

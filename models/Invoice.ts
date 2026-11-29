@@ -14,6 +14,28 @@ const InvoiceItemSchema = new Schema({
   ...pharmacyTaxAmounts,
   taxTreatment: String,
   unitCode: String,
+  manufacturer: String,
+  priceBasis: String,
+  tradeDiscountBps: { type: Number, default: 0 },
+  lineDiscountPaise: { type: Number, default: 0 },
+  packs: { type: Number, min: 0, validate: Number.isSafeInteger },
+  looseUnits: { type: Number, min: 0, validate: Number.isSafeInteger },
+  billedQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+  freePacks: { type: Number, min: 0, validate: Number.isSafeInteger },
+  freeLooseUnits: { type: Number, min: 0, validate: Number.isSafeInteger },
+  freeQuantity: { type: Number, min: 0, validate: Number.isSafeInteger },
+  billedRateNumeratorPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+  billedRateDenominatorUnits: { type: Number, min: 1, validate: Number.isSafeInteger },
+  scheme: {
+    type: new Schema({
+      mode: { type: String, enum: ["none", "manual", "preset", "configured"], required: true },
+      label: { type: String, maxlength: 40 },
+      buyQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+      freeQuantity: { type: Number, min: 1, validate: Number.isSafeInteger },
+      unit: { type: String, enum: ["base", "pack"] },
+    }, { _id: false }),
+    default: undefined,
+  },
   pharmacyDispenseId: { type: Schema.Types.ObjectId, ref: "PharmacyDispense" },
   pharmacyDispenseLineId: { type: Schema.Types.ObjectId },
   calculationLineId: String,
@@ -25,6 +47,7 @@ const InvoiceItemSchema = new Schema({
   gstRate: { type: Number, default: 0 },
   cgstAmount: { type: Number, default: 0 },
   sgstAmount: { type: Number, default: 0 },
+  utgstAmount: { type: Number, default: 0 },
   igstAmount: { type: Number, default: 0 },
   totalItemAmount: { type: Number }
 });
@@ -33,11 +56,24 @@ const InvoiceSchema = new Schema({
   kind: { type: String, enum: ["clinical", "pharmacy"], default: "clinical", required: true },
   createdBy: { type: Schema.Types.ObjectId, ref: "User" },
   creditAtIssuePaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+  creditOverride: {
+    type: new Schema({
+      reference: { type: String, required: true, maxlength: 200 },
+      reason: { type: String, maxlength: 500 },
+      approvedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+      approvedAt: { type: Date, required: true },
+      limitPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+      outstandingBeforePaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+      overdueCountAtIssue: { type: Number, min: 0, validate: Number.isSafeInteger },
+    }, { _id: false }),
+    default: undefined,
+  },
   customerSnapshot: { type: new Schema({ anonymous: { type: Boolean, required: true }, partyId: Schema.Types.ObjectId, revision: Number, name: String, address: String, phone: String }, { _id: false }), default: undefined },
   openingBalanceId: { type: Schema.Types.ObjectId },
   openingBalanceSnapshot: { type: new Schema({ amountPaise: { type: Number, min: 1, required: true, validate: Number.isSafeInteger }, sourceDate: { type: String, required: true }, sourceReference: { type: String, required: true }, reviewReference: { type: String, required: true },
     issuer: { legalName: { type: String, required: true }, address: { type: String, required: true }, drugLicenceNumbers: [String] },
   }, { _id: false }), default: undefined },
+  financialNoteId: { type: Schema.Types.ObjectId, ref: "PharmacyFinancialNote" },
   calculation: { type: pharmacyCalculationSchema },
   invoiceNumber: { type: String, required: true },
   generationKey: { type: String },
@@ -51,6 +87,27 @@ const InvoiceSchema = new Schema({
   numberingSnapshot: { type: new Schema({ version: { type: Number, enum: [1], required: true }, prefixTemplate: { type: String, required: true }, prefix: { type: String, required: true },
     digits: { type: Number, required: true }, sequence: { type: Number, required: true }, resetPolicy: { type: String, enum: ["continuous", "financial_year"], required: true }, configurationRevision: { type: Number, required: true } }, { _id: false }), default: undefined },
   taxDocument: { type: pharmacyDocumentSchema },
+  internationalTaxSnapshot: {
+    type: new Schema(
+      {
+        countryCode: { type: String, required: true },
+        currency: { type: String, required: true },
+        minorUnitExponent: { type: Number, required: true },
+        regime: { type: String, required: true },
+        taxRegistrationId: { type: String },
+        netMinorUnits: { type: Number, required: true },
+        taxMinorUnits: { type: Number, required: true },
+        roundingAdjustmentMinor: { type: Number, default: 0 },
+        grossMinorUnits: { type: Number, required: true },
+        breakdown: {
+          type: [new Schema({ label: String, amountMinorUnits: Number }, { _id: false })],
+          default: [],
+        },
+      },
+      { _id: false },
+    ),
+    default: undefined,
+  },
   organizationId: { type: Schema.Types.ObjectId, ref: "Organization" },
   currency: { type: String, enum: ["INR", "USD", "CAD", "GBP", "AED", "EUR"] },
   patientId: { type: Schema.Types.ObjectId, ref: "Patient", required: function (this: { kind?: string }): boolean { return this.kind !== "pharmacy"; }, index: true },
@@ -79,11 +136,90 @@ const InvoiceSchema = new Schema({
   isInterstate: { type: Boolean, default: false },
   cgstTotal: { type: Number, default: 0 },
   sgstTotal: { type: Number, default: 0 },
+  utgstTotal: { type: Number, default: 0 },
   igstTotal: { type: Number, default: 0 },
 
-  // Phase 3 e-Invoice hook fields
+  // Phase 3 e-Invoice, E-Way Bill, and Dispatch Compliance fields
+  deliveryChallanId: { type: Schema.Types.ObjectId, ref: "PharmacyDeliveryChallan", default: undefined },
+  isInterBranchTransfer: { type: Boolean, default: undefined },
+  transferId: { type: Schema.Types.ObjectId, ref: "PharmacyTransfer", default: undefined },
+  deliveryChallanNumber: { type: String, trim: true },
   eInvoiceIrn: { type: String, trim: true },
   eInvoiceQrCode: { type: String, trim: true },
+  eInvoice: {
+    type: new Schema({
+      applicable: { type: Boolean, default: false },
+      status: { type: String, enum: ["not_applicable", "pending_irp", "pending_manual", "irn_generated", "failed", "cancelled"], default: "not_applicable" },
+      providerMode: { type: String, enum: ["blocked", "manual_portal", "gsp_api"] },
+      irn: { type: String, trim: true },
+      ackNo: { type: String, trim: true },
+      ackDt: { type: String, trim: true },
+      signedQrCode: { type: String, trim: true },
+      signedInvoice: { type: String, trim: true },
+      requestKey: { type: String, trim: true },
+      retryCount: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+      lastAttemptAt: { type: Date },
+      nextRetryAt: { type: Date },
+      errorMessage: { type: String, maxlength: 500 },
+      cancelReasonCode: { type: String, enum: ["1", "2", "3", "4"] },
+      cancelRemarks: { type: String, maxlength: 200 },
+      cancelledAt: { type: Date },
+      updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    }, { _id: false }),
+    default: undefined,
+  },
+  eWayBill: {
+    type: new Schema({
+      applicable: { type: Boolean, default: false },
+      mandatoryReason: { type: String, maxlength: 200 },
+      thresholdPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+      status: { type: String, enum: ["not_applicable", "pending", "part_b_pending", "generated", "failed", "cancelled"], default: "not_applicable" },
+      providerMode: { type: String, enum: ["none", "irp_integrated", "gsp_api", "manual_portal"] },
+      ewbNo: { type: String, trim: true },
+      ewbDate: { type: String, trim: true },
+      validUntil: { type: String, trim: true },
+      transMode: { type: String, enum: ["road", "rail", "air", "ship"] },
+      transporterId: { type: String, trim: true },
+      transporterName: { type: String, trim: true },
+      transDocNo: { type: String, trim: true },
+      transDocDate: { type: String, trim: true },
+      vehicleNo: { type: String, trim: true },
+      vehicleType: { type: String, enum: ["regular", "over_dimensional"] },
+      distanceKm: { type: Number, min: 0, validate: Number.isSafeInteger },
+      errorMessage: { type: String, maxlength: 500 },
+      cancelReason: { type: String, maxlength: 200 },
+      cancelledAt: { type: Date },
+      updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    }, { _id: false }),
+    default: undefined,
+  },
+  dispatch: {
+    type: new Schema({
+      mode: { type: String, enum: ["counter_pickup", "delivery"], default: "counter_pickup" },
+      status: { type: String, enum: ["not_dispatched", "packed", "dispatched", "in_transit", "delivered"], default: "not_dispatched" },
+      revision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+      shippingAddress: { type: String, maxlength: 500 },
+      shippingCity: { type: String, maxlength: 100 },
+      shippingStateCode: { type: String, maxlength: 2 },
+      shippingPinCode: { type: String, maxlength: 6 },
+      transporterName: { type: String, maxlength: 120 },
+      transporterId: { type: String, maxlength: 15 },
+      transportMode: { type: String, enum: ["road", "rail", "air", "ship"] },
+      vehicleNo: { type: String, maxlength: 20 },
+      vehicleType: { type: String, enum: ["regular", "over_dimensional"] },
+      consignmentRef: { type: String, maxlength: 60 },
+      consignmentDate: { type: String, maxlength: 10 },
+      distanceKm: { type: Number, min: 0, max: 10000, validate: Number.isSafeInteger },
+      packageCount: { type: Number, min: 1, max: 100000, validate: Number.isSafeInteger },
+      grossWeightKg: { type: Number, min: 0 },
+      packingNotes: { type: String, maxlength: 500 },
+      packedAt: { type: Date },
+      dispatchedAt: { type: Date },
+      deliveredAt: { type: Date },
+      updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    }, { _id: false }),
+    default: undefined,
+  },
 
   status: {
     type: String,
@@ -96,13 +232,15 @@ const InvoiceSchema = new Schema({
   balanceDue: { type: Number },
   paymentRevision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
   creditedPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  creditAdjustedInPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
+  creditAdjustedOutPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
   refundedPaise: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
   returnRevision: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
   payments: [
     {
       amount: { type: Number, required: true },
       operationKey: { type: String },
-      receiptId: { type: Schema.Types.ObjectId }, componentId: String,
+      receiptId: { type: Schema.Types.ObjectId }, cashEventId: { type: Schema.Types.ObjectId }, componentId: String,
       actorId: { type: Schema.Types.ObjectId, ref: "User" }, shiftId: { type: Schema.Types.ObjectId, ref: "CashierShift" },
       paymentMethod: { type: String, required: true },
       referenceNumber: { type: String, trim: true },
@@ -113,7 +251,7 @@ const InvoiceSchema = new Schema({
   dueDate: { type: Date, index: true },
   paymentMethod: {
     type: String,
-    enum: ["cash", "card", "upi", "net-banking", "insurance", "online", "courtesy_waiver", "other"]
+    enum: ["cash", "card", "upi", "bank", "neft_rtgs", "cheque", "advance", "net-banking", "insurance", "online", "courtesy_waiver", "other"]
   },
   paymentDate: { type: Date },
   notes: { type: String, trim: true },
@@ -137,7 +275,7 @@ InvoiceSchema.index({ organizationId: 1, locationId: 1, kind: 1, issuedAt: -1, _
 
 InvoiceSchema.pre("validate", function () {
   validateRetailInvoice(this);
-  if (this.creditAtIssuePaise !== undefined && (typeof this.creditAtIssuePaise !== "number" || this.kind !== "pharmacy" || this.documentVersion !== 2 || !Number.isSafeInteger(this.creditAtIssuePaise) || this.creditAtIssuePaise < 0 || !Number.isSafeInteger(this.calculation?.totals.payablePaise) || this.creditAtIssuePaise > this.calculation!.totals.payablePaise)) throw new CommandError(409, "Original pharmacy issue credit requires a captured retail bill and bounded amount");
+  if (this.creditAtIssuePaise !== undefined && (typeof this.creditAtIssuePaise !== "number" || this.kind !== "pharmacy" || ![2, 4].includes(this.documentVersion!) || !Number.isSafeInteger(this.creditAtIssuePaise) || this.creditAtIssuePaise < 0 || !Number.isSafeInteger(this.calculation?.totals.payablePaise) || this.creditAtIssuePaise > this.calculation!.totals.payablePaise)) throw new CommandError(409, "Original pharmacy issue credit requires a captured pharmacy bill and bounded amount");
   const lines = this.items.filter(item => item.pharmacyDispenseLineId);
   const ids = lines.map(item => item.pharmacyDispenseLineId!);
   if (this.items.some(item => Boolean(item.pharmacyDispenseId) !== Boolean(item.pharmacyDispenseLineId)) ||
@@ -167,11 +305,11 @@ InvoiceSchema.pre("validate", function () {
   }
 });
 
-const protectedIssuePaths = ["creditAtIssuePaise", "creditDueAt", "openingBalanceId", "openingBalanceSnapshot", "kind", "createdBy", "customerSnapshot", "calculation", "items", "pharmacyDispenseLineIds", "invoiceNumber", "documentVersion", "numberingVersion", "numberingSnapshot", "financialYear", "invoiceSeries", "taxDocument", "issuedAt", "currency", "organizationId", "locationId", "patientId", "doctorId", "encounterId", "appointmentId", "supplementForInvoiceId", "subtotal", "taxableAmount", "tax", "discount", "totalAmount", "cgstTotal", "sgstTotal", "igstTotal", "supplierGstin", "customerGstin", "invoiceType", "placeOfSupply", "isInterstate", "deletedAt"];
+const protectedIssuePaths = ["creditAtIssuePaise", "creditDueAt", "creditOverride", "openingBalanceId", "openingBalanceSnapshot", "financialNoteId", "deliveryChallanId", "deliveryChallanNumber", "kind", "createdBy", "customerSnapshot", "calculation", "items", "pharmacyDispenseLineIds", "invoiceNumber", "documentVersion", "numberingVersion", "numberingSnapshot", "financialYear", "invoiceSeries", "taxDocument", "internationalTaxSnapshot", "issuedAt", "currency", "organizationId", "locationId", "patientId", "doctorId", "encounterId", "appointmentId", "supplementForInvoiceId", "subtotal", "taxableAmount", "tax", "discount", "totalAmount", "cgstTotal", "sgstTotal", "utgstTotal", "igstTotal", "supplierGstin", "customerGstin", "invoiceType", "placeOfSupply", "isInterstate", "deletedAt"];
 InvoiceSchema.pre("save", async function () {
   if (this.isNew) return;
-  const issued = await Invoice.findOne({ _id: this._id, documentVersion: { $in: [1, 2, 3] }, issuedAt: { $ne: null } }).select("_id").lean();
-  if (issued && (protectedIssuePaths.some(path => this.isModified(path)) || (this.isModified("status") && ["cancelled", "refunded"].includes(this.status)))) {
+  const issued = await Invoice.findOne({ _id: this._id, documentVersion: { $in: [1, 2, 3, 4, 5, 6] }, issuedAt: { $ne: null } }).select("documentVersion").lean();
+  if (issued && (protectedIssuePaths.some(path => this.isModified(path)) || (issued.documentVersion !== 6 && this.isModified("status") && ["cancelled", "refunded"].includes(this.status)))) {
     throw new CommandError(409, "Issued pharmacy documents are immutable; use a linked supplement or reviewed credit workflow");
   }
 });
@@ -183,14 +321,14 @@ for (const operation of ["updateOne", "updateMany", "findOneAndUpdate", "replace
     const destructive = operation.includes("delete") || operation.includes("Delete") || operation.includes("replace") || operation.includes("Replace");
     if ((destructive || Array.isArray(update) || paths.some(path => protectedIssuePaths.includes(path.split(".")[0])) ||
         ["cancelled", "refunded"].includes(update?.$set?.status || update?.status)) &&
-        await this.model.exists({ $and: [this.getFilter(), { documentVersion: { $in: [1, 2, 3] }, issuedAt: { $ne: null } }] })) {
+        await this.model.exists({ $and: [this.getFilter(), { documentVersion: { $in: [1, 2, 3, 4, 5] }, issuedAt: { $ne: null } }] })) {
       throw new CommandError(409, "Issued pharmacy document fields cannot be rewritten or deleted");
     }
   });
 }
 InvoiceSchema.pre("bulkWrite", function () { throw new CommandError(409, "Use guarded invoice mutations; bulk writes bypass issued-document validation"); });
 InvoiceSchema.pre("deleteOne", { document: true, query: false }, function () {
-  if ([1, 2, 3].includes(this.documentVersion!) && this.issuedAt) throw new CommandError(409, "Issued pharmacy documents cannot be deleted");
+  if ([1, 2, 3, 4, 5].includes(this.documentVersion!) && this.issuedAt) throw new CommandError(409, "Issued pharmacy documents cannot be deleted");
 });
 
 // Snapshot the business currency when an invoice is issued. Existing invoices
