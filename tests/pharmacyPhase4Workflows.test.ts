@@ -126,8 +126,8 @@ describe("Phase 4 Pharmacy Workflows", () => {
     const ctx = await setupOrg("Phase 4A Org");
     const auth = { authorization: `Bearer ${ctx.token}` };
 
-    const challanRes = await app.inject({
-      method: "POST",
+    const request = {
+      method: "POST" as const,
       url: "/api/pharmacy/inward-challans",
       headers: { ...auth, "idempotency-key": `ic_${uid()}` },
       payload: {
@@ -140,6 +140,7 @@ describe("Phase 4 Pharmacy Workflows", () => {
             medicineId: ctx.medicineId,
             batchNumber: "B-CHALLAN-1",
             expiry: { precision: "month", value: "2028-06" },
+            gs1Qr: "(01)08901234567890(10)B-CHALLAN-1(17)280600(21)SCAN-001",
             packs: 5,
             looseUnits: 0,
             costTotalPaise: 50000,
@@ -148,9 +149,26 @@ describe("Phase 4 Pharmacy Workflows", () => {
           },
         ],
       },
-    });
+    };
+    const mismatched = structuredClone(request);
+    mismatched.payload.lines[0].batchNumber = "WRONG-BATCH";
+    expect((await app.inject(mismatched)).statusCode).toBe(400);
+    const challanRes = await app.inject(request);
     expect(challanRes.statusCode).toBe(201);
     const challanId = challanRes.json().data.id;
+    const replay = await app.inject(request);
+    expect(replay.json().data).toMatchObject({ id: challanId, replayed: true });
+    const list = await app.inject({
+      method: "GET",
+      url: `/api/pharmacy/inward-challans?locationId=${ctx.locationId}`,
+      headers: auth,
+    });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().data.items[0].lines[0].gs1Scan).toEqual({
+      rawQr: request.payload.lines[0].gs1Qr,
+      gtin: "08901234567890",
+      serial: "SCAN-001",
+    });
 
     const medAfterChallan = await Medicine.findById(ctx.medicineId).lean();
     expect(medAfterChallan?.stockQuantity).toBe(50);
@@ -427,12 +445,18 @@ describe("Phase 4 Pharmacy Workflows", () => {
       updatedBy: buyer.userId,
     });
 
-    const pushRes = await app.inject({
-      method: "POST",
+    const pushRequest = {
+      method: "POST" as const,
       url: `/api/pharmacy/purchase-orders/${po.id}/push-to-partner`,
       headers: { authorization: `Bearer ${buyer.token}` },
       payload: { locationId: buyer.locationId },
-    });
+    };
+    await Location.updateOne({ _id: supplier.locationId }, { $set: { "pharmacyCapability.wholesaleEnabled": false } });
+    const disabledPartner = await app.inject(pushRequest);
+    expect(disabledPartner.statusCode, disabledPartner.body).toBe(409);
+    expect(disabledPartner.body).toContain("not accepting wholesale orders");
+    await Location.updateOne({ _id: supplier.locationId }, { $set: { "pharmacyCapability.wholesaleEnabled": true } });
+    const pushRes = await app.inject(pushRequest);
     expect(pushRes.statusCode).toBe(201);
 
     const supplierQueue = await app.inject({

@@ -7,8 +7,10 @@ import { offlineOwnerFilter } from "./pharmacyOfflineOwnership.ts";
 
 /** Write at the end of each new inventory transaction. A concurrent disable changes this
  * document, forcing transaction retry/rollback before any stock or financial writes commit. */
-export async function pinActivePharmacyLocation(locationId: string, session: ClientSession | null, requireProduct = true, requireStock = false) {
-  const location = await Location.findOneAndUpdate({ _id: locationId, ...offlineOwnerFilter(locationId), isActive: { $ne: false }, "pharmacyCapability.enabled": { $ne: false }, ...(requireStock ? { "pharmacyCapability.inventoryMode": { $ne: "billing_only" } } : {}) }, { $inc: { __v: 1 } }, { session });
+export async function pinActivePharmacyLocation(locationId: string, session: ClientSession | null, requireProduct = true, requireStock = false, channel?: "retail" | "wholesale") {
+  const location = await Location.findOneAndUpdate({ _id: locationId, ...offlineOwnerFilter(locationId), isActive: { $ne: false }, "pharmacyCapability.enabled": { $ne: false }, ...(requireStock ? { "pharmacyCapability.inventoryMode": { $ne: "billing_only" } } : {}),
+    ...(channel === "retail" ? { "pharmacyCapability.retailEnabled": { $ne: false } } : channel === "wholesale" ? { "pharmacyCapability.wholesaleEnabled": true } : {}),
+  }, { $inc: { __v: 1 } }, { session });
   if (!location) throw new CommandError(409, "Pharmacy is disabled, assigned to an offline billing PC, or stock tracking is unavailable; existing records remain available for authorized review");
   if (!requireProduct) return location;
   const entitlement = await getOrganizationProductEntitlements(String(location.organizationId), new Date(), session);

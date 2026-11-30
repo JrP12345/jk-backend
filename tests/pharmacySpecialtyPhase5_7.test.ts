@@ -495,8 +495,9 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
         })),
       },
     });
-    expect(whlIssue.statusCode, whlIssue.body).toBe(201);
-    expect(await PharmacyScheduleXRecord.countDocuments({ organizationId: ctx.organizationId, channel: "wholesale" })).toBe(1);
-    expect(sxBatch._id).toBeDefined();
+    expect(whlIssue.statusCode, whlIssue.body).toBe(409);
+    expect(whlIssue.body).toContain("wholesale supply is disabled pending regulatory validation");
+    expect(await PharmacyScheduleXRecord.countDocuments({ organizationId: ctx.organizationId, channel: "wholesale" })).toBe(0);
+    expect((await MedicineBatch.findById(sxBatch._id))?.quantity).toBe(9);
   });
 });

@@ -421,6 +421,7 @@ export async function dispensePrescription(req: FastifyRequest, reply: FastifyRe
       if (currentAccess.organizationId !== authority.organizationId) throw new CommandError(404, "Location not found");
       const userId = req.user!.id;
       const { patientId, locationId, items, prescriptionIds } = normalized;
+      await pinActivePharmacyLocation(locationId, session, true, true, "retail");
       const source = await authorizePrescriptionDispense(authority, normalized);
       const resolvedEncounterId = source.encounterId;
       const resolvedAppointmentId = source.appointmentId;

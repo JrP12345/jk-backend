@@ -53,7 +53,11 @@ export async function prepareRestrictedSupply(medicineId: string, locationId: st
   const taxProfile = context?.organizationId
     ? await PharmacyTaxProfile.findOne({ organizationId: context.organizationId, locationId }).select("drugLicences").lean()
     : null;
-  if (taxProfile?.drugLicences?.length) {
+  const controlled = ["schedule_x", "narcotic"].includes(medicine.scheduleType);
+  if (controlled && context?.wholesaleSale) {
+    throw new CommandError(409, "Schedule X / narcotic wholesale supply is disabled pending regulatory validation");
+  }
+  if (controlled || taxProfile?.drugLicences?.length) {
     const todayKey = locationDateKey(new Date(), await getLocationTimezone(locationId));
     validateSellerLicences(taxProfile, todayKey, {
       isWholesale: Boolean(context?.wholesaleSale),
@@ -61,7 +65,7 @@ export async function prepareRestrictedSupply(medicineId: string, locationId: st
     });
   }
 
-  if (["schedule_x", "narcotic"].includes(medicine.scheduleType)) {
+  if (controlled) {
     if (
       !context?.vaultCustodyVerified ||
       !(mongoose as any).transactionAsyncLocalStorage?.getStore()?.session?.inTransaction()
@@ -72,11 +76,7 @@ export async function prepareRestrictedSupply(medicineId: string, locationId: st
     if (!context.organizationId || !sourceDocId || !context.dispensedBy) {
       throw new CommandError(409, "Schedule X / narcotic supply requires organization, document, and pharmacist/actor context");
     }
-    if (context.wholesaleSale) {
-      if (!genuineDetail(context.signedIndentRef) || !genuineDetail(context.buyerLicenceNumber)) {
-        throw new CommandError(409, "Wholesale Schedule X supply requires signed indent reference and buyer Form 20F/20G licence");
-      }
-    } else if (!genuineDetail(context.prescriptionCopyRef)) {
+    if (!genuineDetail(context.prescriptionCopyRef)) {
       throw new CommandError(409, "Retail Schedule X supply requires duplicate prescription copy reference (Rule 65(9))");
     }
     const now = context.dispensedAt || new Date();
@@ -87,7 +87,7 @@ export async function prepareRestrictedSupply(medicineId: string, locationId: st
         {
           organizationId: context.organizationId,
           locationId,
-          channel: context.wholesaleSale ? "wholesale" : "retail",
+          channel: "retail",
           sourceDocumentId: sourceDocId,
           medicineId: medicine._id,
           medicineName: medicine.name,
@@ -97,8 +97,6 @@ export async function prepareRestrictedSupply(medicineId: string, locationId: st
           ...(context.prescriptionCopyRef ? { prescriptionCopyRef: context.prescriptionCopyRef } : {}),
           ...(context.prescriberName ? { prescriberName: context.prescriberName } : {}),
           ...(context.prescriberRegNo ? { prescriberRegNo: context.prescriberRegNo } : {}),
-          ...(context.signedIndentRef ? { signedIndentRef: context.signedIndentRef } : {}),
-          ...(context.buyerLicenceNumber ? { buyerLicenceNumber: context.buyerLicenceNumber } : {}),
           serialNumber: `SX-${String(sourceDocId).slice(-8)}-${String(medicine._id).slice(-6)}`,
           retentionUntil,
           actorId: context.dispensedBy,

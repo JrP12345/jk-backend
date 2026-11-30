@@ -436,10 +436,13 @@ export async function prepareWholesaleSale(params: {
   const calcLines: CalculationLine[] = [];
   const preparedLines: PreparedWholesaleLine[] = [];
 
-  const allowScheduleX = Boolean(input.scheduleXControl) && (!retainStock || input.scheduleXControl?.vaultCustodyVerified === true);
+  const allowScheduleX = !retainStock && Boolean(input.scheduleXControl);
   for (const line of input.lines) {
     const medicine = byId.get(line.medicineId);
     if (!medicine) throw new CommandError(404, "Selected wholesale product was not found at this branch");
+    if (retainStock && ["schedule_x", "narcotic"].includes(medicine.scheduleType || "")) {
+      throw new CommandError(409, "Schedule X / narcotic wholesale supply is disabled pending regulatory validation");
+    }
     const taxClass = resolveWholesaleEligibleMedicine(medicine, issuer.minimumHsnDigits, allowScheduleX);
     const unit = normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition!.version);
     if (unit.version !== line.expectedUnitVersion) {

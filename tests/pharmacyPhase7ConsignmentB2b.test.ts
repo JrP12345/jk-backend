@@ -29,7 +29,7 @@ async function setupOrg() {
       name: "C&F Depot",
       city: "Ahmedabad",
       facilityType: "pharmacy",
-      pharmacyCapability: { enabled: true, retailEnabled: true, wholesaleEnabled: true, inventoryMode: "tracked", revision: 1 },
+      pharmacyCapability: { enabled: true, retailEnabled: false, wholesaleEnabled: true, inventoryMode: "tracked", revision: 1 },
     })
   ).id;
   const permissions = [

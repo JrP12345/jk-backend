@@ -36,7 +36,8 @@ export async function readStorefrontSettings(req: FastifyRequest) {
   const caps = await pharmacyCapabilities(req, identifier((req.params as { locationId: string }).locationId));
   if (!await pharmacyRequestAllows(req, "manageSettings")) throw new CommandError(403, "Pharmacy settings permission is required");
   const location = await Location.findById(caps.locationId).select("publicPharmacy").lean();
-  return { locationId: caps.locationId, inventoryMode: caps.inventoryMode, catalogueEnabled: location?.publicPharmacy?.catalogueEnabled === true, pickupEnabled: location?.publicPharmacy?.pickupEnabled === true && caps.inventoryMode !== "billing_only", revision: location?.publicPharmacy?.revision || 0 };
+  const flags = publicPharmacyFlags({ publicPharmacy: location?.publicPharmacy, pharmacyCapability: caps });
+  return { locationId: caps.locationId, inventoryMode: caps.inventoryMode, ...flags, revision: location?.publicPharmacy?.revision || 0 };
 }
 export async function saveStorefrontSettings(req: FastifyRequest) {
   const input = object(req.body, ["catalogueEnabled", "pickupEnabled", "expectedRevision"]);
@@ -46,7 +47,7 @@ export async function saveStorefrontSettings(req: FastifyRequest) {
     requireStockTransaction(session);
     const caps = await pharmacyCapabilities(req, id);
     if (!await pharmacyRequestAllows(req, "manageSettings")) throw new CommandError(403, "Pharmacy settings permission is required");
-    if (input.catalogueEnabled && (!caps.enabled || !caps.moduleEnabled || caps.commercialEntitlement === "unavailable")) throw new CommandError(409, "Enable pharmacy before publishing medicines");
+    if (input.catalogueEnabled && (!caps.enabled || !caps.retailEnabled || !caps.moduleEnabled || caps.commercialEntitlement === "unavailable")) throw new CommandError(409, "Enable retail pharmacy before publishing medicines");
     if (input.pickupEnabled && caps.inventoryMode === "billing_only") throw new CommandError(409, "Billing-only branches can publish their catalogue; stock-based pickup requests require tracked inventory");
     if (input.pickupEnabled) await loadPharmacyIssuer(caps.organizationId!, id);
     const result = await Location.findOneAndUpdate({ _id: id, organizationId: caps.organizationId, ...(expected ? { "publicPharmacy.revision": expected } : { $or: [{ publicPharmacy: { $exists: false } }, { "publicPharmacy.revision": 0 }] }) }, { $set: { publicPharmacy: { catalogueEnabled: input.catalogueEnabled, pickupEnabled: input.pickupEnabled, revision: expected + 1 } } }, { session, runValidators: true });

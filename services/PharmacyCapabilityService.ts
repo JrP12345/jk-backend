@@ -4,7 +4,7 @@ import { Organization } from "../models/Organization.ts";
 import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { isModuleEnabledForOrganization } from "../utilities/moduleAccess.ts";
 import { checkLocationAccess } from "../utilities/tenant.ts";
-import { PHARMACY_ACTION_GRANTS, PHARMACY_NEW_ACTIVITY, pharmacyAllows, type PharmacyAction } from "../utilities/pharmacyPermissions.ts";
+import { PHARMACY_ACTION_GRANTS, PHARMACY_NEW_ACTIVITY, PHARMACY_RETAIL_ACTIONS, PHARMACY_TRACKED_ACTIONS, pharmacyAllows, type PharmacyAction } from "../utilities/pharmacyPermissions.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { getOrganizationProductEntitlements } from "./billing/ProductEntitlementService.ts";
 
@@ -33,8 +33,8 @@ export async function pharmacyCapabilities(req: FastifyRequest, locationId: stri
   ])) as Record<PharmacyAction, boolean>;
   const organization = await Organization.findById(access.organizationId).select("workspaceProfile").lean();
   if (organization?.workspaceProfile === "pharmacy") { actions.viewRxQueue = false; actions.dispense = false; actions.recoverDispense = false; }
-  if (!retailEnabled) for (const action of ["sell", "viewRxQueue", "dispense", "recoverDispense", "externalDispense"] as const) actions[action] = false;
-  if (inventoryMode === "billing_only") for (const action of ["receiveStock", "adjustStock", "transferStock", "viewRxQueue", "dispense"] as const) actions[action] = false;
+  if (!retailEnabled) for (const action of PHARMACY_RETAIL_ACTIONS) actions[action] = false;
+  if (inventoryMode === "billing_only") for (const action of PHARMACY_TRACKED_ACTIONS) actions[action] = false;
   const importKinds = (root || moduleEnabled ? [
     ["catalogue", ["manageCatalog", "viewStock"]], ["opening_stock", ["receiveStock", "viewStock", "viewCost"]],
     ["customer_dues", ["openingBalances", "viewReturns"]], ["supplier_dues", ["openingBalances", "viewPurchases"]],

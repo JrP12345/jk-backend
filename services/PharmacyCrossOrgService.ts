@@ -9,6 +9,7 @@ import { CommandError } from "./CommandReceiptService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { identifier, object } from "../schemas/pharmacyPurchases.ts";
+import { isModuleEnabledForOrganization } from "../utilities/moduleAccess.ts";
 
 export async function managePartnerLink(req: FastifyRequest, reply: FastifyReply) {
   const input = object(req.body, [
@@ -138,6 +139,17 @@ export async function pushOrderToPartner(req: FastifyRequest, reply: FastifyRepl
       buyerOrderId: order._id,
     }).session(session);
     if (existing) return existing;
+
+    const destination = await Location.findOneAndUpdate({
+      _id: supplier.linkedLocationId,
+      organizationId: supplier.linkedOrganizationId,
+      isActive: { $ne: false },
+      "pharmacyCapability.enabled": { $ne: false },
+      "pharmacyCapability.wholesaleEnabled": true,
+    }, { $inc: { __v: 1 } }, { session, timestamps: false });
+    if (!destination || !await isModuleEnabledForOrganization(String(supplier.linkedOrganizationId), "pharmacy")) {
+      throw new CommandError(409, "The partner branch is not accepting wholesale orders");
+    }
 
     const created = await createWithSession(
       PharmacyPartnerOrder,

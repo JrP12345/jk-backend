@@ -194,10 +194,10 @@ describe("Location pharmacy capability and granular authority", () => {
     expect((await settings(f, false, 0)).statusCode).toBe(409);
     expect(await AuditLog.countDocuments({ targetId: f.locationId, action: "PHARMACY_CAPABILITY_REVIEWED" })).toBe(1);
     const list = await app.inject({ method: "GET", url: "/api/onboarding/locations", headers: f.admin.headers });
-    expect(list.json().data[0].pharmacyCapability).toEqual({ enabled: true, revision: 1, inventoryMode: "tracked" });
+    expect(list.json().data[0].pharmacyCapability).toMatchObject({ enabled: true, revision: 1, inventoryMode: "tracked" });
     const edited = await app.inject({ method: "PUT", url: `/api/onboarding/locations/${f.locationId}`, headers: f.admin.headers, payload: { name: "Existing clinic", city: "Pune" } });
     expect(edited.statusCode, edited.body).toBe(200);
-    expect(edited.json().data.pharmacyCapability).toEqual({ enabled: true, revision: 1, inventoryMode: "tracked" });
+    expect(edited.json().data.pharmacyCapability).toMatchObject({ enabled: true, revision: 1, inventoryMode: "tracked" });
     const reviewed = await app.inject({ method: "GET", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.staff.headers });
     expect(reviewed.statusCode, reviewed.body).toBe(200);
     expect(reviewed.json().data.review.reviewReference).toBe("Synthetic local test review");
@@ -348,5 +348,54 @@ describe("Location pharmacy capability and granular authority", () => {
         viewWholesale: true,
       },
     });
+    for (const url of [
+      "/api/pharmacy/sales/products",
+      "/api/pharmacy/pending-prescriptions",
+      "/api/pharmacy/external-prescriptions/products",
+      "/api/pharmacy/ipd/requisitions",
+    ]) {
+      const denied = await app.inject({ url: `${url}?locationId=${f.locationId}`, headers: f.admin.headers });
+      expect([403, 409], denied.body).toContain(denied.statusCode);
+      expect(denied.body).toMatch(/Retail service is disabled|Pharmacy action permission is required/);
+    }
+    const deniedCounter = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/sales/quote",
+      headers: f.admin.headers,
+      payload: { locationId: f.locationId },
+    });
+    expect(deniedCounter.statusCode).toBe(409);
+    expect(deniedCounter.body).toContain("Retail service is disabled");
+    const history = await app.inject({ url: `/api/pharmacy/invoices?locationId=${f.locationId}`, headers: f.admin.headers });
+    expect(history.statusCode, history.body).toBe(200);
+    const warehouse = await app.inject({
+      method: "PATCH",
+      url: `/api/pharmacy/locations/${f.locationId}/settings`,
+      headers: f.admin.headers,
+      payload: { enabled: true, stockOnly: true, inventoryMode: "tracked", expectedRevision: 1, reviewReference: "Stock-only warehouse review" },
+    });
+    expect(warehouse.statusCode, warehouse.body).toBe(200);
+    expect(warehouse.json().data).toMatchObject({
+      enabled: true, retailEnabled: false, wholesaleEnabled: false, inventoryMode: "tracked",
+      actions: { sell: false, sellWholesale: false, receiveStock: true },
+    });
+    const wholesale = await app.inject({
+      url: `/api/pharmacy/wholesale/products?locationId=${f.locationId}&search=Capability`,
+      headers: f.admin.headers,
+    });
+    expect(wholesale.statusCode, wholesale.body).toBe(409);
+    expect(wholesale.body).toContain("Wholesale service is disabled");
+  });
+
+  it("denies direct clinical queue access to a standalone pharmacy with a clinical grant", async () => {
+    const f = await fixture(["PHARMACY_VIEW_RX_QUEUE"]);
+    await Organization.updateOne({ _id: f.organizationId }, { $set: { workspaceProfile: "pharmacy" } });
+    expect((await capability(f)).json().data.actions.viewRxQueue).toBe(false);
+    const result = await app.inject({
+      url: `/api/pharmacy/pending-prescriptions?locationId=${f.locationId}`,
+      headers: f.staff.headers,
+    });
+    expect(result.statusCode, result.body).toBe(409);
+    expect(result.body).toContain("clinical prescription queue is unavailable");
   });
 });

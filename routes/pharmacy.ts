@@ -16,7 +16,7 @@ import { externalPrescriptionController } from "../controllers/pharmacyExternalP
 import { getPickupQueue, resolvePickupTicket, getStaffPickupAttachment, updatePickup, getStorefront, updateStorefront } from "../controllers/pharmacyStorefront.ts";
 import { authenticate, checkPermission } from "../middleware/auth.ts";
 import { requireModule } from "../middleware/moduleGuard.ts";
-import { requirePharmacyStaff, requirePharmacyAction, requireAnyPharmacyAction } from "../middleware/pharmacyGuard.ts";
+import { requirePharmacyStaff, requirePharmacyAction, requireAnyPharmacyAction, requireWholesaleChannel } from "../middleware/pharmacyGuard.ts";
 import {
   postWholesaleQuote,
   postWholesaleInvoice,
@@ -193,7 +193,8 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.post("/api/pharmacy/sales/quote", action("sell"), postCounterQuote);
   const wholesaleQuoteAccess = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["viewWholesale", "sellWholesale"])] };
   const wholesalePdfAccess = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["viewWholesale", "sellWholesale", "viewSales"])] };
-  app.post("/api/pharmacy/wholesale/quote", wholesaleQuoteAccess, postWholesaleQuote);
+  const wholesaleActive = { preHandler: [...wholesaleQuoteAccess.preHandler, requireWholesaleChannel] };
+  app.post("/api/pharmacy/wholesale/quote", wholesaleActive, postWholesaleQuote);
   app.post("/api/pharmacy/wholesale/invoices", action("sellWholesale"), postWholesaleInvoice);
   app.get("/api/pharmacy/wholesale/operations/:key", wholesaleQuoteAccess, getWholesaleOperation);
   app.get("/api/pharmacy/wholesale/invoices/:id/pdf", wholesalePdfAccess, getWholesaleInvoicePdf);
@@ -221,8 +222,8 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.post("/api/pharmacy/wholesale/challans/:id/e-way-bill/cancel", action("sellWholesale"), postDocumentEwbCancel("challan"));
   app.post("/api/pharmacy/wholesale/challans/:id/convert", action("sellWholesale"), postConvertChallan);
   app.post("/api/pharmacy/wholesale/challans/:id/return", action("sellWholesale"), postReturnChallan);
-  app.get("/api/pharmacy/wholesale/products", wholesaleQuoteAccess, getWholesaleProducts);
-  app.get("/api/pharmacy/wholesale/customers", wholesaleQuoteAccess, getWholesaleCustomers);
+  app.get("/api/pharmacy/wholesale/products", wholesaleActive, getWholesaleProducts);
+  app.get("/api/pharmacy/wholesale/customers", wholesaleActive, getWholesaleCustomers);
   app.get(
     "/api/pharmacy/wholesale/rate-contracts",
     { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["viewWholesale", "sellWholesale", "manageWholesaleParties"])] },
@@ -318,16 +319,17 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
     consumeCrashCart,
     replenishCrashCart,
   } = await import("../services/PharmacyIpdService.ts");
-  app.get("/api/pharmacy/ipd/requisitions", action("viewSales"), listIpdRequisitions);
-  app.post("/api/pharmacy/ipd/requisitions", action("sell"), createIpdRequisition);
-  app.post("/api/pharmacy/ipd/requisitions/:id/issue", action("sell"), issueIpdRequisition);
-  app.post("/api/pharmacy/ipd/requisitions/:id/mar", action("sell"), recordMarAdministration);
-  app.post("/api/pharmacy/ipd/requisitions/:id/return", action("processReturn"), returnIpdWardStock);
-  app.post("/api/pharmacy/ipd/discharge-reconcile", action("sell"), reconcileIpdDischarge);
-  app.get("/api/pharmacy/ipd/crash-carts", action("viewStock"), listCrashCarts);
-  app.post("/api/pharmacy/ipd/crash-carts", action("manageCatalog"), saveCrashCart);
-  app.post("/api/pharmacy/ipd/crash-carts/:id/consume", action("sell"), consumeCrashCart);
-  app.post("/api/pharmacy/ipd/crash-carts/:id/replenish", action("sell"), replenishCrashCart);
+  const wardAction = (permission: PharmacyAction) => ({ preHandler: [...action(permission).preHandler, requirePharmacyAction("wardSupply")] });
+  app.get("/api/pharmacy/ipd/requisitions", wardAction("viewSales"), listIpdRequisitions);
+  app.post("/api/pharmacy/ipd/requisitions", wardAction("sell"), createIpdRequisition);
+  app.post("/api/pharmacy/ipd/requisitions/:id/issue", wardAction("sell"), issueIpdRequisition);
+  app.post("/api/pharmacy/ipd/requisitions/:id/mar", wardAction("sell"), recordMarAdministration);
+  app.post("/api/pharmacy/ipd/requisitions/:id/return", wardAction("processReturn"), returnIpdWardStock);
+  app.post("/api/pharmacy/ipd/discharge-reconcile", wardAction("sell"), reconcileIpdDischarge);
+  app.get("/api/pharmacy/ipd/crash-carts", wardAction("viewStock"), listCrashCarts);
+  app.post("/api/pharmacy/ipd/crash-carts", wardAction("manageCatalog"), saveCrashCart);
+  app.post("/api/pharmacy/ipd/crash-carts/:id/consume", wardAction("sell"), consumeCrashCart);
+  app.post("/api/pharmacy/ipd/crash-carts/:id/replenish", wardAction("sell"), replenishCrashCart);
   const { quotePharmacyInsuranceSplit, submitPharmacyInsuranceClaim, listPharmacyClaims, adjudicatePharmacyClaim } = await import("../services/PharmacyInsuranceService.ts");
   app.post("/api/pharmacy/insurance/split-quote", action("sell"), quotePharmacyInsuranceSplit);
   app.get("/api/pharmacy/insurance/claims", action("viewSales"), listPharmacyClaims);
@@ -353,7 +355,7 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
   app.get("/api/pharmacy/franchise/agreements", action("viewReports"), listFranchiseAgreements);
   app.post("/api/pharmacy/franchise/agreements", configurePharmacyTax, saveFranchiseAgreement);
   app.post("/api/pharmacy/franchise/royalty-summary", action("viewReports"), computeFranchiseRoyaltySummary);
-  app.post("/api/pharmacy/franchise/royalty-reconcile", action("viewReports"), reconcileFranchiseRoyalty);
+  app.post("/api/pharmacy/franchise/royalty-reconcile", { preHandler: [...action("viewReports").preHandler, requirePharmacyAction("manageSettings")] }, reconcileFranchiseRoyalty);
   app.get("/api/pharmacy/tax-engine/preview", action("viewSales"), async (req, reply) => {
     const q = (req.query || {}) as { countryCode?: string; currency?: string; netMinorUnits?: string; taxRateBps?: string };
     const { calculateInternationalTax } = await import("../utilities/internationalTaxEngine.ts");
@@ -386,7 +388,7 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
     getConsignmentCustodyReport,
   } = await import("../services/PharmacyConsignmentService.ts");
   app.post("/api/pharmacy/consignment/inward", action("receiveStock"), receiveConsignmentInward);
-  app.post("/api/pharmacy/consignment/outward", action("sell"), dispatchConsignmentOutward);
+  app.post("/api/pharmacy/consignment/outward", { preHandler: [...action("sellWholesale").preHandler, requireWholesaleChannel] }, dispatchConsignmentOutward);
   app.post("/api/pharmacy/consignment/settle-commission", action("managePurchases"), settleConsignmentCommission);
   app.get("/api/pharmacy/consignment/report", action("viewStock"), getConsignmentCustodyReport);
   const { ingestB2bExchangeMessage, listB2bExchangeMessages } = await import("../services/PharmacyB2bExchangeService.ts");

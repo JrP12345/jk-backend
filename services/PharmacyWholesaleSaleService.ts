@@ -843,7 +843,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
             session,
           );
 
-          await pinActivePharmacyLocation(scope.locationId, session);
+          await pinActivePharmacyLocation(scope.locationId, session, true, false, "wholesale");
 
           const finalBalances = invoiceBalancePaise(invoice, true);
           const data = {

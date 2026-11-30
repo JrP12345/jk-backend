@@ -31,6 +31,7 @@ export const PHARMACY_ACTION_GRANTS = {
   adjustStock: ["PHARMACY_ADJUST_STOCK", "MANAGE_MEDICINES"],
   viewRxQueue: ["PHARMACY_VIEW_RX_QUEUE", "MANAGE_MEDICINES", "VIEW_EHR"],
   dispense: ["PHARMACY_DISPENSE_RESTRICTED", "MANAGE_MEDICINES"],
+  wardSupply: ["PHARMACY_DISPENSE_RESTRICTED", "MANAGE_MEDICINES"],
   externalDispense: ["PHARMACY_DISPENSE_RESTRICTED", "MANAGE_MEDICINES"],
   viewExternalPrescriptions: ["PHARMACY_DISPENSE_RESTRICTED", "MANAGE_MEDICINES"],
   recoverDispense: ["PHARMACY_DISPENSE_RESTRICTED", "MANAGE_MEDICINES"],
@@ -63,7 +64,9 @@ export const PHARMACY_ACTION_GRANTS = {
   overrideCreditPolicy: ["PHARMACY_OVERRIDE_CREDIT_LIMIT", "MANAGE_ORGANIZATION"],
 } as const;
 export type PharmacyAction = keyof typeof PHARMACY_ACTION_GRANTS;
-export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "manageWholesaleParties", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "externalDispense", "managePurchases", "sell", "sellWholesale", "collect", "openingBalances"]);
+export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "manageWholesaleParties", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "wardSupply", "externalDispense", "managePurchases", "sell", "sellWholesale", "collect", "openingBalances"]);
+export const PHARMACY_RETAIL_ACTIONS = new Set<PharmacyAction>(["sell", "manageCustomers", "viewRxQueue", "dispense", "wardSupply", "externalDispense"]);
+export const PHARMACY_TRACKED_ACTIONS = new Set<PharmacyAction>(["receiveStock", "adjustStock", "transferStock", "viewRxQueue", "dispense", "wardSupply"]);
 export function pharmacyAllows(permissions: ReadonlySet<string>, action: PharmacyAction, root = false) {
   return root || PHARMACY_ACTION_GRANTS[action].some(code => permissions.has(code));
 }

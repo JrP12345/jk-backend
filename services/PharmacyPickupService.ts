@@ -160,7 +160,7 @@ export async function requestPublicPickup(req: FastifyRequest) {
       const branch = await publicPharmacyLocation(slug);
       if (!publicPharmacyFlags(branch).pickupEnabled || !await isModuleEnabledForOrganization(String(branch.organizationId), "pharmacy")) throw new CommandError(409, "This pharmacy is not accepting pickup requests");
       // Serializes public requests with publication/capability changes and other requests at this branch.
-      await pinActivePharmacyLocation(locationId, session, true, true);
+      await pinActivePharmacyLocation(locationId, session, true, true, "retail");
       if (await PharmacyPickup.countDocuments({ locationId, phoneHash, status: { $in: ["requested", "ready"] }, expiresAt: { $gt: new Date() } }).session(session) >= 5) throw new CommandError(429, "You already have pending requests here. Contact the pharmacy for help");
       let captured: Array<{ medicineId: string; quantity: number; unitVersion: number; name: string; strength?: string; baseUnit: string }> = [];
       if (items.length) {

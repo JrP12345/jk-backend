@@ -34,7 +34,7 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
   reply.header("Cache-Control", "no-store");
   try {
     const { locationId } = req.params as { locationId: string };
-    const { enabled, retailEnabled: requestedRetail, wholesaleEnabled: requestedWholesale, expectedRevision, reviewReference, inventoryMode: requestedMode } = req.body as { enabled: boolean; retailEnabled?: boolean; wholesaleEnabled?: boolean; expectedRevision: number; reviewReference: string; inventoryMode?: "tracked" | "billing_only" };
+    const { enabled, retailEnabled: requestedRetail, wholesaleEnabled: requestedWholesale, stockOnly, expectedRevision, reviewReference, inventoryMode: requestedMode } = req.body as { enabled: boolean; retailEnabled?: boolean; wholesaleEnabled?: boolean; stockOnly?: boolean; expectedRevision: number; reviewReference: string; inventoryMode?: "tracked" | "billing_only" };
     if (reviewReference.trim().length < 3) throw new CommandError(400, "An operating-licence review reference is required");
     await withTransaction(async session => {
       if (!session?.inTransaction()) throw new CommandError(409, "Pharmacy capability changes require a transaction-capable database");
@@ -42,11 +42,14 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
       if (!await pharmacyRequestAllows(req, "manageSettings")) throw new CommandError(403, "Pharmacy settings permission is required");
       if (current.revision !== expectedRevision) throw new CommandError(409, "Pharmacy settings changed; reload before saving");
       const inventoryMode = requestedMode || current.inventoryMode;
-      const retailEnabled = requestedRetail ?? current.retailEnabled;
-      const wholesaleEnabled = requestedWholesale ?? current.wholesaleEnabled;
+      const retailEnabled = stockOnly ? false : requestedRetail ?? current.retailEnabled;
+      const wholesaleEnabled = stockOnly ? false : requestedWholesale ?? current.wholesaleEnabled;
       if (wholesaleEnabled && !enabled) throw new CommandError(409, "Enable pharmacy at this location before enabling outbound wholesale");
       if (enabled && !retailEnabled && !wholesaleEnabled) {
-        throw new CommandError(409, "Keep either retail counter sales or outbound wholesale enabled when pharmacy is active");
+        const existingWarehouse = !current.retailEnabled && !current.wholesaleEnabled;
+        if (inventoryMode !== "tracked" || !(stockOnly ?? existingWarehouse)) {
+          throw new CommandError(409, "Choose a sales channel or configure a stock-only warehouse with tracked inventory");
+        }
       }
       if (inventoryMode === "tracked" && current.inventoryMode === "billing_only" && await PharmacyDispense.exists({ locationId, organizationId: current.organizationId, inventoryMode: "billing_only" }).session(session)) throw new CommandError(409, "Billing-only sales exist. Reconcile physical stock before enabling stock tracking; automatic switching is unavailable.");
       if (enabled) await loadPharmacyIssuer(current.organizationId!, locationId);

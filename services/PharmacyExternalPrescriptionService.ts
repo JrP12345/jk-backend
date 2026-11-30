@@ -54,7 +54,7 @@ export async function recordExternalPrescription(req: FastifyRequest) {
     const sourceKey = commandHash({ registration: input.prescriberRegistration.normalize("NFKC").toUpperCase().replace(/\s+/g, ""), council: input.prescriberCouncil.normalize("NFKC").toLowerCase().trim(), reference: input.reference.normalize("NFKC").toLowerCase().trim() });
     const row = await createWithSession(PharmacyExternalPrescription, { organizationId: scope.organizationId, locationId: scope.locationId, sourceKey, evidenceCiphertext: encryptField(JSON.stringify(evidence)), reviewedBy: scope.actorId, reviewedAt: new Date(), validUntil: new Date(`${input.validUntil}T23:59:59.999+05:30`), revision: 0, status: "approved", supplies: [] }, session);
     await createWithSession(AuditLog, { userId: scope.actorId, organizationId: scope.organizationId, action: "PHARMACY_EXTERNAL_PRESCRIPTION_REVIEWED", category: "CLINICAL_WRITE", targetModel: "PharmacyExternalPrescription", targetId: row._id, details: { medicineCount: input.lines.length } }, session);
-    await pinActivePharmacyLocation(scope.locationId, session);
+    await pinActivePharmacyLocation(scope.locationId, session, true, false, "retail");
     return String(row._id);
   }), { writeConcern: { w: "majority" } });
   return externalPrescriptionDocument(await readExternalPrescription(scope, command.resultId));

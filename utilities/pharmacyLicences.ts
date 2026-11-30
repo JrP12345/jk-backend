@@ -14,15 +14,15 @@ export function validateSellerLicences(
   todayKey: string,
   opts: { isWholesale?: boolean; scheduleType?: string } = {},
 ) {
-  const licences = profile?.drugLicences;
-  if (!Array.isArray(licences) || licences.length === 0) return;
-
+  const licences = profile?.drugLicences ?? [];
+  const schedule = opts.scheduleType || "general";
+  const controlled = schedule === "schedule_x" || schedule === "narcotic";
+  if (licences.length === 0 && !controlled) return;
   const active = licences.filter(l => !l.validUntil || l.validUntil >= todayKey);
-  if (active.length === 0) {
+  if (licences.length > 0 && active.length === 0) {
     throw new CommandError(409, "All configured seller drug licences have expired; renew before billing or dispensing");
   }
 
-  const schedule = opts.scheduleType || "general";
   const hasFullLicence = active.some(l => ["20", "21", "20B", "21B", "20F", "20G"].includes(l.formType));
   const hasRestrictedOnly = !hasFullLicence && active.some(l => l.formType === "20A" || l.formType === "21A");
 
@@ -33,7 +33,7 @@ export function validateSellerLicences(
     );
   }
 
-  if (schedule === "schedule_x" || schedule === "narcotic") {
+  if (controlled) {
     const requiredForm = opts.isWholesale ? "20G" : "20F";
     const hasForm = active.some(l => l.formType === requiredForm);
     if (!hasForm) {

@@ -20,6 +20,7 @@ const challanLineSchema = new Schema(
     batchNumber: { type: String, required: true },
     expiryPrecision: { type: String, enum: ["day", "month"], required: true },
     expiryValue: { type: String, required: true },
+    gs1Scan: { type: new Schema({ rawQr: { type: String, required: true }, gtin: String, serial: String }, { _id: false }), default: undefined },
     packs: int,
     looseUnits: int,
     baseQuantity: { ...int, min: 1 },

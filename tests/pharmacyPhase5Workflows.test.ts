@@ -156,17 +156,35 @@ describe("Phase 5 Pharmacy Workflows", () => {
     ).rejects.toThrow(/vault custody/i);
 
     const invoiceId = new mongoose.Types.ObjectId();
+    await expect(
+      withTransaction(() =>
+        prepareRestrictedSupply(med.id, ctx.locationId, 2, {
+          organizationId: ctx.organizationId,
+          invoiceId,
+          dispensedBy: ctx.userId,
+          wholesaleSale: true,
+          vaultCustodyVerified: true,
+          signedIndentRef: "IND-2026-88",
+          buyerLicenceNumber: "MH-20F-999",
+        }),
+      ),
+    ).rejects.toThrow(/wholesale supply is disabled/i);
+    await PharmacyTaxProfile.updateOne({ locationId: ctx.locationId }, { $set: { drugLicences: [] } });
+    const retailContext = {
+      organizationId: ctx.organizationId,
+      invoiceId,
+      dispensedBy: ctx.userId,
+      vaultCustodyVerified: true,
+      prescriptionCopyRef: "RX-DUP-2026-88",
+    };
+    await expect(withTransaction(() =>
+      prepareRestrictedSupply(med.id, ctx.locationId, 2, retailContext),
+    )).rejects.toThrow(/active form 20F licence/i);
+    await PharmacyTaxProfile.updateOne({ locationId: ctx.locationId }, { $set: {
+      drugLicences: [{ formType: "20F", number: "GJ-20F-001", validUntil: "2030-12-31" }],
+    } });
     await withTransaction(() =>
-      prepareRestrictedSupply(med.id, ctx.locationId, 2, {
-        organizationId: ctx.organizationId,
-        invoiceId,
-        dispensedBy: ctx.userId,
-        dispensedAt: new Date("2026-11-29T10:00:00Z"),
-        wholesaleSale: true,
-        vaultCustodyVerified: true,
-        signedIndentRef: "IND-2026-88",
-        buyerLicenceNumber: "MH-20F-999",
-      }),
+      prepareRestrictedSupply(med.id, ctx.locationId, 2, retailContext),
     );
 
     const regRes = await app.inject({
@@ -177,7 +195,8 @@ describe("Phase 5 Pharmacy Workflows", () => {
     expect(regRes.statusCode).toBe(200);
     const items = regRes.json().data.items;
     expect(items.length).toBe(1);
-    expect(items[0].signedIndentRef).toBe("IND-2026-88");
+    expect(items[0].channel).toBe("retail");
+    expect(items[0].prescriptionCopyRef).toBe("RX-DUP-2026-88");
     const createdAt = new Date(items[0].createdAt).getTime();
     const retentionUntil = new Date(items[0].retentionUntil).getTime();
     expect(retentionUntil - createdAt).toBeGreaterThanOrEqual(730 * 24 * 60 * 60 * 1000);

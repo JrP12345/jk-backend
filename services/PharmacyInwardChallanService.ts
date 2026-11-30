@@ -9,6 +9,7 @@ import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { calendarDate, identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { parseGs1Qr } from "../utilities/gs1QrParser.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
@@ -83,12 +84,16 @@ export async function receiveInwardChallan(req: FastifyRequest) {
   }
 
   const parsedLines = body.lines.map((rawLine: unknown, idx: number) => {
-    const l = object(rawLine, ["lineId", "medicineId", "batchNumber", "expiry", "packs", "looseUnits", "costTotalPaise", "sellingPricePaise", "mrpPaise"]);
+    const l = object(rawLine, ["lineId", "medicineId", "batchNumber", "expiry", "packs", "looseUnits", "costTotalPaise", "sellingPricePaise", "mrpPaise", "gs1Qr"]);
     const medicineId = identifier(l.medicineId);
     const batchNumber = text(l.batchNumber, `line ${idx + 1} batch number`, 1, 60);
     const exp = object(l.expiry, ["precision", "value"]);
     const precision = exp.precision === "month" ? ("month" as const) : ("day" as const);
     const value = text(exp.value, `line ${idx + 1} expiry`, 7, 10);
+    const scan = l.gs1Qr === undefined ? undefined : parseGs1Qr(text(l.gs1Qr, `line ${idx + 1} GS1 scan`, 1, 512));
+    if (scan && (scan.batchNumber !== batchNumber || scan.expiry?.precision !== precision || scan.expiry.value !== value)) {
+      throw new CommandError(400, `Line ${idx + 1} GS1 scan must match the received batch and expiry`);
+    }
     const packs = l.packs === undefined ? 0 : whole(l.packs, `line ${idx + 1} packs`, 1_000_000);
     const looseUnits = l.looseUnits === undefined ? 0 : whole(l.looseUnits, `line ${idx + 1} loose units`, 1_000_000);
     if (packs === 0 && looseUnits === 0) {
@@ -98,10 +103,11 @@ export async function receiveInwardChallan(req: FastifyRequest) {
     const sellingPricePaise = whole(l.sellingPricePaise, `line ${idx + 1} selling price`, 100_000_000);
     const mrpPaise = l.mrpPaise === undefined ? undefined : whole(l.mrpPaise, `line ${idx + 1} MRP`, 100_000_000);
     return {
-      lineId: typeof l.lineId === "string" && l.lineId.trim() ? l.lineId.trim().slice(0, 60) : `ic_${idx + 1}_${crypto.randomUUID().slice(0, 8)}`,
+      lineId: typeof l.lineId === "string" && l.lineId.trim() ? l.lineId.trim().slice(0, 60) : `ic_${idx + 1}`,
       medicineId,
       batchNumber,
       expiry: { precision, value },
+      ...(scan ? { gs1Scan: { rawQr: scan.rawQr, gtin: scan.gtin, serial: scan.serial } } : {}),
       packs,
       looseUnits,
       costTotalPaise,
@@ -113,7 +119,7 @@ export async function receiveInwardChallan(req: FastifyRequest) {
   const command = await executeRecordedCommand(
     `pharmacy-inward-challan:${scope.organizationId}:${scope.locationId}`,
     key,
-    { actorId: scope.actorId, supplierId, normalizedChallanNumber, challanDate, parsedLines },
+    { actorId: scope.actorId, supplierId, normalizedChallanNumber, challanDate, notes, parsedLines },
     () =>
       withTransaction(async session => {
         requireStockTransaction(session);
@@ -167,6 +173,7 @@ export async function receiveInwardChallan(req: FastifyRequest) {
             batchNumber: pl.batchNumber,
             expiryPrecision: pl.expiry.precision,
             expiryValue: pl.expiry.value,
+            ...(pl.gs1Scan ? { gs1Scan: pl.gs1Scan } : {}),
             packs: pl.packs,
             looseUnits: pl.looseUnits,
             baseQuantity: received.receivedQuantity,
