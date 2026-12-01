@@ -116,7 +116,16 @@ export async function listCounterInvoices(req: FastifyRequest, reply: FastifyRep
       }
     }
     if (customerId && !await PharmacyParty.exists({ _id: customerId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: "customer" })) throw new CommandError(404, "Customer not found at this branch");
-    const rows = await Invoice.find({ kind: "pharmacy", organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null,
+    const branchSales = { kind: "pharmacy", organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null } as const;
+    const cursor = query.cursor ? identifier(query.cursor) : undefined;
+    const previous = cursor ? await Invoice.findOne({ ...branchSales, _id: cursor }).select("issuedAt").lean() : null;
+    if (cursor && !previous) throw new CommandError(404, "The sales page no longer exists. Refresh the list.");
+    const after = previous?.issuedAt ? { $or: [
+      { issuedAt: { $lt: previous.issuedAt } },
+      { issuedAt: previous.issuedAt, _id: { $lt: cursor } },
+      { issuedAt: null },
+    ] } : cursor ? { issuedAt: null, _id: { $lt: cursor } } : undefined;
+    const rows = await Invoice.find({ ...branchSales,
       ...(invoiceType !== "all" ? { invoiceType } : {}),
       ...(customerId ? { "customerSnapshot.partyId": customerId } : {}),
       ...(period ? { issuedAt: { $gte: locationDayRange(period.startDate, period.timezone).start, $lte: locationDayRange(period.endDate, period.timezone).end } } : {}),
@@ -126,8 +135,8 @@ export async function listCounterInvoices(req: FastifyRequest, reply: FastifyRep
         ...(barcodeMatchedInvoiceIds.length ? [{ _id: { $in: barcodeMatchedInvoiceIds } }] : []),
       ] } : {}),
       ...(status === "paid" ? { status: "paid" } : status === "unpaid" ? { status: { $in: ["unpaid", "partially_paid"] } } : {}),
-      ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {})
-    }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion invoiceType placeOfSupply isInterstate").sort({ _id: -1 }).limit(26).maxTimeMS(3000).lean();
+      ...(after ? { $and: [after] } : {})
+    }).select("invoiceNumber issuedAt status totalAmount amountPaid balanceDue currency customerSnapshot documentVersion invoiceType placeOfSupply isInterstate").sort({ issuedAt: -1, _id: -1 }).limit(26).maxTimeMS(3000).lean();
     const page = rows.slice(0, 25);
     return reply.send(successResponse({ ...(customerId ? { customerId, locationId: scope.locationId } : {}), ...(period ? { period } : {}), items: page.map(({ _id, ...fields }: any) => ({ ...fields, id: String(_id) })), nextCursor: rows.length > 25 ? String(page.at(-1)!._id) : null }));
   } catch (error) { return searchFailure(reply, error, "Sale"); }

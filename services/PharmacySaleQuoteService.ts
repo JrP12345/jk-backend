@@ -15,9 +15,9 @@ import { withTransaction } from "../utilities/transaction.ts";
 import { authorizeExternalSale, reviewedExternalMedicine } from "./PharmacyExternalPrescriptionService.ts";
 import { pharmacyInventoryMode, normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
-import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
+import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { pickupForCounter } from "./PharmacyPickupService.ts";
-import { assertSaleAllowed } from "../utilities/pharmacySaleControl.ts";
+import { saleBlocked } from "../utilities/pharmacySaleControl.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
 type Scope = { organizationId: string; locationId: string; actorId: string };
@@ -34,8 +34,10 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
   const prepareStock = billingOnly ? null : await createCounterStockPreparer(medicines, scope, session, retainStock, validateLot, retainStock, retainStock ? { actorId: scope.actorId, organizationId: scope.organizationId } : undefined);
   for (const line of input.lines) {
     const medicine = byId.get(line.medicineId);
-    if (medicine) assertSaleAllowed(medicine);
-    if (!medicine?.unitDefinition || medicine.unitDefinition.version !== line.expectedUnitVersion || !billingOnly && enforceVersions && medicine.stockRevision !== line.expectedStockRevision) throw new CommandError(409, "Product, units or stock changed; refresh the sale");
+    if (!medicine) throw new CommandError(409, "An item in this cart is no longer available in this branch's catalogue.");
+    if (saleBlocked(medicine)) throw new CommandError(409, `${medicine.name} is on a sale hold. Ask an authorized administrator to review it.`);
+    if (!medicine.unitDefinition) throw new CommandError(409, `Set up billing units for ${medicine.name} in Inventory before selling it.`);
+    if (medicine.unitDefinition.version !== line.expectedUnitVersion || !billingOnly && enforceVersions && medicine.stockRevision !== line.expectedStockRevision) throw new CommandError(409, `Units or stock changed for ${medicine.name}. Refresh the item before saving.`);
     const prescribed = external?.document.lines.find(allowed => allowed.medicineId === line.medicineId);
     const isControlledReviewed =
       ["schedule_x", "narcotic"].includes(medicine.scheduleType || "") &&
@@ -44,13 +46,18 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
       medicine.dispensingReview?.scheduleType === medicine.scheduleType &&
       Boolean(medicine.dispensingReview.confirmedAt && medicine.dispensingReview.confirmedBy && medicine.dispensingReview.reviewReference) &&
       medicine.dispensingRevision >= 1;
-    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : !isControlledReviewed && (medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1)) throw new CommandError(409, "Only reviewed ordinary products can use patient-optional counter issue; prescribed or restricted supplies need their authorized workflow");
+    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : !isControlledReviewed && (medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1)) {
+      throw new CommandError(409, external
+        ? `${medicine.name} does not match the approved prescription or its remaining quantity. Review the prescription before supplying it.`
+        : `${medicine.name} cannot be sold in this counter workflow. Review its dispensing classification or use its authorized prescription workflow.`);
+    }
     let allocations: SupplyAllocation[];
     if (billingOnly) {
       if (!medicine.billingSupply) throw new CommandError(409, `Record billing supply batch, expiry and MRP for ${medicine.name} in the catalogue`);
       const stored = medicine.billingSupply;
       const supply = normalizeBillingSupply({ batchNumber: stored.batchNumber, expiry: { precision: stored.expiry?.precision, value: stored.expiry?.value }, mrpPaise: stored.mrpPaise }), expiry = lotExpiry(supply.expiry, branch.timezone), pricePaise = toPaise(medicine.price);
-      if (expiry.cutoff.getTime() <= Date.now() || pricePaise > supply.mrpPaise) throw new CommandError(409, "Billing supply is expired or current selling price exceeds MRP; correct the catalogue");
+      if (expiry.cutoff.getTime() <= Date.now()) throw new CommandError(409, `The billing batch for ${medicine.name} has expired. Review the batch and expiry in the catalogue.`);
+      if (pricePaise > supply.mrpPaise) throw new CommandError(409, `The selling price for ${medicine.name} exceeds its recorded MRP. Correct the price in the catalogue.`);
       if (retainStock) {
         requireStockTransaction(session);
         // A write conflict retries all fresh evidence. This technical lock changes no business
@@ -61,7 +68,10 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
       allocations = [{ batchNumber: supply.batchNumber, expiryDate: expiry.cutoff, quantity: line.quantity, unitPrice: medicine.price, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
         mrpPaise: supply.mrpPaise, expiryPrecision: expiry.precision, expiryValue: expiry.value }];
     } else {
-      const { selected, preparation } = await prepareStock!(medicine, line.quantity);
+      const { selected, preparation } = await prepareStock!(medicine, line.quantity).catch(error => {
+        if (error instanceof PharmacyInventoryError) throw new PharmacyInventoryError(`${medicine.name}: ${error.message}`, error.statusCode);
+        throw error;
+      });
       if (preparation) stockPreparations.set(line.lineId, preparation);
       if (selected.some(({ batch }) => batch.mrpPaise === undefined || batch.sellingPricePaise! > batch.mrpPaise)) throw new CommandError(409, "Counter issue requires reviewed unit prices and MRP");
       allocations = selected.map(({ batch, quantity }) => ({ batchId: String(batch._id), batchNumber: batch.batchNumber, expiryDate: batch.expiryDate, quantity, unitPrice: batch.sellingPrice, hsnCode: batch.hsnCode || "", gstRate: batch.gstRate,

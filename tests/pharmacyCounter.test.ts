@@ -26,7 +26,8 @@ describe("Trusted keyboard counter quote and bounded lookup", () => {
     await Location.updateOne({ _id: f.locationId }, { $set: { timezone: "Asia/Kolkata" } });
     const row = (issuedAt: string, index: number) => ({ _id: new mongoose.Types.ObjectId(), kind: "pharmacy", organizationId: new mongoose.Types.ObjectId(f.organizationId), locationId: new mongoose.Types.ObjectId(f.locationId), deletedAt: null,
       invoiceNumber: `DATED-${index}`, issuedAt: new Date(issuedAt), status: "paid", totalAmount: 10, currency: "INR", customerSnapshot: { anonymous: false, name: "Dated customer" } });
-    const included = Array.from({ length: 27 }, (_, index) => row(index === 0 ? "2026-10-20T18:30:00.000Z" : "2026-10-21T18:29:59.999Z", index));
+    const included = Array.from({ length: 27 }, (_, index) => row(index === 26 ? "2026-10-20T18:30:00.000Z" : "2026-10-21T18:29:59.999Z", index));
+    const expectedOrder = [...included.slice(0, 26).reverse(), included[26]];
     const outside = [row("2026-10-20T18:29:59.999Z", 30), row("2026-10-21T18:30:00.000Z", 31)];
     await Invoice.collection.insertMany([...included, ...outside,
       { ...row("2026-10-21T01:00:00Z", 32), locationId: new mongoose.Types.ObjectId(foreign.locationId) },
@@ -36,9 +37,9 @@ describe("Trusted keyboard counter quote and bounded lookup", () => {
     const first = await read(filter); expect(first.statusCode, first.body).toBe(200);
     expect(first.headers["cache-control"]).toBe("no-store");
     expect(first.json().data.period).toEqual({ startDate: "2026-10-21", endDate: "2026-10-21", timezone: "Asia/Kolkata" });
-    expect(first.json().data.items.map((item: { id: string }) => item.id)).toEqual([...included].reverse().slice(0, 25).map(item => String(item._id)));
+    expect(first.json().data.items.map((item: { id: string }) => item.id)).toEqual(expectedOrder.slice(0, 25).map(item => String(item._id)));
     const second = await read(`${filter}&cursor=${first.json().data.nextCursor}`);
-    expect(second.json().data.items.map((item: { id: string }) => item.id)).toEqual([...included].reverse().slice(25).map(item => String(item._id)));
+    expect(second.json().data.items.map((item: { id: string }) => item.id)).toEqual(expectedOrder.slice(25).map(item => String(item._id)));
     expect(second.json().data.nextCursor).toBeNull();
     expect((await read(filter.replace("status=paid", "status=unpaid"))).json().data.items).toEqual([]);
     expect((await read("&search=DATED-30")).json().data.items).toHaveLength(1);

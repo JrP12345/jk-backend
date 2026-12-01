@@ -25,6 +25,7 @@ import {
   getSaaSPlans,
   quoteProductsController,
   getSubscriptionDetails,
+  getWorkspaceSubscriptionStatus,
   getOrganizationUsageMetrics,
   createCheckoutOrderController,
   validatePlanDowngradeController,
@@ -95,6 +96,7 @@ export default async function billingRoutes(app: FastifyInstance) {
 
   // Authenticated Organization Subscription & Usage
   app.get("/api/billing/subscription", manageSaaS, getSubscriptionDetails);
+  app.get("/api/billing/workspace-status", { preHandler: [authenticate, denyRoles("root", "patient", "family_member", "guest")] }, getWorkspaceSubscriptionStatus);
   app.get("/api/billing/usage", manageSaaS, getOrganizationUsageMetrics);
   app.get("/api/billing/saas-invoices", manageSaaS, getSaaSInvoices);
   app.get("/api/billing/payment-attempts", manageSaaS, getPaymentAttempts);

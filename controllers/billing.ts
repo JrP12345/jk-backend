@@ -46,6 +46,21 @@ export async function getSaaSPlans(req: FastifyRequest, reply: FastifyReply) {
 /**
  * Get subscription details for authenticated user's organization
  */
+export async function getWorkspaceSubscriptionStatus(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  const organizationId = req.user?.organization_id;
+  if (!organizationId) return reply.code(403).send(errorResponse("An organization workspace is required"));
+  const subscription = await Subscription.findOne({ organizationId })
+    .sort({ createdAt: 1, _id: 1 }).select("status trialEndsAt currentPeriodEnd entitlementSource").lean();
+  const { status } = summarizeSubscription({}, subscription && {
+    status: subscription.status,
+    trialEndsAt: subscription.trialEndsAt,
+    currentPeriodEnd: subscription.currentPeriodEnd,
+    entitlementSource: subscription.entitlementSource,
+  }, false);
+  return reply.send(successResponse({ organizationId, status }));
+}
+
 export async function getSubscriptionDetails(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   try {

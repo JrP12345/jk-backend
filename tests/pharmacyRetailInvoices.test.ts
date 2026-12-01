@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { app } from "../index.ts";
 import { Organization } from "../models/Organization.ts";
+import { Subscription } from "../models/Subscription.ts";
 import { Location } from "../models/Location.ts";
 import { User } from "../models/User.ts";
 import { OrgMember } from "../models/OrgMember.ts";
@@ -32,6 +33,24 @@ const get = (f: Fixture, path: string) => app.inject({ method: "GET", url: `/api
 async function issued(f: Fixture) { const result = await post(f); expect(result.statusCode, result.body).toBe(201); return result.json().data; }
 
 describe("Patient-optional counter invoices through shared Invoice/PharmacyDispense", () => {
+  it("shows expired access to staff without exposing another organization's subscription", async () => {
+    const f = await fixture();
+    const expired = new Date(Date.now() - 60_000);
+    await Subscription.create({ organizationId: f.organizationId, planId: new mongoose.Types.ObjectId(), status: "trialing", trialEndsAt: expired, currentPeriodEnd: expired });
+    const result = await app.inject({ url: `/api/billing/workspace-status?organizationId=${new mongoose.Types.ObjectId()}`, headers: f.headers });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.headers["cache-control"]).toBe("no-store");
+    expect(result.json().data).toEqual({ organizationId: f.organizationId, status: "expired" });
+  });
+
+  it("identifies the product when the counter rejects an unreviewed classification", async () => {
+    const f = await fixture();
+    await Medicine.updateOne({ _id: f.medicine.id }, { $unset: { dispensingReview: 1 } });
+    const rejected = await post(f);
+    expect(rejected.statusCode, rejected.body).toBe(409);
+    expect(rejected.json().message).toContain(`${f.medicine.name} cannot be sold in this counter workflow`);
+    expect(await Invoice.countDocuments({ organizationId: f.organizationId })).toBe(0);
+  });
   it("issues an anonymous ordinary invoice without Patient, Doctor or Encounter and captures real lot evidence", async () => {
     const f = await fixture(), result = await issued(f), response = await get(f, `invoices/${result.invoiceId}`), invoice = response.json().data;
     expect(response.statusCode, response.body).toBe(200); expect(response.headers["cache-control"]).toBe("no-store");
