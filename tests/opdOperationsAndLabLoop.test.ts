@@ -5,6 +5,7 @@ import { app } from "../index.ts";
 import { Organization } from "../models/Organization.ts";
 import { Patient } from "../models/Patient.ts";
 import { Appointment } from "../models/Appointment.ts";
+import { AuditLog } from "../models/AuditLog.ts";
 import { DoctorAssignment } from "../models/DoctorAssignment.ts";
 import { OpdSession } from "../models/OpdSession.ts";
 import { Invoice } from "../models/Invoice.ts";
@@ -238,17 +239,27 @@ describe("OPD Session Lifecycle, Standby Return, Lab Diagnostic Loop & Queue TV 
     expect(freshAppt3?.status).toBe("in-consultation");
 
     // 4. Patient 2 returns with reports: Resume for Report Review as Next Up!
-    const resumeReviewRes = await app.inject({
-      method: "POST",
-      url: `/api/queue/${appt2._id}/resume-review`,
-      headers: { cookie: adminCookies.join("; ") },
-    });
-    expect(resumeReviewRes.statusCode).toBe(200);
-    const resumedData = JSON.parse(resumeReviewRes.body).data;
-    expect(resumedData.status).toBe("checked-in");
-    expect(resumedData.queuePosition).toBe(1); // Next Up!
-    expect(resumedData.consultationPhase).toBe("report_review");
-    expect(resumedData.reasonForVisit).toBe("report_review");
+    const waiting = await Appointment.findByIdAndUpdate(
+      appt1._id, { status: "checked-in", queuePosition: 4 }, { returnDocument: "after" },
+    );
+    const url = `/api/queue/${appt2._id}/resume-review`;
+    const denied = await app.inject({ method: "POST", url });
+    expect(denied.statusCode).toBe(401);
+    expect((await Appointment.findById(appt2._id))?.status).toBe("standby");
+
+    const request = { method: "POST" as const, url, headers: { cookie: adminCookies.join("; ") } };
+    const concurrent = await Promise.all([app.inject(request), app.inject(request)]);
+    const retry = await app.inject(request);
+    for (const response of [...concurrent, retry]) {
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data).toMatchObject({
+        status: "checked-in", queuePosition: 1, consultationPhase: "report_review", reasonForVisit: "report_review",
+      });
+    }
+    expect((await Appointment.findById(waiting!._id))?.queuePosition).toBe(5);
+    expect(await AuditLog.countDocuments({
+      organizationId: orgId, targetId: appt2._id, action: "QUEUE_PATIENT_RESUMED_FOR_REPORT_REVIEW",
+    })).toBe(1);
   });
 
   it("3. Doctor OPD Session Lifecycle: closing a shift preserves unresolved and unfinished consultations", async () => {

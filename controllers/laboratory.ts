@@ -513,7 +513,7 @@ export async function uploadLabResult(req: FastifyRequest, reply: FastifyReply) 
       attachmentUrl?: string;
     };
 
-    if (!value) {
+    if (!value?.trim()) {
       return reply.code(400).send(errorResponse("value is required to finalize order"));
     }
 
@@ -593,7 +593,9 @@ async function syncLabOrderToAppointment(order: any, resultVal?: string, notes?:
     const val = resultVal || order.result?.value || "Completed";
     const refRange = testDoc?.normalRange || order.result?.referenceRange || "Standard Reference";
 
-    const panicCheck = evaluatePanicCriticalValue(testName, val);
+    const panicCheck = order.result?.interpretation === "critical"
+      ? { isPanic: true, reason: `Laboratory marked ${testName} critical` }
+      : evaluatePanicCriticalValue(testName, val);
     const isAbnormal = Boolean(
       panicCheck.isPanic ||
       order.result?.isAbnormal ||
@@ -614,7 +616,7 @@ async function syncLabOrderToAppointment(order: any, resultVal?: string, notes?:
     }
 
     const existingIdx = appt.investigationResults.findIndex(
-      (r: any) => r.labOrderId?.toString() === order._id.toString() || r.testName?.toLowerCase() === testName.toLowerCase()
+      (r: any) => r.labOrderId?.toString() === order._id.toString()
     );
 
     const resultEntry = {
@@ -957,7 +959,7 @@ export async function recordResultController(req: FastifyRequest, reply: Fastify
       isAbnormal?: boolean; notes?: string; attachmentUrl?: string;
     };
 
-    if (!value) {
+    if (typeof value !== "string" || !value.trim()) {
       return reply.code(400).send(errorResponse("Result value is required"));
     }
 

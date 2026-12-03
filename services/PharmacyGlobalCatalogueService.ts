@@ -14,6 +14,7 @@ import { withTransaction, createWithSession } from "../utilities/transaction.ts"
 import { requireImportScope } from "./PharmacyImportPreviewService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { CommandError, commandHash } from "./CommandReceiptService.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 
 const projection = "name genericName composition strength dosageForm manufacturer supplierName sourceIds sourceUpdatedOn packSize barcodes provider sourceId revision source.release";
 export async function searchGlobalCatalogue(req: FastifyRequest) {
@@ -31,15 +32,18 @@ export async function searchGlobalCatalogue(req: FastifyRequest) {
   }
   const terms = search.split(" ").filter(Boolean).slice(0, 12);
   const literal = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const filter = { active: true, "maintenance.status": { $nin: ["withdrawn" as const, "discontinued" as const] }, ...(organization?.countryCode !== "IN" ? { provider: { $ne: "cdci" as const } } : {}), ...(after ? { _id: { $gt: after } } : {}), ...(barcode ? { barcodes: barcode } : terms.length ? {
+  const available = { active: true, "maintenance.status": { $nin: ["withdrawn" as const, "discontinued" as const] }, ...(organization?.countryCode !== "IN" ? { provider: { $ne: "cdci" as const } } : {}) };
+  const filter = { ...available, ...(after ? { _id: { $gt: after } } : {}), ...(barcode ? { barcodes: barcode } : terms.length ? {
     "search.grams": { $all: [...new Set(terms.map(medicineSearchAnchor))] }, $and: terms.map(term => ({ "search.value": { $regex: literal(term) } })) } : {}) };
   const rows = await PharmacyGlobalProduct.find(filter).select(projection).sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
   const page = rows.slice(0, 25);
-  const owned = await Medicine.find({ locationId: scope.locationId, deletedAt: null, globalProductId: { $in: page.map(row => row._id) } }).select("globalProductId").lean();
-  const linked = new Set(owned.map(row => String(row.globalProductId)));
+  const owned = await Medicine.find({ locationId: scope.locationId, deletedAt: null, globalProductId: { $in: page.map(row => row._id) } }).select("globalProductId unitDefinition").lean();
+  const linked = new Map(owned.map(row => [String(row.globalProductId), row.unitDefinition]));
+  const ready = rows.length > 0 || Boolean(await PharmacyGlobalProduct.exists(available).maxTimeMS(3000));
   return { items: page.map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, composition: row.composition,
     strength: row.strength, dosageForm: row.dosageForm, manufacturer: row.manufacturer, supplierName: row.supplierName, sourceIds: row.sourceIds, sourceUpdatedOn: row.sourceUpdatedOn, packSize: row.packSize, barcodes: row.barcodes,
-    provider: row.provider, sourceId: row.sourceId, release: row.source?.release, revision: row.revision, alreadyAdded: linked.has(String(row._id)) })),
+    provider: row.provider, sourceId: row.sourceId, release: row.source?.release, revision: row.revision, alreadyAdded: linked.has(String(row._id)), linkedUnit: linked.get(String(row._id)) })),
+    ready,
     nextCursor: rows.length > 25 ? `${hash}:${page[24]._id}` : null,
     sourceNotice: "Only products from locally loaded, rights-reviewed sources appear here. No external API is called during search." };
 }
@@ -48,6 +52,8 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
   const body = object(req.body, ["locationId", "expectedRevision", "sellingPricePaise", "unitDefinition", "category", "genericName", "billingSupply", "confirmedIdentity", "organizationId", "organization_id"]);
   const scope = await requireImportScope(req, body.locationId, "catalogue");
   const productId = identifier(id), expectedRevision = whole(body.expectedRevision, "source revision");
+  const requestedUnit = body.unitDefinition === undefined ? undefined : normalizeUnitDefinition(body.unitDefinition, 1);
+  const canViewCost = await pharmacyRequestAllows(req, "viewCost");
   if (body.confirmedIdentity !== true) throw new CommandError(400, "Confirm the exact medicine identity and pack conversion");
   return withTransaction(async session => {
     requireStockTransaction(session);
@@ -57,7 +63,16 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
     await pinActivePharmacyLocation(scope.locationId, session);
     // This shared branch fence also serializes imports and ordinary product creation.
     const existing = await Medicine.findOne({ locationId: scope.locationId, deletedAt: null, globalProductId: productId }).session(session);
-    if (existing) return { medicine: existing.toJSON(), reused: true };
+    if (existing) {
+      const unit = existing.unitDefinition;
+      if (requestedUnit && (!unit || (["baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => unit[field] !== requestedUnit[field]))) {
+        const pack = unit ? `1 ${unit.packUnit} = ${unit.unitsPerPack} ${unit.baseUnit}${unit.outerPackUnit ? `, 1 ${unit.outerPackUnit} = ${unit.packsPerOuter} ${unit.packUnit}` : ""}` : "units need review";
+        throw new CommandError(409, `${existing.name} is already linked at this branch (${pack}). Search again and choose Use branch product to review the existing pack.`);
+      }
+      const medicine = existing.toJSON();
+      if (!canViewCost) delete medicine.costPrice;
+      return { medicine, reused: true };
+    }
     // Pin the reviewed reference in this transaction: a simultaneous withdrawal
     // or provider revision must conflict/retry, rather than passing a stale read.
     const source = await PharmacyGlobalProduct.findOneAndUpdate({ _id: productId, active: true, revision: expectedRevision, "maintenance.status": { $nin: ["withdrawn" as const, "discontinued" as const] } }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false });
@@ -68,7 +83,7 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
     const billingSupply = mode.mode === "billing_only" ? normalizeBillingSupply(body.billingSupply) : undefined;
     if (mode.mode !== "billing_only" && body.billingSupply !== undefined) throw new CommandError(400, "Tracked branches record batches through stock receipt, not catalogue adoption");
     if (billingSupply && body.sellingPricePaise > billingSupply.mrpPaise) throw new CommandError(400, "Selling price cannot exceed the printed MRP");
-    const unitDefinition = normalizeUnitDefinition(body.unitDefinition ?? (source as any).unitDefinition, 1);
+    const unitDefinition = requestedUnit ?? normalizeUnitDefinition((source as any).unitDefinition, 1);
     if (!body.category) throw new CommandError(400, "Select the actual medicine form");
     const genericName = source.genericName || source.composition || text(body.genericName, "generic/formulation", 1, 500);
     const { assertDpcoCeilingCompliance } = await import("./PharmacyDpcoService.ts");

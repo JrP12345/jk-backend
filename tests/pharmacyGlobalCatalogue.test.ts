@@ -21,8 +21,8 @@ beforeAll(async () => { await app.ready(); await Promise.all(Object.values(mongo
 afterEach(() => vi.restoreAllMocks());
 const rights = { provider: "reviewed", release: "SYNTHETIC-TEST-ONLY", reference: "Synthetic fixture, not a medicine dataset", licenceSha256: "a".repeat(64), reviewReference: "Synthetic testing rights only", commercialStorageAndRedistributionApproved: true };
 const product = (id: string = crypto.randomUUID()) => ({ sourceId: id, name: "Synthetic Brand 500", genericName: "Synthetic salt", composition: "Synthetic salt 500 mg", strength: "500 mg", manufacturer: "Synthetic Maker", dosageForm: "Tablet", packSize: "10 tablets", barcodes: [crypto.randomUUID()] });
-async function fixture() {
-  const f = await pharmacyRetailFixture(["MANAGE_ORGANIZATION", "PHARMACY_MANAGE_CATALOG", "PHARMACY_VIEW_STOCK"]);
+async function fixture(permissions = ["MANAGE_ORGANIZATION", "PHARMACY_MANAGE_CATALOG", "PHARMACY_VIEW_STOCK"]) {
+  const f = await pharmacyRetailFixture(permissions);
   const root = await User.create({ name: "Synthetic catalogue operator", email: `${crypto.randomUUID()}@example.test`, role: "root" });
   const identity = product();
   await ingestReviewedCatalogue({ ...rights, products: [identity] }, root.id, "b".repeat(64));
@@ -152,6 +152,17 @@ describe("shared catalogue rights, identity and branch isolation", () => {
     expect(await MedicineBatch.countDocuments()).toBe(beforeLots); expect(await StockMovement.countDocuments()).toBe(beforeMovements);
     const retry = await f.adopt({ sellingPricePaise: 999 }); expect(retry.statusCode).toBe(200); expect(retry.json().data.medicine.price).toBe(1.29);
     expect(await AuditLog.countDocuments({ action: "PHARMACY_GLOBAL_PRODUCT_ADOPTED", targetId: medicine._id })).toBe(1);
+  });
+  it("conflicts on concurrent different packs and hides cost when explicitly reusing the linked product", async () => {
+    const f = await fixture(["PHARMACY_MANAGE_CATALOG", "PHARMACY_VIEW_STOCK"]);
+    const responses = await Promise.all([f.adopt(), f.adopt({ unitDefinition: { ...f.body.unitDefinition, unitsPerPack: 15 } })]);
+    expect(responses.map(response => response.statusCode).sort()).toEqual([200, 409]);
+    const id = responses.find(response => response.statusCode === 200)!.json().data.medicine.id;
+    await Medicine.updateOne({ _id: id }, { $set: { costPrice: 1 } });
+    const reuse = await f.adopt({ unitDefinition: undefined, sellingPricePaise: undefined });
+    expect(reuse.statusCode, reuse.body).toBe(200);
+    expect(reuse.json().data.medicine).toMatchObject({ id });
+    expect(reuse.json().data.medicine).not.toHaveProperty("costPrice");
   });
   it("rejects unconfirmed, stale, invalid conversion and injected inventory fields", async () => {
     const f = await fixture();

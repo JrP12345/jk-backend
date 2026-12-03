@@ -13,7 +13,14 @@ import { Role } from "../models/Role.ts";
 import { ModuleRegistry } from "../models/ModuleRegistry.ts";
 import { Location } from "../models/Location.ts";
 import { OrgMember } from "../models/OrgMember.ts";
-import { purchaseCsvFormatId, purchaseCsvFormatKey } from "../utilities/pharmacyPurchaseCsvMapping.ts";
+import { purchaseCsvFormatId, purchaseCsvFormatKey, purchaseCsvIdentityHash } from "../utilities/pharmacyPurchaseCsvMapping.ts";
+
+it("requires a different mapping fingerprint for a form, strength or manufacturer change", () => {
+  const medicine = { name: "Test product", category: "tablet", strength: "5 mg", manufacturer: "Maker A" };
+  for (const change of [{ category: "capsule" }, { strength: "10 mg" }, { manufacturer: "Maker B" }]) {
+    expect(purchaseCsvIdentityHash({ ...medicine, ...change })).not.toBe(purchaseCsvIdentityHash(medicine));
+  }
+});
 
 beforeAll(async () => { await app.ready(); await Promise.all(Object.values(mongoose.models).map(model => model.init())); });
 afterEach(() => vi.restoreAllMocks());

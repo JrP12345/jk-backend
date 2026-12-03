@@ -1505,8 +1505,8 @@ export async function sendPatientForInvestigation(req: FastifyRequest, reply: Fa
     appointment.patientReturned = false;
     appointment.patientReturnedAt = undefined;
 
-    // Initialize investigationResults on Appointment with pending status
-    (appointment as any).investigationResults = resolvedTestDocs.map((t, idx) => ({
+    // Keep earlier orders visible when a clinician sends the patient back to the lab.
+    appointment.investigationResults.push(...resolvedTestDocs.map((t, idx) => ({
       testId: t._id,
       testName: t.name,
       value: "Pending Sample / Analysis",
@@ -1516,7 +1516,7 @@ export async function sendPatientForInvestigation(req: FastifyRequest, reply: Fa
       resultNotes: "Ordered during OPD consultation",
       resultedAt: new Date(),
       labOrderId: createdOrders[idx]?._id,
-    }));
+    })));
 
     await appointment.save();
 
@@ -1585,65 +1585,71 @@ export async function resumeForReportReview(req: FastifyRequest, reply: FastifyR
       return reply.code(400).send(errorResponse("Invalid appointment ID"));
     }
 
-    const appointment = await Appointment.findById(id);
-    if (!appointment) {
+    const existing = await Appointment.findById(id);
+    if (!existing) {
       return reply.code(404).send(errorResponse("Appointment not found"));
     }
 
-    const locationCheck = await checkLocationAccess(req, appointment.locationId.toString());
+    const locationCheck = await checkLocationAccess(req, existing.locationId.toString());
     if (!locationCheck.allowed) {
       return reply.code(locationCheck.statusCode).send(errorResponse(locationCheck.message));
     }
 
-    if (appointment.status !== "standby") {
-      return reply.code(400).send(errorResponse(`Cannot resume for report review: status is '${appointment.status}', expected 'standby'`));
-    }
+    const visitScope = { _id: existing._id, organizationId: existing.organizationId, locationId: existing.locationId };
+    const { appointment, resumed } = await withClinicalTransaction(async () => {
+      const claimed = await Appointment.findOneAndUpdate(
+        { ...visitScope, status: "standby" },
+        {
+          $set: {
+            status: "checked-in", queuePosition: 1, consultationPhase: "report_review",
+            reasonForVisit: "report_review", patientReturned: true, patientReturnedAt: new Date(),
+          },
+          $unset: { parkedAt: "", parkedReason: "" },
+        },
+        { returnDocument: "after", runValidators: true },
+      );
+      if (!claimed) {
+        const current = await Appointment.findOne(visitScope);
+        if (!current) throw new CommandError(404, "Appointment not found");
+        if (current.status === "checked-in" && current.consultationPhase === "report_review" && current.patientReturned) {
+          return { appointment: current, resumed: false };
+        }
+        throw new CommandError(400, `Cannot resume for report review: status is '${current.status}', expected 'standby'`);
+      }
 
-    // Shift all other waiting/checked-in queuePositions back by 1
-    const today = new Date(appointment.appointmentTime);
-    const startOfDay = new Date(today);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(today);
-    endOfDay.setHours(23, 59, 59, 999);
-
-    await Appointment.updateMany(
-      {
-        locationId: appointment.locationId,
-        doctorId: appointment.doctorId,
-        appointmentTime: { $gte: startOfDay, $lte: endOfDay },
-        _id: { $ne: appointment._id },
-        status: { $in: ["checked-in", "confirmed", "pending"] },
-      },
-      { $inc: { queuePosition: 1 } }
-    );
-
-    appointment.status = "checked-in";
-    appointment.queuePosition = 1; // Prioritized as Next Up!
-    appointment.consultationPhase = "report_review";
-    appointment.reasonForVisit = "report_review";
-    appointment.parkedAt = undefined;
-    appointment.parkedReason = undefined;
-    appointment.patientReturned = true;
-    appointment.patientReturnedAt = new Date();
-    await appointment.save();
-
-    // Audit log
-    const user = (req as any).user;
-    await AuditLog.create({
-      organizationId: appointment.organizationId || (await getRequestOrganizationId(req)),
-      userId: user?._id || user?.id,
-      category: "CLINICAL_WRITE",
-      action: "QUEUE_PATIENT_RESUMED_FOR_REPORT_REVIEW",
-      targetId: appointment._id,
-      targetModel: "Appointment",
-      details: {
-        tokenNumber: appointment.tokenNumber,
-        assignedPosition: 1,
-        consultationPhase: "report_review",
-        locationId: appointment.locationId,
-        doctorId: appointment.doctorId,
-      },
+      const startOfDay = new Date(claimed.appointmentTime);
+      startOfDay.setHours(0, 0, 0, 0);
+      const endOfDay = new Date(claimed.appointmentTime);
+      endOfDay.setHours(23, 59, 59, 999);
+      await Appointment.updateMany(
+        {
+          organizationId: claimed.organizationId,
+          locationId: claimed.locationId,
+          doctorId: claimed.doctorId,
+          appointmentTime: { $gte: startOfDay, $lte: endOfDay },
+          _id: { $ne: claimed._id },
+          status: { $in: ["checked-in", "confirmed", "pending"] },
+        },
+        { $inc: { queuePosition: 1 } },
+      );
+      await AuditLog.create({
+        organizationId: claimed.organizationId || getRequestOrganizationId(req),
+        userId: req.user!.id,
+        category: "CLINICAL_WRITE",
+        action: "QUEUE_PATIENT_RESUMED_FOR_REPORT_REVIEW",
+        targetId: claimed._id,
+        targetModel: "Appointment",
+        details: {
+          tokenNumber: claimed.tokenNumber,
+          assignedPosition: 1,
+          consultationPhase: "report_review",
+          locationId: claimed.locationId,
+          doctorId: claimed.doctorId,
+        },
+      });
+      return { appointment: claimed, resumed: true };
     });
+    if (!resumed) return reply.code(200).send(successResponse(appointment, "Patient is already waiting for report review"));
 
     const locationIdStr = appointment.locationId.toString();
 
@@ -1690,6 +1696,7 @@ export async function resumeForReportReview(req: FastifyRequest, reply: FastifyR
       successResponse(appointment, `Patient Token #${appointment.tokenNumber} recalled to ${cabinNum} for Report Review as Next Up`)
     );
   } catch (err) {
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("resumeForReportReview error:", safeError(err));
     return reply.code(500).send(errorResponse("Internal server error"));
   }

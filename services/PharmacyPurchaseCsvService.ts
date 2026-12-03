@@ -31,12 +31,12 @@ export async function inspectPurchaseCsv(req: FastifyRequest) {
   const values = [...new Set(records.map(row => row.cells[sourceColumn]?.trim()).filter((value): value is string => Boolean(value)))];
   const items = await PharmacySupplierItemMapping.find({ _id: { $in: values.map(value => purchaseCsvItemId(id, sourceColumn, value)) }, formatId: id }).limit(100).lean();
   const medicines = await Medicine.find({ _id: { $in: items.map(item => item.medicineId) }, locationId: scope.locationId, deletedAt: null })
-    .select("name genericName strength manufacturer price hsnCode unitDefinition").limit(100).maxTimeMS(3000).lean();
+    .select("name genericName strength manufacturer category price hsnCode unitDefinition").limit(100).maxTimeMS(3000).lean();
   const matches = items.map(item => {
     const medicine = medicines.find(row => String(row._id) === String(item.medicineId));
     if (!medicine?.unitDefinition || purchaseCsvIdentityHash(medicine) !== item.identityHash) return { sourceValue: item.sourceValue, product: null, error: "Saved medicine details or pack units changed; match this item again" };
     return { sourceValue: item.sourceValue, error: null, product: { id: String(medicine._id), name: medicine.name, genericName: medicine.genericName, strength: medicine.strength,
-      manufacturer: medicine.manufacturer, price: medicine.price, hsnCode: medicine.hsnCode, unitDefinition: normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition.version), identityHash: item.identityHash } };
+      manufacturer: medicine.manufacturer, category: medicine.category, price: medicine.price, hsnCode: medicine.hsnCode, unitDefinition: normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition.version), identityHash: item.identityHash } };
   });
   return { ...identity, headers, records, fields: purchaseCsvFields, profile: { revision: format.revision, mapping, priceBasis: format.priceBasis, matches } };
 }
@@ -59,7 +59,7 @@ export async function previewPurchaseCsv(req: FastifyRequest, remembering = fals
       ...(match.expectedIdentityHash !== undefined ? { expectedIdentityHash: match.expectedIdentityHash } : {}) });
   }
   const medicines = await Medicine.find({ locationId: scope.locationId, deletedAt: null, _id: { $in: [...matches.values()].map(match => match.medicineId) } })
-    .select("name genericName strength manufacturer price hsnCode unitDefinition").limit(100).maxTimeMS(3000).lean();
+    .select("name genericName strength manufacturer category price hsnCode unitDefinition").limit(100).maxTimeMS(3000).lean();
   const rows = records.map(record => {
     const cell = (field: string) => mapping[field] ? record.cells[mapping[field]].trim() : undefined;
     const sourceValue = cell("source") || "";
@@ -86,7 +86,7 @@ export async function previewPurchaseCsv(req: FastifyRequest, remembering = fals
       const billed = toBaseUnits(line.packs, unit.unitsPerPack) + line.looseUnits, free = toBaseUnits(line.freePacks, unit.unitsPerPack) + line.freeLooseUnits;
       if (line.looseUnits >= unit.unitsPerPack || line.freeLooseUnits >= unit.unitsPerPack || !Number.isSafeInteger(billed + free) || billed + free <= 0 || billed === 0 && line.baseAmountPaise !== 0) throw new CommandError(400, "Check positive quantities, loose units smaller than one pack and free-only line amounts");
       return { sourceLine: record.sourceLine, sourceValue, error: null, line, product: { id: String(medicine._id), name: medicine.name, genericName: medicine.genericName,
-        strength: medicine.strength, manufacturer: medicine.manufacturer, price: medicine.price, hsnCode: medicine.hsnCode, unitDefinition: unit, identityHash: purchaseCsvIdentityHash(medicine) } };
+        strength: medicine.strength, manufacturer: medicine.manufacturer, category: medicine.category, price: medicine.price, hsnCode: medicine.hsnCode, unitDefinition: unit, identityHash: purchaseCsvIdentityHash(medicine) } };
     } catch (error) {
       if (!(error instanceof CommandError)) throw error;
       return { sourceLine: record.sourceLine, sourceValue, error: (error as Error).message, line: null, product: null };

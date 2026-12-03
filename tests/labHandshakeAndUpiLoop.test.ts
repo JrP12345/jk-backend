@@ -231,9 +231,28 @@ describe("Closed-Loop Diagnostic Lab Order, WhatsApp Rx & BharatPe UPI Settlemen
     const reviewedAppt = await Appointment.findById(appt._id);
     expect(reviewedAppt?.investigationResults?.length).toBe(2);
     expect(reviewedAppt?.status).toBe("in-consultation");
+
+    const repeatOrder = await app.inject({
+      method: "POST",
+      url: `/api/queue/${appt._id}/order-investigations`,
+      headers: { cookie: adminCookies.join("; ") },
+      payload: { testNames: ["Random Blood Sugar (RBS)"] },
+    });
+    expect(repeatOrder.statusCode).toBe(200);
+    const visitWithRepeat = await Appointment.findById(appt._id);
+    expect(visitWithRepeat?.investigationResults.map((entry: any) => entry.value)).toEqual([
+      "Hb: 10.2 g/dL (Low), WBC: 12500 /mcL (High)",
+      "245 mg/dL",
+      "Pending Sample / Analysis",
+    ]);
   });
 
   it("Step 4: Doctor concludes consultation -> generates prescription with WhatsApp dispatch", async () => {
+    const headers = { cookie: adminCookies.join("; ") };
+    const resume = await app.inject({ method: "POST", url: `/api/queue/${appt._id}/resume-review`, headers });
+    expect(resume.statusCode).toBe(200);
+    const callIn = await app.inject({ method: "PUT", url: `/api/appointments/${appt._id}/status`, headers, payload: { status: "in-consultation" } });
+    expect(callIn.statusCode).toBe(200);
     const concludeRes = await app.inject({
       method: "PUT",
       url: `/api/appointments/${appt._id}/status`,
@@ -298,5 +317,37 @@ describe("Closed-Loop Diagnostic Lab Order, WhatsApp Rx & BharatPe UPI Settlemen
     expect(invoice?.paymentMethod).toBe("upi");
     expect(invoice?.balanceDue).toBe(0);
     expect(invoice?.amountPaid).toBe(600);
+  });
+
+  it("preserves both readings for separate orders of the same test in one visit", async () => {
+    const original = await LabOrder.findOne({ appointmentId: appt._id, "result.value": "245 mg/dL" });
+    expect(original).toBeTruthy();
+    const repeat = await LabOrder.findOne({ appointmentId: appt._id, testId: original!.testId, status: "ordered" });
+    if (!repeat) throw new Error("Expected a pending repeat order");
+    const resultUrl = `/api/lab-orders/${repeat.id}/result`;
+    const headers = { cookie: adminCookies.join("; ") };
+
+    for (const url of [resultUrl, `/api/orders/${repeat.id}/result`]) {
+      const blank = await app.inject({ method: "PUT", url, headers, payload: { value: "   " } });
+      expect(blank.statusCode).toBe(400);
+    }
+    expect((await LabOrder.findById(repeat.id))?.status).toBe("ordered");
+
+    const saved = await app.inject({
+      method: "PUT",
+      url: `/api/orders/${repeat.id}/result`,
+      headers,
+      payload: { value: "190 mg/dL", interpretation: "critical" },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect((await LabOrder.findById(repeat.id))?.result?.value).toBe("190 mg/dL");
+
+    const visit = await Appointment.findById(appt._id);
+    expect(visit?.hasPanicAlert).toBe(true);
+    expect(visit?.panicAlertDetails).toContain("Laboratory marked");
+    expect(visit?.investigationResults).toEqual(expect.arrayContaining([
+      expect.objectContaining({ labOrderId: original!._id, value: "245 mg/dL" }),
+      expect.objectContaining({ labOrderId: repeat._id, value: "190 mg/dL", isAbnormal: true }),
+    ]));
   });
 });

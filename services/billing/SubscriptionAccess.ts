@@ -21,7 +21,7 @@ export async function canCreateOrganizationBooking(organizationId: string, locat
   const organization = await Organization.findById(organizationId).select("isActive status").lean();
   if (!organization || organization.isActive === false || organization.status === "inactive") return false;
   const subscription = await subscriptionService.getOrInitializeSubscription(organizationId);
-  if (!subscriptionAllowsBooking(subscription)) return false;
+  if (!subscription.planId || !subscriptionAllowsBooking(subscription)) return false;
   if (!subscription.commercialQuote && !isProductPlan(subscription.planId)) return true;
   const entitlement = await getOrganizationProductEntitlements(organizationId);
   return entitlement.active && (locationId ? entitlement.clinicLocationIds.includes(locationId) : entitlement.clinicLocationIds.length > 0);
@@ -39,7 +39,9 @@ export async function getOrganizationBookingAccess(organizationIds: string[]): P
   const ids = [...new Set(organizationIds.filter((id) => mongoose.Types.ObjectId.isValid(id)))];
   const [organizations, subscriptions] = await Promise.all([
     Organization.find({ _id: { $in: ids }, isActive: { $ne: false }, status: { $ne: "inactive" } }).select("_id").lean(),
-    Subscription.find({ organizationId: { $in: ids } }).sort({ createdAt: 1, _id: 1 }).select("organizationId status trialEndsAt currentPeriodEnd commercialQuote").lean(),
+    Subscription.find({ organizationId: { $in: ids } }).sort({ createdAt: 1, _id: 1 })
+      .select("organizationId planId status trialEndsAt currentPeriodEnd commercialQuote")
+      .populate<{ planId: { commercialFamily?: string } | null }>("planId", "commercialFamily").lean(),
   ]);
   const activeIds = new Set(organizations.map((organization) => organization._id.toString()));
   const subscriptionsByOrganization = new Map<string, typeof subscriptions[number]>();
@@ -52,8 +54,8 @@ export async function getOrganizationBookingAccess(organizationIds: string[]): P
     if (!activeIds.has(id)) access.set(id, false);
     else if (subscriptionsByOrganization.has(id)) {
       const subscription = subscriptionsByOrganization.get(id)!;
-      if (!subscriptionAllowsBooking(subscription)) access.set(id, false);
-      else if (subscription.commercialQuote) {
+      if (!subscription.planId || !subscriptionAllowsBooking(subscription)) access.set(id, false);
+      else if (subscription.commercialQuote || isProductPlan(subscription.planId)) {
         const entitlement = await getOrganizationProductEntitlements(id);
         access.set(id, entitlement.active && entitlement.clinicLocationIds.length > 0);
       } else access.set(id, true);

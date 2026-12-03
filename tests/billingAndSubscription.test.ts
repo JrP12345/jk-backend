@@ -8,7 +8,7 @@ import { SubscriptionPayment } from "../models/SubscriptionPayment.ts";
 import { SaaSInvoice } from "../models/SaaSInvoice.ts";
 import { Organization } from "../models/Organization.ts";
 import { subscriptionService, addBillingPeriod } from "../services/billing/SubscriptionService.ts";
-import { canCreateOrganizationBooking } from "../services/billing/SubscriptionAccess.ts";
+import { canCreateOrganizationBooking, getOrganizationBookingAccess } from "../services/billing/SubscriptionAccess.ts";
 import { razorpayService } from "../services/billing/RazorpayService.ts";
 import { summarizeSubscription } from "../services/billing/subscriptionSummary.ts";
 
@@ -42,6 +42,23 @@ afterAll(async () => {
 });
 
 describe("Commercial SaaS Billing & Subscription Engine", () => {
+  it("keeps public booking unavailable for a product subscription pending a reviewed quote", async () => {
+    const productPlan = await SaaSPlan.create({
+      name: "Pilot branch plan", slug: "pilot-branch-plan", description: "Branch-based products",
+      legacyTier: "starter", commercialFamily: "location_products",
+    });
+    const productOrg = await Organization.create({ name: "Branch Pilot Clinic", city: "Surat", plan: "starter" });
+    const flatOrg = await Organization.create({ name: "Flat Pilot Clinic", city: "Surat", plan: "starter" });
+    const initialized = await subscriptionService.getOrInitializeSubscription(productOrg.id);
+    await Subscription.findByIdAndUpdate(initialized._id, { planId: productPlan._id });
+    await subscriptionService.getOrInitializeSubscription(flatOrg.id);
+
+    expect(await canCreateOrganizationBooking(productOrg.id)).toBe(false);
+    const availability = await getOrganizationBookingAccess([productOrg.id, flatOrg.id]);
+    expect(availability.get(productOrg.id)).toBe(false);
+    expect(availability.get(flatOrg.id)).toBe(true);
+  });
+
   it("summarizes trial, expiry, suspension and paid entitlement from actual dates", () => {
     const now = new Date("2026-09-30T12:00:00Z");
     const sub = {
