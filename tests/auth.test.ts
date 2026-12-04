@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { eventBus } from "../events/eventBus.ts";
 import { app } from "../index.ts";
 import { User } from "../models/User.ts";
 import { Patient } from "../models/Patient.ts";
@@ -91,6 +92,24 @@ describe("Auth API Integration Tests", () => {
 
     const accessToken = response.cookies.find((c) => c.name === "access_token");
     expect(accessToken).toBeDefined();
+  });
+
+  it("leaves no new active session or auth cookies when the login notification cannot be recorded", async () => {
+    const user = await User.findOne({ email: patientEmail }).orFail();
+    const before = await RefreshToken.countDocuments({ userId: user.id, revoked: false });
+    const publish = vi.spyOn(eventBus, "publishDurable").mockRejectedValueOnce(new Error("outbox unavailable"));
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { email: patientEmail, password },
+      });
+      expect(response.statusCode).toBe(500);
+      expect(response.cookies.filter(cookie => ["access_token", "refresh_token"].includes(cookie.name))).toEqual([]);
+      expect(await RefreshToken.countDocuments({ userId: user.id, revoked: false })).toBe(before);
+    } finally {
+      publish.mockRestore();
+    }
   });
 
   it("should fail login with wrong credentials", async () => {

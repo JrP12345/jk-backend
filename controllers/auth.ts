@@ -428,6 +428,7 @@ export async function login(req: FastifyRequest, reply: FastifyReply) {
       return reply.code(401).send(errorResponse("This account logs in using Mobile OTP"));
     }
 
+    const passwordStarted = performance.now();
     const valid = await bcrypt.compare(password, user.password);
     if (!valid) {
       // Increment failed attempts & lockout if >= 5 atomically (Finding: Step 2.8)
@@ -445,6 +446,8 @@ export async function login(req: FastifyRequest, reply: FastifyReply) {
 
       return reply.code(401).send(errorResponse("Invalid credentials"));
     }
+
+    req.log.info({ durationMs: Math.round(performance.now() - passwordStarted) }, "auth.login.password_verified");
 
     // Reset failed login attempts on success
     if ((user as any).failedLoginAttempts > 0 || (user as any).lockoutUntil) {
@@ -1515,6 +1518,7 @@ export async function completeVerifiedLogin(req: FastifyRequest, reply: FastifyR
       );
     }
 
+    const workspaceStarted = performance.now();
     let organization_id: string | undefined;
     let workspaceProfile: string | undefined;
     let role = user.role as string;
@@ -1532,12 +1536,17 @@ export async function completeVerifiedLogin(req: FastifyRequest, reply: FastifyR
       }
     }
     const permissions = [...await getEffectivePermissions(role, organization_id, user.authVersion)];
+    const hasStaffWorkspaces = isConsumerRole(user.role) ? Boolean(await OrgMember.exists({
+      userId: user._id, role: { $nin: ["patient", "family_member", "guest", "root"] },
+    })) : undefined;
+    const workspaceMs = Math.round(performance.now() - workspaceStarted);
 
     // Extract device metadata for session tracking
     const ipAddress = req.ip || "";
     const userAgent = (req.headers["user-agent"] as string) || "";
     const deviceName = userAgent.includes("Mobile") ? "Mobile App / Browser" : "Desktop Browser";
 
+    const sessionStarted = performance.now();
     const { rawToken: refreshToken, sessionId } = await createRefreshTokenDetails(user.id, {
       ipAddress,
       userAgent,
@@ -1547,29 +1556,34 @@ export async function completeVerifiedLogin(req: FastifyRequest, reply: FastifyR
       workspaceRole: organization_id ? role : undefined,
     });
 
+    const sessionMs = Math.round(performance.now() - sessionStarted);
+    const notificationStarted = performance.now();
+    try {
+      await eventBus.publishDurable({
+        eventType: EVENT_TYPES.AUTH_LOGIN_NEW_DEVICE,
+        category: "auth",
+        targetUserId: user.id,
+        title: "New Account Login",
+        message: `Successful login to Ekavyu account (${user.email || user.name}).`,
+        severity: "info",
+        organizationId: organization_id,
+      });
+    } catch (error) {
+      await revokeSessionInternal(sessionId, "logout");
+      throw error;
+    }
+
     const payload = { id: user.id, email: user.email || "", role, organization_id, sessionId, authVersion: user.authVersion || 1 };
     const accessToken = generateAccessToken(payload);
-
-    // Set httpOnly cookies
     setAuthCookies(reply, accessToken, refreshToken);
-
-    // Emit authentication notification event
-    await eventBus.publishDurable({
-      eventType: EVENT_TYPES.AUTH_LOGIN_NEW_DEVICE,
-      category: "auth",
-      targetUserId: user.id,
-      title: "New Account Login",
-      message: `Successful login to Ekavyu account (${user.email || user.name}).`,
-      severity: "info",
-      organizationId: organization_id,
-    });
+    req.log.info({ workspaceMs, sessionMs, notificationMs: Math.round(performance.now() - notificationStarted) }, "auth.login.session_issued");
 
     return reply.code(200).send(
       successResponse(
         {
           ...extra,
           user: { id: user.id, name: user.name, email: user.email || null, role, image_url: user.image_url || null, organization_id, workspaceProfile, permissions,
-            hasStaffWorkspaces: isConsumerRole(user.role) ? Boolean(await OrgMember.exists({ userId: user._id, role: { $nin: ["patient", "family_member", "guest", "root"] } })) : undefined,
+            hasStaffWorkspaces,
             twoFactorEnabled: !!user.twoFactorEnabled, mfaEnrollmentRequired: staffMfaEnrollmentRequired(role, !!user.twoFactorEnabled, !!user.twoFactorEnrollmentRequired) },
         },
         "Login successful"
