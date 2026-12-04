@@ -87,6 +87,7 @@ const OrganizationSchema = new Schema({
     autoRechargePack: { type: String, enum: ["bronze", "silver", "gold"], default: "bronze" },
     notifications: {
       sendBookingConfirmation: { type: Boolean, default: true },
+      sendAppointmentReminder: { type: Boolean, default: false },
       sendConsultationComplete: { type: Boolean, default: true },
       sendAppointmentCancellation: { type: Boolean, default: true },
       sendTurnApproaching: { type: Boolean, default: false },

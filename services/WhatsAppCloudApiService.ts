@@ -27,6 +27,12 @@ export interface MetaWhatsAppResponse {
   rawResponse?: any;
 }
 
+class WhatsAppProviderBusyError extends Error {
+  constructor(cause: unknown) {
+    super("WHATSAPP_PROVIDER_BUSY", { cause });
+  }
+}
+
 export class WhatsAppCloudApiService {
   public formatPhoneNumber(phone: string): string {
     let digits = String(phone || "").replace(/\D/g, "");
@@ -35,7 +41,16 @@ export class WhatsAppCloudApiService {
   }
 
   public async request(path: string, credentials: WhatsAppCredentials, method = "GET", body?: unknown): Promise<any> {
-    return withConcurrencyBudget("whatsapp-provider", MAX_WHATSAPP_CONCURRENCY, () => this.requestBounded(path, credentials, method, body));
+    let admitted = false;
+    try {
+      return await withConcurrencyBudget("whatsapp-provider", MAX_WHATSAPP_CONCURRENCY, () => {
+        admitted = true;
+        return this.requestBounded(path, credentials, method, body);
+      });
+    } catch (error) {
+      if (!admitted) throw new WhatsAppProviderBusyError(error);
+      throw error;
+    }
   }
   private async requestBounded(path: string, credentials: WhatsAppCredentials, method = "GET", body?: unknown): Promise<any> {
     if (!/^[A-Za-z0-9_/?=&%,.-]+$/.test(path) || path.includes("..")) throw new Error("INVALID_GRAPH_PATH");
@@ -50,9 +65,8 @@ export class WhatsAppCloudApiService {
       });
       const data = await response.json() as any;
       if (!response.ok) {
-        const error: any = new Error(`META_ERROR_${data?.error?.code || response.status}`);
-        error.code = data?.error?.code || response.status;
-        throw error;
+        const code = data?.error?.code || response.status;
+        throw Object.assign(new Error(`META_ERROR_${code}`), { code, httpStatus: response.status });
       }
       return data;
     } finally { clearTimeout(timeout); }
@@ -65,7 +79,7 @@ export class WhatsAppCloudApiService {
     if (process.env.NODE_ENV === "test" || (process.env.WHATSAPP_SANDBOX_MODE === "true" && process.env.NODE_ENV !== "production")) {
       return { success: true, status: "accepted", providerMessageId: `wamid.sandbox.${crypto.randomUUID()}`, rawResponse: { mode: "sandbox" } };
     }
-    if (account.enabled === false || !account.phoneNumberId || !account.accessToken || !account.appSecret || account.accessToken === "[DECRYPTION_FAILED]" || account.appSecret === "[DECRYPTION_FAILED]") {
+    if (account.enabled === false || !account.wabaId || !account.phoneNumberId || !account.accessToken || !account.appSecret || account.accessToken === "[DECRYPTION_FAILED]" || account.appSecret === "[DECRYPTION_FAILED]") {
       return { success: false, status: "failed", errorReason: "WHATSAPP_NOT_CONFIGURED" };
     }
     try {
@@ -76,6 +90,8 @@ export class WhatsAppCloudApiService {
       if (!data?.messages?.[0]?.id) return { success: false, status: "failed", errorReason: "AMBIGUOUS_NETWORK" };
       return { success: true, status: "accepted", providerMessageId: data.messages[0].id };
     } catch (error: any) {
+      if (error instanceof WhatsAppProviderBusyError) return { success: false, status: "failed", errorReason: error.message };
+      if (error.httpStatus >= 500) return { success: false, status: "failed", errorReason: "AMBIGUOUS_NETWORK" };
       return { success: false, status: "failed", errorCode: error.code,
         errorReason: error.code === 131026 ? "RECIPIENT_NOT_ON_WHATSAPP" : error.code ? `META_ERROR_${error.code}` : "AMBIGUOUS_NETWORK" };
     }
@@ -98,7 +114,7 @@ export class WhatsAppCloudApiService {
       return this.send(payload.to, { type: "document", document: { link: payload.documentUrl, filename: payload.filename, caption: payload.caption } }, payload.credentials);
     }
     const account = payload.credentials || await getPlatformAccount();
-    if (!account.phoneNumberId || !account.accessToken || !account.appSecret) return { success: false, status: "failed", errorReason: "WHATSAPP_NOT_CONFIGURED" };
+    if (!account.wabaId || !account.phoneNumberId || !account.accessToken || !account.appSecret) return { success: false, status: "failed", errorReason: "WHATSAPP_NOT_CONFIGURED" };
     try {
       const documentUrl = new URL(payload.documentUrl);
       const allowedOrigins = [process.env.PUBLIC_API_BASE_URL, process.env.API_BASE_URL, process.env.R2_CUSTOM_DOMAIN].filter(Boolean).map(value => new URL(value!).origin);

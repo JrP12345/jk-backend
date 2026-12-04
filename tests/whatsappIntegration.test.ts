@@ -13,6 +13,8 @@ import { SmsWhatsAppService } from "../services/SmsWhatsAppService.ts";
 import { outboundMessageDeliveryWorker } from "../services/OutboundMessageDeliveryWorker.ts";
 import { enqueueTransactionalEmail, enqueueWhatsAppDocument, enqueueWhatsAppFreeform } from "../services/CommunicationOutbox.ts";
 import { whatsAppCloudApiService } from "../services/WhatsAppCloudApiService.ts";
+import { isPermanentWhatsAppFailure } from "../services/WhatsAppSendPolicy.ts";
+import * as concurrencyBudget from "../utilities/concurrencyBudget.ts";
 import { emailProvider } from "../notifications/providers/emailProvider.ts";
 
 describe("Meta WhatsApp Business & Credit Management Integration Tests", () => {
@@ -182,6 +184,23 @@ describe("Meta WhatsApp Business & Credit Management Integration Tests", () => {
     // Verify balance was NOT touched
     const afterOrg = await Organization.findById(orgId);
     expect(afterOrg?.whatsappConfig?.creditsBalance).toBe(initialBalance);
+  });
+
+  it("rejects a WhatsApp idempotency key already used by another tenant", async () => {
+    const idempotencyKey = "whatsapp-freeform:tenant-collision";
+    const other = await Organization.create({ name: "Other sender", city: "Pune" });
+    const existing = await OutboundMessage.create({
+      idempotencyKey, kind: "whatsapp_freeform", payload: { organizationId: other.id }, status: "accepted",
+    });
+    try {
+      await expect(enqueueWhatsAppFreeform({
+        to: testPhone, text: "Tenant-scoped message", communicationContext: communication.context, idempotencyKey,
+      })).rejects.toThrow("COMMUNICATION_IDEMPOTENCY_CONFLICT");
+      expect(await OutboundMessage.countDocuments({ idempotencyKey })).toBe(1);
+      expect((await OutboundMessage.findById(existing.id))?.payload.organizationId).toBe(other.id);
+    } finally {
+      await OutboundMessage.deleteOne({ _id: existing._id });
+    }
   });
 
   it("persists WhatsApp documents and two-way replies before the worker calls Meta", async () => {
@@ -357,15 +376,22 @@ describe("Meta WhatsApp Business & Credit Management Integration Tests", () => {
     expect(res.body).toBe(challenge);
   });
 
-  it("7. should process Meta Webhook delivery status update to 'delivered'", async () => {
-    // Create a mock log with metaMessageId
+  it("reconciles a delivery receipt only for the sender recorded at dispatch", async () => {
     const testMetaId = `wamid.HBgM${Date.now()}`;
+    const dedicatedWabaId = "109283746592021";
+    const dedicatedPhoneId = "104928374650194";
+    const owner = await Organization.create({
+      name: "Dedicated receipt owner",
+      city: "Pune",
+      whatsappConfig: { mode: "dedicated", wabaId: dedicatedWabaId, phoneNumberId: dedicatedPhoneId },
+    });
     const log = await NotificationLog.create({
-      organizationId: orgId,
+      organizationId: owner.id,
       recipientPhone: testPhone,
       channel: "whatsapp",
       providerMessageId: testMetaId,
       metaMessageId: testMetaId,
+      whatsappSender: { scope: owner.id, wabaId: dedicatedWabaId, phoneNumberId: dedicatedPhoneId },
       templateId: "BOOKING_CONFIRMATION",
       messageContent: "Test confirmation message",
       idempotencyKey: `whatsapp_webhook_test_${Date.now()}`,
@@ -409,10 +435,13 @@ describe("Meta WhatsApp Business & Credit Management Integration Tests", () => {
     });
 
     expect(webhookRes.statusCode).toBe(200);
-    const resBody = JSON.parse(webhookRes.body);
-    expect(resBody.success).toBe(true);
+    expect((await NotificationLog.findById(log._id))?.status).toBe("sent");
 
-    // Verify NotificationLog status was updated to delivered
+    await Organization.updateOne({ _id: owner.id }, { $set: { "whatsappConfig.mode": "shared" } });
+    statusPayload.entry[0].id = dedicatedWabaId;
+    statusPayload.entry[0].changes[0].value.metadata.phone_number_id = dedicatedPhoneId;
+    const ownedWebhook = await app.inject({ method: "POST", url: "/api/webhooks/whatsapp", payload: statusPayload });
+    expect(ownedWebhook.statusCode).toBe(200);
     const updatedLog = await NotificationLog.findById(log._id);
     expect(updatedLog?.status).toBe("delivered");
   });
@@ -467,4 +496,37 @@ describe("Meta WhatsApp Business & Credit Management Integration Tests", () => {
     await expect(SmsWhatsAppService.sendBookingConfirmation(testAppointmentId, orgId, testPhone, { patientName: 'Ramesh Sharma', tokenNumber: 22, doctorName: 'Dr. Ananya Roy', trackingUrl: 'https://example.test/track' })).rejects.toMatchObject({ reason: 'PATIENT_OPTED_OUT_WHATSAPP' });
 
   });
+});
+
+it("retries unsent capacity rejection but never resends after an uncertain provider response", async () => {
+  vi.stubEnv("NODE_ENV", "development");
+  vi.stubEnv("WHATSAPP_SANDBOX_MODE", "false");
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetchMock);
+  const budget = vi.spyOn(concurrencyBudget, "withConcurrencyBudget").mockRejectedValueOnce(new Error("Budget unavailable"));
+  const send = () => whatsAppCloudApiService.sendTemplateMessage({
+    to: "919876543210", templateName: "appointment_reminder", parameters: [],
+    credentials: { wabaId: "1234", phoneNumberId: "5678", accessToken: "test", appSecret: "test" },
+  });
+  try {
+    const deferred = await send();
+    expect(deferred.errorReason).toBe("WHATSAPP_PROVIDER_BUSY");
+    expect(isPermanentWhatsAppFailure(deferred.errorReason)).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 130429 } }, { status: 503 }));
+    const uncertain = await send();
+    expect(uncertain.errorReason).toBe("AMBIGUOUS_NETWORK");
+    expect(isPermanentWhatsAppFailure(uncertain.errorReason)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 130429 } }, { status: 429 }));
+    const throttled = await send();
+    expect(throttled.errorReason).toBe("META_ERROR_130429");
+    expect(isPermanentWhatsAppFailure(throttled.errorReason)).toBe(false);
+  } finally {
+    budget.mockRestore();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

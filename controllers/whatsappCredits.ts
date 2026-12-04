@@ -2,7 +2,8 @@ import type { FastifyRequest, FastifyReply } from "fastify";
 import { Organization } from "../models/Organization.ts";
 import { SaaSInvoice } from "../models/SaaSInvoice.ts";
 import { AuditLog } from "../models/AuditLog.ts";
-import { resolveAuthorizedOrganizationScope, isRootRequest } from "../utilities/tenant.ts";
+import { resolveAuthorizedOrganizationScope } from "../utilities/tenant.ts";
+import { requestHasAnyPermission } from "../utilities/permissions.ts";
 import crypto from "node:crypto";
 import { encryptField } from "../utilities/cryptoEnvelope.ts";
 import { getPlatformAccount, publicAccount, resolveWhatsAppAccount, secretProjection } from "../services/WhatsAppAccountService.ts";
@@ -41,11 +42,7 @@ export async function resolveOrganizationIdOrReply(req: FastifyRequest, reply: F
     reply.code(scope.statusCode).send({ success: false, message: scope.message });
     return undefined;
   }
-  let orgId = scope.organizationId;
-  if (!orgId && isRootRequest(req)) {
-    const defaultOrg = await Organization.findOne({ isActive: { $ne: false } }).sort({ createdAt: 1 });
-    if (defaultOrg) orgId = defaultOrg._id.toString();
-  }
+  const orgId = scope.organizationId;
   if (!orgId) {
     reply.code(400).send({ success: false, message: "Organization context required" });
     return undefined;
@@ -94,6 +91,8 @@ export async function getOrganizationWhatsAppConfig(req: FastifyRequest, reply: 
   const creditsBalance = config.creditsBalance ?? 500;
   const lowThreshold = config.lowBalanceThreshold ?? 50;
   const isLowBalance = creditsBalance <= lowThreshold;
+  const connection = await resolveWhatsAppAccount(orgId, { includeDisabled: true });
+  const showVerifyToken = connection.scope === org.id && await requestHasAnyPermission(req, "MANAGE_ORGANIZATION");
 
   return reply.code(200).send({
     success: true,
@@ -110,14 +109,15 @@ export async function getOrganizationWhatsAppConfig(req: FastifyRequest, reply: 
       hasDedicatedCredentials: !!(config.wabaId && config.phoneNumberId),
       wabaId: config.wabaId || null,
       phoneNumberId: config.phoneNumberId || null,
-      connection: publicAccount(config.mode === "dedicated" ? await resolveWhatsAppAccount(orgId) : await getPlatformAccount()),
-      notifications: config.notifications || {
-        sendBookingConfirmation: true,
-        sendConsultationComplete: true,
-        sendAppointmentCancellation: true,
-        sendTurnApproaching: false,
-        sendQueueDelayAlert: true,
-        sendDisruptionAlert: true,
+      connection: publicAccount(connection, showVerifyToken),
+      notifications: {
+        sendBookingConfirmation: config.notifications?.sendBookingConfirmation ?? true,
+        sendAppointmentReminder: config.notifications?.sendAppointmentReminder ?? false,
+        sendConsultationComplete: config.notifications?.sendConsultationComplete ?? true,
+        sendAppointmentCancellation: config.notifications?.sendAppointmentCancellation ?? true,
+        sendTurnApproaching: config.notifications?.sendTurnApproaching ?? false,
+        sendQueueDelayAlert: config.notifications?.sendQueueDelayAlert ?? true,
+        sendDisruptionAlert: config.notifications?.sendDisruptionAlert ?? true,
       },
       availablePacks: Object.values(WHATSAPP_CREDIT_PACKS),
     },
@@ -171,6 +171,9 @@ export async function updateOrganizationWhatsAppConfig(req: FastifyRequest, repl
   if (body.notifications) {
     if (typeof body.notifications.sendBookingConfirmation === "boolean") {
       updateFields["whatsappConfig.notifications.sendBookingConfirmation"] = body.notifications.sendBookingConfirmation;
+    }
+    if (typeof body.notifications.sendAppointmentReminder === "boolean") {
+      updateFields["whatsappConfig.notifications.sendAppointmentReminder"] = body.notifications.sendAppointmentReminder;
     }
     if (typeof body.notifications.sendConsultationComplete === "boolean") {
       updateFields["whatsappConfig.notifications.sendConsultationComplete"] = body.notifications.sendConsultationComplete;

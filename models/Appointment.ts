@@ -200,6 +200,7 @@ AppointmentSchema.index({ organizationId: 1, appointmentTime: -1 });
 AppointmentSchema.index({ locationId: 1, status: 1, appointmentTime: -1 });
 AppointmentSchema.index({ locationId: 1, status: 1, appointmentTime: 1 });
 AppointmentSchema.index({ organizationId: 1, locationId: 1, status: 1, appointmentTime: 1 });
+AppointmentSchema.index({ appointmentTime: 1, _id: 1 }, { partialFilterExpression: { status: "confirmed", bookingMode: "time_slot" } });
 AppointmentSchema.index({ locationId: 1, doctorId: 1, appointmentTime: 1, queuePosition: 1 });
 AppointmentSchema.index({ patientId: 1, organizationId: 1, createdAt: -1 });
 AppointmentSchema.index({ status: 1, disruptionResponseDeadline: 1 });

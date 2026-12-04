@@ -19,11 +19,11 @@ async function accountForRequest(req: FastifyRequest, reply: FastifyReply) {
   if (req.url.startsWith("/api/admin/whatsapp")) return { ...await getPlatformAccount(), scope: "platform" };
   const orgId = await resolveOrganizationIdOrReply(req, reply);
   if (!orgId) return null;
-  return resolveWhatsAppAccount(orgId);
+  return resolveWhatsAppAccount(orgId, { includeDisabled: true });
 }
 
 export async function getPlatformWhatsAppConfig(_req: FastifyRequest, reply: FastifyReply) {
-  return reply.send({ success: true, data: publicAccount(await getPlatformAccount()) });
+  return reply.send({ success: true, data: publicAccount(await getPlatformAccount(), true) });
 }
 export async function savePlatformWhatsAppConfig(req: FastifyRequest, reply: FastifyReply) {
   const body = req.body as any;
@@ -42,7 +42,7 @@ export async function savePlatformWhatsAppConfig(req: FastifyRequest, reply: Fas
   }
   await WhatsAppAccount.findOneAndUpdate({ key: "platform" }, { $set: fields }, { upsert: true });
   await AuditLog.create({ userId: (req as any).user?.id, action: "WHATSAPP_PLATFORM_SETTINGS_UPDATE", targetModel: "WhatsAppAccount", details: { enabled: fields.enabled, credentialsChanged: !!(body.accessToken || body.appSecret), wabaId: fields.wabaId } });
-  return reply.send({ success: true, data: publicAccount(await getPlatformAccount()) });
+  return reply.send({ success: true, data: publicAccount(await getPlatformAccount(), true) });
 }
 
 async function updateConnection(account: any, fields: any) {
@@ -55,6 +55,7 @@ async function updateConnection(account: any, fields: any) {
 export async function testWhatsAppConnection(req: FastifyRequest, reply: FastifyReply) {
   const account = await accountForRequest(req, reply);
   if (!account) return;
+  if (!account.scope) return reply.code(409).send({ success: false, message: "Enable WhatsApp before testing the connection" });
   if (account.scope === "platform" && !isRootRequest(req)) return reply.code(403).send({ success: false, message: "Only root can test or configure the shared gateway" });
   if (!account.wabaId || !account.phoneNumberId || !account.accessToken || !account.appSecret) return reply.code(400).send({ success: false, message: "WABA ID, phone ID, access token and app secret are required" });
   try {
@@ -78,6 +79,7 @@ export async function testWhatsAppConnection(req: FastifyRequest, reply: Fastify
 export async function syncWhatsAppTemplates(req: FastifyRequest, reply: FastifyReply) {
   const account = await accountForRequest(req, reply);
   if (!account) return;
+  if (!account.scope) return reply.code(409).send({ success: false, message: "Enable WhatsApp before syncing templates" });
   if (account.scope === "platform" && !isRootRequest(req)) return reply.code(403).send({ success: false, message: "Only root can sync shared gateway templates" });
   if (!account.wabaId || !account.accessToken) return reply.code(400).send({ success: false, message: "Save credentials first" });
   try {
@@ -106,18 +108,28 @@ export async function syncWhatsAppTemplates(req: FastifyRequest, reply: FastifyR
 export async function getWhatsAppHealth(req: FastifyRequest, reply: FastifyReply) {
   const account = await accountForRequest(req, reply);
   if (!account) return;
-  const templates = await WhatsAppTemplate.find({ scope: account.scope }).select("name language status category").sort({ name: 1 }).lean();
+  const templates = account.scope ? await WhatsAppTemplate.find({ scope: account.scope }).select("name language status category").sort({ name: 1 }).lean() : [];
   const organizationFilter = req.url.startsWith("/api/admin/") ? {} : { organizationId: account.organizationId };
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
   const start = new Date(`${date}T00:00:00+05:30`);
-  const messages = await NotificationLog.find({ ...organizationFilter, channel: "whatsapp" }).select("createdAt recipientPhone templateId status errorReason").sort({ createdAt: -1 }).limit(50).lean();
+  const recent = await NotificationLog.find({ ...organizationFilter, channel: "whatsapp" }).select("createdAt recipientPhone templateId status errorReason").sort({ createdAt: -1 }).limit(50).lean();
+  const messages = recent.map(row => ({ ...row, recipientPhone: `••••${row.recipientPhone.slice(-4)}` }));
   const today = await NotificationLog.aggregate([
     { $match: { ...(!req.url.startsWith("/api/admin/") ? { organizationId: new mongoose.Types.ObjectId(account.organizationId) } : {}), channel: "whatsapp", createdAt: { $gte: start, $lt: new Date(start.getTime() + 86400_000) } } },
     { $group: { _id: "$status", count: { $sum: 1 } } },
   ]);
-  const pending = await OutboundMessage.countDocuments({ ...(account.organizationId ? { "payload.organizationId": account.organizationId } : {}), kind: { $in: ["whatsapp_document", "whatsapp_freeform", "communication_template"] }, status: { $in: ["pending", "retrying", "processing"] } });
-  const lastWebhook = await WhatsAppWebhookInbox.findOne({ status: "done", scope: account.scope }).sort({ updatedAt: -1 }).select("updatedAt").lean();
-  const connection = publicAccount(account);
+  const pending = await OutboundMessage.countDocuments({
+    ...(account.organizationId ? { "payload.organizationId": account.organizationId } : {}),
+    $or: [
+      { kind: { $in: ["whatsapp_document", "whatsapp_freeform"] } },
+      { kind: "communication_template", "payload.channel": "whatsapp" },
+    ],
+    status: { $in: ["pending", "retrying", "processing"] },
+  });
+  const ownsSender = req.url.startsWith("/api/admin/whatsapp") || (account.scope && account.scope === account.organizationId);
+  const connection = publicAccount(account, Boolean(ownsSender));
+  if (!account.scope) return reply.send({ success: true, data: { connection, templates, requiredTemplates: [], today, pending, lastWebhookAt: null, issues: [], messages } });
+  const lastWebhook = ownsSender ? await WhatsAppWebhookInbox.findOne({ status: "done", scope: account.scope }).sort({ updatedAt: -1 }).select("updatedAt").lean() : null;
   const issues: string[] = [];
   if (!connection.configured) issues.push("Complete the sender credentials");
   if (connection.connectionStatus !== "connected") issues.push("Test the connection");
@@ -126,10 +138,9 @@ export async function getWhatsAppHealth(req: FastifyRequest, reply: FastifyReply
   const expected = purposes.map(templateId => ({ purpose: templateId, name: buildMetaTemplateParams({ phone: "", templateId, variables: {} }).templateName, language: process.env.META_WHATSAPP_LANG || "en" }));
   const missing = expected.filter(item => !templates.some(template => template.name === item.name && template.language === item.language && template.status === "APPROVED"));
   if (missing.length) issues.push(`Missing approved templates: ${missing.map(item => item.name).join(", ")}`);
-  if (!lastWebhook) issues.push("No verified webhook has been processed yet");
-  const webhookFailures = await WhatsAppWebhookInbox.countDocuments({ scope: account.scope, status: "failed", createdAt: { $gte: start } });
+  if (ownsSender && !lastWebhook) issues.push("No verified webhook has been processed yet");
+  const webhookFailures = ownsSender ? await WhatsAppWebhookInbox.countDocuments({ scope: account.scope, status: "failed", createdAt: { $gte: start } }) : 0;
   if (webhookFailures) issues.push(`${webhookFailures} webhook event(s) need review. An interrupted clinical command is not repeated automatically.`);
   if (messages.some(row => row.status === "accepted" && Date.now() - row.createdAt.getTime() > 30 * 60_000)) issues.push("Messages are awaiting delivery callbacks for more than 30 minutes. Check the Meta webhook subscription.");
-  return reply.send({ success: true, data: { connection, templates, requiredTemplates: expected, today, pending, lastWebhookAt: lastWebhook?.updatedAt || null, issues,
-    messages: messages.map(row => ({ ...row, recipientPhone: `••••${row.recipientPhone.slice(-4)}` })) } });
+  return reply.send({ success: true, data: { connection, templates, requiredTemplates: expected, today, pending, lastWebhookAt: lastWebhook?.updatedAt || null, issues, messages } });
 }

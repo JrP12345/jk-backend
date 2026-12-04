@@ -39,21 +39,27 @@ export async function processWhatsAppWebhookPayload(body: any) {
       // 1. Delivery Status Updates
       // ─────────────────────────────────────────────────────────────────────
       if (Array.isArray(val.statuses)) {
+        const phoneNumberId = val.metadata?.phone_number_id;
+        if (typeof entry.id !== "string" || !entry.id || typeof phoneNumberId !== "string" || !phoneNumberId) continue;
         for (const statusObj of val.statuses) {
           const wamid = statusObj.id;
           const status = statusObj.status; // "sent", "delivered", "read", "failed"
 
-          if (!wamid) continue;
-
-          const log = await NotificationLog.findOne({
+          if (typeof wamid !== "string" || !wamid) continue;
+          const receipt = {
+            channel: "whatsapp" as const,
+            "whatsappSender.scope": owner.scope,
+            "whatsappSender.wabaId": entry.id,
+            "whatsappSender.phoneNumberId": phoneNumberId,
             ...(owner.organizationId ? { organizationId: owner.organizationId } : {}),
             $or: [{ metaMessageId: wamid }, { providerMessageId: wamid }],
-          });
+          };
+          const log = await NotificationLog.findOne(receipt);
 
           if (!log) throw new Error("ORPHAN_STATUS");
           const allowed: Record<string, string[]> = { sent: ["queued", "sending", "accepted"], delivered: ["queued", "sending", "accepted", "sent", "failed"], read: ["queued", "sending", "accepted", "sent", "delivered", "failed"], failed: ["queued", "sending", "accepted", "sent"] };
           if (!allowed[status]) continue;
-          const changed = await NotificationLog.updateOne({ _id: log._id, status: { $in: allowed[status] as INotificationLog["status"][] } }, { $set: {
+          const changed = await NotificationLog.updateOne({ ...receipt, _id: log._id, status: { $in: allowed[status] as INotificationLog["status"][] } }, { $set: {
             status, [`${status}At`]: new Date(Number(statusObj.timestamp || Date.now() / 1000) * 1000),
             ...(statusObj.pricing ? { pricing: statusObj.pricing } : {}),
             ...(statusObj.errors?.length ? { errorReason: `META_ERROR_${statusObj.errors[0].code || "UNKNOWN"}` } : {}),
@@ -62,7 +68,7 @@ export async function processWhatsAppWebhookPayload(body: any) {
           // must not strand the outbox. Never downgrade delivered/read evidence.
           if (log.idempotencyKey && log.organizationId) {
             const key = log.idempotencyKey.replace(/^outbound:/, '');
-            const evidence = await NotificationLog.findById(log._id);
+            const evidence = await NotificationLog.findOne({ ...receipt, _id: log._id });
             const observed = evidence?.status;
             if (observed && allowed[observed]) await OutboundMessage.updateOne({ idempotencyKey: key, 'payload.organizationId': String(log.organizationId), status: { $in: ['pending', 'processing', 'retrying', ...allowed[observed]] } }, { $set: { status: observed, [observed + 'At']: evidence?.get(observed + 'At') || new Date(), ...(observed === 'failed' ? { error: evidence?.errorReason || 'PROVIDER_REJECTED' } : {}) }, $unset: { lockedAt: 1, lockedUntil: 1, lockedBy: 1, nextAttemptAt: 1, ...(observed !== 'failed' ? { error: 1 } : {}) } });
             const current = await OutboundMessage.findOne({ idempotencyKey: key, 'payload.organizationId': String(log.organizationId) });

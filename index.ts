@@ -74,6 +74,7 @@ import whatsappCreditsRoutes from "./routes/whatsappCredits.ts";
 import { startDisruptionTimeoutJob, stopDisruptionTimeoutJob } from "./jobs/disruptionTimeoutJob.ts";
 import { domainEventDeliveryWorker } from "./services/DomainEventDeliveryWorker.ts";
 import { startCrmReminderJob, stopCrmReminderJob } from './jobs/crmReminderJob.ts';
+import { startAppointmentReminderJob, stopAppointmentReminderJob } from './jobs/appointmentReminderJob.ts';
 import { notificationDeliveryWorker } from "./notifications/workers/NotificationDeliveryWorker.ts";
 import { startBillingReconciliationJob, stopBillingReconciliationJob } from "./jobs/billingReconciliationJob.ts";
 import upiWebhookRoutes from "./routes/upiWebhook.ts";
@@ -454,6 +455,7 @@ async function startServer(port = getServerPort()) {
     if (process.env.NODE_ENV !== "test" && (process.env.RUN_INLINE_JOBS === "true" || process.env.NODE_ENV !== "production")) {
       domainEventDeliveryWorker.start();
       startCrmReminderJob();
+      startAppointmentReminderJob();
       notificationDeliveryWorker.start();
       startDisruptionTimeoutJob();
       startBillingReconciliationJob();
@@ -493,7 +495,7 @@ const gracefulShutdown = async (signal: string, exitCode = 0) => {
       app.log.info(`Draining inbound traffic for ${drainMs}ms before closing listeners...`);
     }
     await Promise.all([
-      stopDisruptionTimeoutJob(), stopCrmReminderJob(), domainEventDeliveryWorker.stop(), notificationDeliveryWorker.stop(),
+      stopDisruptionTimeoutJob(), stopCrmReminderJob(), stopAppointmentReminderJob(), domainEventDeliveryWorker.stop(), notificationDeliveryWorker.stop(),
       stopBillingReconciliationJob(), stopOrganizationBrandingJob(), whatsAppWebhookWorker.stop(), outboundMessageDeliveryWorker.stop(),
       drainMs > 0 ? new Promise(resolve => setTimeout(resolve, drainMs)) : Promise.resolve(),
     ]);

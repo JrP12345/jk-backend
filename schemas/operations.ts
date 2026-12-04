@@ -30,6 +30,7 @@ export const updateWhatsappConfigSchema = {
         type: "object",
         properties: {
           sendBookingConfirmation: { type: "boolean" },
+          sendAppointmentReminder: { type: "boolean" },
           sendConsultationComplete: { type: "boolean" },
           sendAppointmentCancellation: { type: "boolean" },
           sendTurnApproaching: { type: "boolean" },

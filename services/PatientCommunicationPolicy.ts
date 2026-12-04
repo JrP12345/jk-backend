@@ -17,6 +17,7 @@ import { DPDPConsent } from '../models/DPDPConsent.ts';
 import { crmEntitlementActive } from './CrmEntitlementService.ts';
 import { Invoice } from '../models/Invoice.ts';
 import { getLocationTimezone, locationDateKey } from '../utilities/locationTime.ts';
+import { appointmentReminderWindow } from '../utilities/appointmentReminderWindow.ts';
 
 export type PatientCommunicationPurpose = 'care_operations' | 'care_followup' | 'feedback';
 export interface PatientCommunicationContext {
@@ -24,7 +25,7 @@ export interface PatientCommunicationContext {
   purpose?: PatientCommunicationPurpose; actorId?: string; recipientHash?: string; consentRevision?: number; appointmentStatus?: string; consentEvidenceHash?: string;
   appointmentTime?: string; appointmentDoctorId?: string; communicationRevision?: number;
   familyRelationshipId?: string; familyAuthorityRevision?: number;
-  communicationAction?: 'booked' | 'rescheduled' | 'cancelled' | 'prescription' | 'disruption' | 'refund' | 'turn_approaching' | 'queue_delay' | 'queue_tracker';
+  communicationAction?: 'booked' | 'rescheduled' | 'cancelled' | 'prescription' | 'disruption' | 'refund' | 'turn_approaching' | 'queue_delay' | 'queue_tracker' | 'appointment_reminder';
   automated?: boolean;
   invoiceId?: string; paymentReference?: string; paymentAmount?: number; paymentCurrency?: string; paymentMethod?: string;
 }
@@ -46,6 +47,8 @@ export function normalizedCommunicationRecipient(value: string, channel: 'whatsa
 // Family recipients require separately reviewed, current organization authority.
 export async function patientCommunicationPolicy(context: PatientCommunicationContext, channel: 'whatsapp' | 'email' | 'phone', intendedRecipient?: string) {
   if (context.communicationAction === 'queue_tracker' && (context.automated !== false || !context.actorId)) deny('COMMUNICATION_CONTEXT_REQUIRED');
+  const appointmentReminder = context.communicationAction === 'appointment_reminder';
+  if (appointmentReminder && (!context.appointmentId || !context.automated || channel !== 'whatsapp')) deny('COMMUNICATION_CONTEXT_REQUIRED');
   let { organizationId, locationId, patientId } = context;
   let appointmentStatus: string | undefined;
   let appointmentTime: string | undefined, appointmentDoctorId: string | undefined, communicationRevision: number | undefined;
@@ -56,12 +59,17 @@ export async function patientCommunicationPolicy(context: PatientCommunicationCo
       || !entry || entry.amount !== context.paymentAmount || entry.paymentMethod !== context.paymentMethod || (invoice.currency || 'INR') !== context.paymentCurrency) deny('COMMUNICATION_PAYMENT_SOURCE_CHANGED');
   }
   if (context.appointmentId) {
-    const appointment = await Appointment.findOne({ _id: context.appointmentId, organizationId }).select('patientId locationId status appointmentTime doctorId communicationRevision paymentStatus');
+    const appointment = await Appointment.findOne({ _id: context.appointmentId, organizationId }).select('patientId locationId status appointmentTime doctorId communicationRevision paymentStatus bookingMode');
     if (!appointment) deny('COMMUNICATION_SUBJECT_UNAVAILABLE');
     if (patientId && patientId !== String(appointment!.patientId)) deny('COMMUNICATION_SUBJECT_MISMATCH');
     if (locationId && locationId !== String(appointment!.locationId)) deny('COMMUNICATION_BRANCH_CHANGED');
     if (context.appointmentStatus && context.appointmentStatus !== appointment!.status) deny('COMMUNICATION_SOURCE_CHANGED');
     if (context.communicationAction === 'refund' && appointment!.paymentStatus !== 'refunded') deny('COMMUNICATION_SOURCE_CHANGED');
+    if (appointmentReminder) {
+      const window = appointmentReminderWindow(new Date());
+      if (appointment!.status !== 'confirmed' || appointment!.bookingMode !== 'time_slot'
+        || appointment!.appointmentTime <= window.after || appointment!.appointmentTime > window.through) deny('COMMUNICATION_SOURCE_CHANGED');
+    }
     appointmentTime = appointment!.appointmentTime.toISOString(); appointmentDoctorId = String(appointment!.doctorId); communicationRevision = appointment!.communicationRevision || 0;
     if ((context.appointmentTime && context.appointmentTime !== appointmentTime) || (context.appointmentDoctorId && context.appointmentDoctorId !== appointmentDoctorId) || (context.communicationRevision !== undefined && context.communicationRevision !== communicationRevision)) deny('COMMUNICATION_SOURCE_CHANGED');
     appointmentStatus = appointment!.status;
@@ -115,7 +123,8 @@ export async function patientCommunicationPolicy(context: PatientCommunicationCo
   if (context.recipientHash && context.recipientHash !== recipientHash) deny('COMMUNICATION_RECIPIENT_CHANGED');
   if (channel === 'whatsapp') {
     if (org?.whatsappConfig?.mode === 'disabled') deny('WHATSAPP_DISABLED_FOR_ORGANIZATION');
-    const toggles = { booked: 'sendBookingConfirmation', rescheduled: 'sendBookingConfirmation', cancelled: 'sendAppointmentCancellation', prescription: 'sendConsultationComplete', disruption: 'sendDisruptionAlert', refund: 'sendDisruptionAlert', turn_approaching: 'sendTurnApproaching', queue_delay: 'sendQueueDelayAlert', queue_tracker: undefined };
+    if (appointmentReminder && org?.whatsappConfig?.notifications?.sendAppointmentReminder !== true) deny('COMMUNICATION_CHANNEL_DISABLED');
+    const toggles = { booked: 'sendBookingConfirmation', rescheduled: 'sendBookingConfirmation', cancelled: 'sendAppointmentCancellation', prescription: 'sendConsultationComplete', disruption: 'sendDisruptionAlert', refund: 'sendDisruptionAlert', turn_approaching: 'sendTurnApproaching', queue_delay: 'sendQueueDelayAlert', queue_tracker: undefined, appointment_reminder: undefined };
     const toggle = context.communicationAction ? toggles[context.communicationAction] : undefined;
     if (toggle && (org?.whatsappConfig?.notifications as any)?.[toggle] === false) deny('COMMUNICATION_CHANNEL_DISABLED');
     const senderScope = org?.whatsappConfig?.mode === 'dedicated' ? organizationId : 'platform';

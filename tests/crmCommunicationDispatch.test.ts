@@ -23,7 +23,8 @@ import { emailProvider } from '../notifications/providers/emailProvider.ts';
 import { patientCommunicationPolicy } from '../services/PatientCommunicationPolicy.ts';
 import { processWhatsAppWebhookPayload } from '../services/WhatsAppWebhookPayloadService.ts';
 async function fixture() {
-  const org = await Organization.create({ name: 'Dispatch clinic', city: 'Pune', plan: 'enterprise', whatsappConfig: { mode: 'dedicated' } });
+  const wabaId = String(crypto.randomInt(10 ** 13, 10 ** 14)), phoneNumberId = String(crypto.randomInt(10 ** 13, 10 ** 14));
+  const org = await Organization.create({ name: 'Dispatch clinic', city: 'Pune', plan: 'enterprise', whatsappConfig: { mode: 'dedicated', wabaId, phoneNumberId } });
   const branch = await Location.create({ name: 'Dispatch branch', city: 'Pune', organizationId: org.id });
   const actor = await User.create({ name: 'Dispatch staff', email: `${crypto.randomUUID()}@example.test`, role: 'admin' });
   await OrgMember.create({ organizationId: org.id, userId: actor.id, role: 'admin' });
@@ -37,7 +38,8 @@ async function fixture() {
   const email = vi.spyOn(emailProvider, 'sendEmail').mockResolvedValue(true);
   const worker = new OutboundMessageDeliveryWorker();
   const payload = { patientId: patient.id, locationId: branch.id, clientRequestId: crypto.randomUUID(), channel: 'whatsapp', purpose: 'care_operations', subjectVerified: true };
-  return { org, branch, actor, patient, relationship, context, cookies, provider, email, worker, payload, grant, queue: () => enqueueCommunicationTemplate({ phone: patient.phone!, organizationId: org.id, communicationContext: context, templateId: 'CRM_CONTACT_REQUEST', variables: { clinicName: branch.name }, idempotencyKey: `test:${crypto.randomUUID()}` }), save: async (extra = {}) => app.inject({ method: 'POST', url: '/api/crm/communications/messages', cookies, payload: { ...payload, recipientHash: (await patientCommunicationPolicy(context, 'whatsapp')).context.recipientHash, ...extra } }) };
+  const receipt = (status: string) => processWhatsAppWebhookPayload({ entry: [{ id: wabaId, owner: { scope: org.id, organizationId: org.id }, changes: [{ field: 'messages', value: { metadata: { phone_number_id: phoneNumberId }, statuses: [{ id: 'wamid.crm-test', status }] } }] }] });
+  return { org, branch, actor, patient, relationship, context, cookies, provider, email, worker, payload, grant, receipt, queue: () => enqueueCommunicationTemplate({ phone: patient.phone!, organizationId: org.id, communicationContext: context, templateId: 'CRM_CONTACT_REQUEST', variables: { clinicName: branch.name }, idempotencyKey: `test:${crypto.randomUUID()}` }), save: async (extra = {}) => app.inject({ method: 'POST', url: '/api/crm/communications/messages', cookies, payload: { ...payload, recipientHash: (await patientCommunicationPolicy(context, 'whatsapp')).context.recipientHash, ...extra } }) };
 }
 afterEach(() => vi.restoreAllMocks());
 beforeEach(async () => { await OutboundMessage.deleteMany({}); await NotificationLog.deleteMany({}); });
@@ -78,8 +80,7 @@ describe('Approved patient dispatch and receipt integration', () => {
   it('records provider acceptance separately, reconciles out-of-order receipts and never sends twice', async () => {
     const f = await fixture(); await f.grant(); const queued = await f.queue(); await f.worker.processBatch(1);
     const accepted = await OutboundMessage.findById(queued!._id); expect(accepted?.status).toBe('accepted'); expect(accepted?.acceptedAt).toBeInstanceOf(Date); expect(accepted?.sentAt).toBeUndefined();
-    const receipt = (status: string) => processWhatsAppWebhookPayload({ entry: [{ owner: { scope: f.org.id, organizationId: f.org.id }, changes: [{ field: 'messages', value: { statuses: [{ id: 'wamid.crm-test', status }] } }] }] });
-    await receipt('read'); await receipt('sent'); await receipt('delivered'); await receipt('failed');
+    await f.receipt('read'); await f.receipt('sent'); await f.receipt('delivered'); await f.receipt('failed');
     expect((await OutboundMessage.findById(queued!._id))?.status).toBe('read'); expect((await NotificationLog.findOne({ metaMessageId: 'wamid.crm-test' }))?.status).toBe('read');
     await f.worker.processBatch(1); expect(f.provider).toHaveBeenCalledTimes(1);
   });
@@ -106,7 +107,7 @@ describe('Approved patient dispatch and receipt integration', () => {
     const filter = { organizationId: f.org.id, dedupeKey: `communication-recovery:${queued!.id}` };
     const task = await TaskModel.findOne(filter); expect(task?.kind).toBe('crm_review'); expect(task?.status).toBe('todo');
     await f.worker.processBatch(1); expect(await TaskModel.countDocuments(filter)).toBe(1);
-    await processWhatsAppWebhookPayload({ entry: [{ owner: { scope: f.org.id, organizationId: f.org.id }, changes: [{ field: 'messages', value: { statuses: [{ id: 'wamid.crm-test', status: 'read' }] } }] }] });
+    await f.receipt('read');
     expect((await TaskModel.findOne(filter))?.outcome).toBe('message_delivery_confirmed'); expect((await OutboundMessage.findById(queued!._id))?.status).toBe('read');
   });
   it('leaves terminal state uncommitted if recovery task persistence fails, then recovers without sending', async () => {
@@ -119,7 +120,7 @@ describe('Approved patient dispatch and receipt integration', () => {
   it('reconciles a ledger receipt after a prior crash even when the replayed event is older', async () => {
     const f = await fixture(); await f.grant(); const queued = await f.queue(); await f.worker.processBatch(1);
     await NotificationLog.updateOne({ metaMessageId: 'wamid.crm-test' }, { status: 'read', readAt: new Date() });
-    await processWhatsAppWebhookPayload({ entry: [{ owner: { scope: f.org.id, organizationId: f.org.id }, changes: [{ field: 'messages', value: { statuses: [{ id: 'wamid.crm-test', status: 'failed' }] } }] }] });
+    await f.receipt('failed');
     expect((await OutboundMessage.findById(queued!._id))?.status).toBe('read'); expect(await TaskModel.countDocuments({ organizationId: f.org.id, dedupeKey: `communication-recovery:${queued!.id}` })).toBe(0);
   });
   it('never automatically retries an uncertain patient SMTP acceptance or a crashed email attempt', async () => {

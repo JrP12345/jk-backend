@@ -73,6 +73,32 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
     expect(clash.statusCode).toBe(409);
     expect((await Organization.findById(other._id))?.whatsappConfig?.wabaId).toBe("100002");
   });
+  it("keeps shared verification credentials private and serves paused tenant health", async () => {
+    vi.stubEnv("META_WHATSAPP_VERIFY_TOKEN", "platform-verification-secret");
+    const setMode = (mode: string) => app.inject({ method: "PATCH", url: "/api/organization/whatsapp", headers: { cookie }, payload: { mode } });
+    const get = (suffix = "") => app.inject({ url: `/api/organization/whatsapp${suffix}`, headers: { cookie } });
+    try {
+      expect((await setMode("shared")).statusCode).toBe(200);
+      for (const suffix of ["", "/health"]) {
+        const response = await get(suffix);
+        expect(response.statusCode).toBe(200);
+        expect(response.json().data.connection.verifyToken).toBeNull();
+        expect(response.body).not.toContain("platform-verification-secret");
+      }
+      expect((await setMode("disabled")).statusCode).toBe(200);
+      const health = await get("/health");
+      expect(health.statusCode).toBe(200);
+      expect(health.json().data).toMatchObject({
+        connection: { enabled: false, connectionStatus: "disconnected", verifyToken: null },
+        templates: [], requiredTemplates: [], issues: [], lastWebhookAt: null,
+      });
+      expect((await app.inject({ method: "POST", url: "/api/organization/whatsapp/test", headers: { cookie }, payload: {} })).statusCode).toBe(409);
+      expect((await setMode("dedicated")).statusCode).toBe(200);
+      expect((await get()).json().data.connection.verifyToken).toMatch(/^ekavyu_/);
+    } finally {
+      await setMode("dedicated");
+    }
+  });
   it("verifies phone ownership and syncs every template page", async () => {
     const graph = vi.spyOn(whatsAppCloudApiService, "request")
       .mockResolvedValueOnce({ data: [{ id: phoneNumberId, display_phone_number: "+91 90000 00000" }] })
@@ -112,7 +138,7 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
     expect((await WhatsAppRecipient.findOne({ scope: organizationId, phoneHash: phoneHash(phone) }))?.optedOut).toBe(false);
   });
   it("keeps statuses forward-only and does not double-count delivered callbacks", async () => {
-    const log = await NotificationLog.create({ organizationId, recipientPhone: phone, channel: "whatsapp", templateId: "TEST", messageContent: "private body", status: "accepted", metaMessageId: "wamid.status-test" });
+    const log = await NotificationLog.create({ organizationId, recipientPhone: phone, channel: "whatsapp", templateId: "TEST", messageContent: "private body", status: "accepted", metaMessageId: "wamid.status-test", whatsappSender: { scope: organizationId, wabaId, phoneNumberId } });
     const send = async (status: string) => {
       const payload = { object: "whatsapp_business_account", entry: [{ id: wabaId, changes: [{ field: "messages", value: { metadata: { phone_number_id: phoneNumberId }, statuses: [{ id: "wamid.status-test", status, timestamp: "1790000000" }] } }] }] };
       await app.inject({ method: "POST", url: "/api/webhooks/whatsapp", headers: signed(payload), payload });
@@ -128,7 +154,7 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
     await app.inject({ method: "POST", url: "/api/webhooks/whatsapp", headers: signed(payload), payload });
     const pending = await WhatsAppWebhookInbox.findOne({ error: "ORPHAN_STATUS" });
     expect(pending?.status).toBe("pending");
-    await NotificationLog.create({ organizationId, recipientPhone: phone, channel: "whatsapp", templateId: "TEST", messageContent: "notice", status: "accepted", metaMessageId: "wamid.orphan" });
+    await NotificationLog.create({ organizationId, recipientPhone: phone, channel: "whatsapp", templateId: "TEST", messageContent: "notice", status: "accepted", metaMessageId: "wamid.orphan", whatsappSender: { scope: organizationId, wabaId, phoneNumberId } });
     await WhatsAppWebhookInbox.updateOne({ _id: pending!._id }, { $set: { nextAttemptAt: new Date(0) } });
     await whatsAppWebhookWorker.processBatch();
     expect((await NotificationLog.findOne({ metaMessageId: "wamid.orphan" }))?.status).toBe("delivered");
@@ -164,7 +190,7 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
   it("makes one POST attempt on network failure and fails when live credentials are missing", async () => {
     vi.stubEnv("NODE_ENV", "development"); vi.stubEnv("WHATSAPP_SANDBOX_MODE", "false");
     const fetchMock = vi.fn().mockRejectedValue(new Error("network unavailable")); vi.stubGlobal("fetch", fetchMock);
-    const result = await whatsAppCloudApiService.sendTemplateMessage({ to: phone, templateName: "test", parameters: [], credentials: { phoneNumberId, accessToken: "token", appSecret: secret } });
+    const result = await whatsAppCloudApiService.sendTemplateMessage({ to: phone, templateName: "test", parameters: [], credentials: { wabaId, phoneNumberId, accessToken: "token", appSecret: secret } });
     expect(result.errorReason).toBe("AMBIGUOUS_NETWORK"); expect(fetchMock).toHaveBeenCalledTimes(1);
     const missing = await whatsAppCloudApiService.sendTemplateMessage({ to: phone, templateName: "test", parameters: [], credentials: {} });
     expect(missing.errorReason).toBe("WHATSAPP_NOT_CONFIGURED"); expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -176,7 +202,7 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: "media-test" }), { headers: { "content-type": "application/json" } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [{ id: "wamid.pdf" }] }), { headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
-    const result = await whatsAppCloudApiService.sendDocumentMessage({ to: phone, filename: "rx.pdf", documentUrl: "https://api.example.com/rx.pdf", credentials: { phoneNumberId, accessToken: "token", appSecret: secret } });
+    const result = await whatsAppCloudApiService.sendDocumentMessage({ to: phone, filename: "rx.pdf", documentUrl: "https://api.example.com/rx.pdf", credentials: { wabaId, phoneNumberId, accessToken: "token", appSecret: secret } });
     expect(result.status).toBe("accepted");
     expect(fetchMock).toHaveBeenCalledTimes(3);
     const body = JSON.parse(fetchMock.mock.calls[2][1].body);
@@ -200,7 +226,7 @@ describe("WhatsApp setup, isolation and durable delivery", () => {
     vi.stubEnv("NODE_ENV", "development"); vi.stubEnv("WHATSAPP_SANDBOX_MODE", "false"); vi.stubEnv("PUBLIC_API_BASE_URL", "https://api.example.com");
     const fetchMock = vi.fn().mockResolvedValue(new Response("<html>print</html>", { headers: { "content-type": "text/html" } }));
     vi.stubGlobal("fetch", fetchMock);
-    const credentials = { phoneNumberId, accessToken: "token", appSecret: secret };
+    const credentials = { wabaId, phoneNumberId, accessToken: "token", appSecret: secret };
     expect((await whatsAppCloudApiService.sendDocumentMessage({ to: phone, filename: "rx.pdf", documentUrl: "https://untrusted.example.com/rx.pdf", credentials })).errorReason).toBe("MEDIA_UPLOAD_FAILED");
     expect(fetchMock).not.toHaveBeenCalled();
     expect((await whatsAppCloudApiService.sendDocumentMessage({ to: phone, filename: "rx.pdf", documentUrl: "https://api.example.com/rx.pdf", credentials })).errorReason).toBe("MEDIA_UPLOAD_FAILED");

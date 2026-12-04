@@ -7,6 +7,7 @@ import { startOrganizationBrandingJob, stopOrganizationBrandingJob } from "../jo
 import { markShuttingDown } from "../utilities/readiness.ts";
 import { startPharmacyReminderJob, stopPharmacyReminderJob, pharmacyReminderProgress } from "../jobs/pharmacyReminderJob.ts";
 import { startPharmacyReportExportJob, stopPharmacyReportExportJob, pharmacyReportExportProgress } from "../jobs/pharmacyReportExportJob.ts";
+import { startAppointmentReminderJob, stopAppointmentReminderJob, appointmentReminderProgress } from "../jobs/appointmentReminderJob.ts";
 
 verifyEnv();
 await import("../db.ts");
@@ -17,9 +18,10 @@ startBillingReconciliationJob();
 startOrganizationBrandingJob();
 startPharmacyReminderJob();
 startPharmacyReportExportJob();
+startAppointmentReminderJob();
 console.log("Outbound message worker started");
 
-const healthServer = startWorkerHealthServer({ workerName: "outboundMessageWorker", defaultPort: 5002, onProgress: () => [outboundMessageDeliveryWorker.getProgress(), whatsAppWebhookWorker.getProgress(), pharmacyReminderProgress(), pharmacyReportExportProgress()], onMetrics: () => outboundMessageDeliveryWorker.getMetrics() });
+const healthServer = startWorkerHealthServer({ workerName: "outboundMessageWorker", defaultPort: 5002, onProgress: () => [outboundMessageDeliveryWorker.getProgress(), whatsAppWebhookWorker.getProgress(), pharmacyReminderProgress(), pharmacyReportExportProgress(), appointmentReminderProgress()], onMetrics: () => outboundMessageDeliveryWorker.getMetrics() });
 
 let shuttingDown = false;
 const shutdown = async () => {
@@ -29,7 +31,7 @@ const shutdown = async () => {
   const deadline = setTimeout(() => process.exit(1), 55_000);
   deadline.unref();
   try {
-    await Promise.all([stopBillingReconciliationJob(), stopOrganizationBrandingJob(), stopPharmacyReminderJob(), stopPharmacyReportExportJob(), outboundMessageDeliveryWorker.stop(), whatsAppWebhookWorker.stop()]);
+    await Promise.all([stopBillingReconciliationJob(), stopOrganizationBrandingJob(), stopPharmacyReminderJob(), stopPharmacyReportExportJob(), outboundMessageDeliveryWorker.stop(), whatsAppWebhookWorker.stop(), stopAppointmentReminderJob()]);
     await healthServer.stop();
     clearTimeout(deadline);
     process.exit(0);

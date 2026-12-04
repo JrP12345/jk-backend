@@ -18,7 +18,7 @@ import { escapeHtml } from '../utilities/manualNotificationContent.ts';
 import { issueAppointmentTrackerLink } from '../utilities/publicTracker.ts';
 import { locationDateKey, locationDayRange } from '../utilities/locationTime.ts';
 
-type AppointmentCommunicationAction = Exclude<NonNullable<PatientCommunicationContext['communicationAction']>, 'queue_tracker'>;
+type AppointmentCommunicationAction = Exclude<NonNullable<PatientCommunicationContext['communicationAction']>, 'queue_tracker' | 'appointment_reminder'>;
 const ref = (value: any) => String(value?._id || value);
 async function review(context: PatientCommunicationContext, key: string) {
   if (!await Location.exists({ _id: context.locationId, organizationId: context.organizationId, isActive: true })) return;

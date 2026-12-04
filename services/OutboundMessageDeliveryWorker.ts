@@ -87,7 +87,7 @@ export class OutboundMessageDeliveryWorker {
     const claim = await claimWhatsAppIntent(key, {
       organizationId: payload.organizationId, recipientPhone: payload.to, channel: "whatsapp", templateId: document ? "DOCUMENT_READY" : "TWO_WAY_ASSISTANT",
       messageContent: document ? "[Document notification]" : payload.text, status: "sending",
-    });
+    }, account);
     if (!claim.claimed) return claim.log?.status;
     const intent = claim.log!;
     let result = document

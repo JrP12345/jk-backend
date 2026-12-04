@@ -1,6 +1,6 @@
 # WhatsApp setup for Ekavyu
 
-WhatsApp runs through the existing Fastify API, Mongoose models, Next.js settings and outbound worker. Shared platform sending, dedicated organization sending, notification preferences and prepaid credits remain the supported modes.
+WhatsApp runs through the existing Fastify API, Mongoose models, Next.js settings and independently deployed outbound worker. See the [architecture and rollout guide](whatsapp-architecture.md) for service ownership, costs and recovery.
 
 ## Setup
 
@@ -8,12 +8,14 @@ WhatsApp runs through the existing Fastify API, Mongoose models, Next.js setting
 2. Set the existing `DATA_ENCRYPTION_KEY` before saving credentials. Keep it stable and backed up. Set `PUBLIC_API_BASE_URL` to the public HTTPS backend origin and pin `WHATSAPP_API_VERSION` (default `v25.0`). Never commit tokens or secrets.
 3. Open Dashboard → Settings → WhatsApp. Root configures the shared gateway; a organization administrator can choose Dedicated WABA and save its WABA ID, phone ID, system-user token and app secret. Blank secret fields keep the saved values. WABAs cannot be reused across organizations or shared/dedicated senders.
 4. Save, click **Test connection**, then **Sync templates**. Testing verifies that the phone belongs to the WABA. Credential changes reset connection state to pending. The browser receives readiness flags instead of saved tokens/secrets.
-5. Copy the displayed callback URL and verify token into Meta. Subscribe to `messages`, `message_template_status_update`, `message_template_quality_update`, `template_category_update` and `message_template_components_update`. Subscribe the app to the WABA in Meta.
+5. Copy the callback URL and verify token from the sender owner's settings into Meta. Subscribe to `messages`, `message_template_status_update`, `message_template_quality_update`, `template_category_update` and `message_template_components_update`. Subscribe the app to the WABA in Meta.
 6. Create and approve the templates below in WhatsApp Manager and sync again. Match language (`META_WHATSAPP_LANG`, default `en`) and positional variable order. The panel lists missing/unusable templates.
 7. Configure only the current META_WHATSAPP_* credential names. Preview current indexes with `npm run db:indexes`; apply only in a controlled rollout with writes paused. Development schemas use fresh data. Build with `npm run build` and run `npm run worker:outbound-messages` alongside the API. The worker handles outbound delivery and webhook processing. `RUN_INLINE_JOBS=true` is an explicit alternative.
 8. Use a Meta-approved test recipient first. Check accepted → sent → delivered/read, STOP/START, paused templates, reconnect and provider timeout handling before enabling organizations.
 
 For local Meta callbacks, use an HTTPS tunnel and set `PUBLIC_API_BASE_URL` to its backend origin. Meta cannot reach localhost or a private LAN address. Explicit development sandbox mode produces synthetic message IDs; missing live credentials fail instead of pretending to deliver. Sandbox mode is ignored in production.
+
+After approving `appointment_reminder`, enable **Appointment reminders** in the organization's notification preferences if the clinic wants scheduled reminders. Only eligible confirmed time-slot appointments enter the 23–24 hour scheduling window. A paused sender, disabled reminder setting, cancelled or rescheduled visit, or withdrawn consent prevents stale delivery.
 
 ## Template contract
 

@@ -20,15 +20,19 @@ export async function getPlatformAccount(): Promise<any> {
   };
 }
 
-export async function resolveWhatsAppAccount(organizationId?: string): Promise<any> {
+export async function resolveWhatsAppAccount(organizationId?: string, options?: { includeDisabled: boolean }): Promise<any> {
   const org = organizationId ? await Organization.findById(organizationId).select(secretProjection) : null;
   if (organizationId && !org) throw new Error("ORGANIZATION_NOT_FOUND");
-  if (org?.whatsappConfig?.mode === "disabled") throw new Error("WHATSAPP_DISABLED_FOR_ORGANIZATION");
+  const tenantId = org?._id.toString();
+  if (org?.whatsappConfig?.mode === "disabled") {
+    if (options?.includeDisabled) return { organizationId: tenantId, enabled: false, connectionStatus: "disconnected" };
+    throw new Error("WHATSAPP_DISABLED_FOR_ORGANIZATION");
+  }
   if (org?.whatsappConfig?.mode === "dedicated") {
     const config = org.whatsappConfig;
-    return { ...org.toObject().whatsappConfig, scope: organizationId, organizationId, accessToken: decryptField(config.accessToken), appSecret: decryptField(config.appSecret), verifyToken: decryptField(config.verifyToken) };
+    return { ...org.toObject().whatsappConfig, scope: tenantId, organizationId: tenantId, accessToken: decryptField(config.accessToken), appSecret: decryptField(config.appSecret), verifyToken: decryptField(config.verifyToken) };
   }
-  return { ...await getPlatformAccount(), scope: "platform", organizationId };
+  return { ...await getPlatformAccount(), scope: "platform", organizationId: tenantId };
 }
 
 export async function resolveWebhookOwner(wabaId?: string, phoneNumberId?: string): Promise<any> {
@@ -43,14 +47,14 @@ export async function resolveWebhookOwner(wabaId?: string, phoneNumberId?: strin
   return null;
 }
 
-export function publicAccount(account: any) {
+export function publicAccount(account: any, showVerifyToken = false) {
   return {
     enabled: account.enabled, wabaId: account.wabaId || null, phoneNumberId: account.phoneNumberId || null,
     hasToken: !!account.accessToken, hasAppSecret: !!account.appSecret,
     configured: !!(account.wabaId && account.phoneNumberId && account.accessToken && account.appSecret && account.accessToken !== "[DECRYPTION_FAILED]" && account.appSecret !== "[DECRYPTION_FAILED]"),
     connectionStatus: account.connectionStatus || "disconnected", verifiedAt: account.verifiedAt || null,
     lastError: account.lastError || null, phoneDisplay: account.phoneDisplay || null,
-    verifyToken: account.verifyToken || null,
+    verifyToken: showVerifyToken ? account.verifyToken || null : null,
     webhookUrl: `${(process.env.PUBLIC_API_BASE_URL || "http://localhost:5000").replace(/\/$/, "")}/api/webhooks/whatsapp`,
   };
 }

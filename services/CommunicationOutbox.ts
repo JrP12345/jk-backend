@@ -42,6 +42,8 @@ function getCommunicationIdempotencyKey(options: SendMessageOptions): string {
 
   const stablePayload = JSON.stringify({
     channel,
+    organizationId: options.organizationId || null,
+    patientId: options.communicationContext?.patientId || null,
     phone: options.phone.trim(),
     templateId: options.templateId,
     patientName: options.patientName || "",
@@ -70,10 +72,17 @@ export async function enqueueCommunicationTemplate(options: SendMessageOptions) 
     channel: options.channel || "whatsapp",
     idempotencyKey,
   };
+  const identity = {
+    idempotencyKey, kind: "communication_template",
+    "payload.organizationId": normalized.organizationId || null,
+    "payload.patientId": normalized.communicationContext?.patientId || null,
+    "payload.templateId": normalized.templateId,
+    "payload.channel": normalized.channel,
+  };
 
   try {
     return await OutboundMessage.findOneAndUpdate(
-      { idempotencyKey },
+      identity,
       {
         $setOnInsert: {
           kind: "communication_template",
@@ -97,8 +106,9 @@ export async function enqueueCommunicationTemplate(options: SendMessageOptions) 
     );
   } catch (error: any) {
     if (error?.code === 11000) {
-      const existing = await OutboundMessage.findOne({ idempotencyKey });
+      const existing = await OutboundMessage.findOne(identity);
       if (existing) return existing;
+      throw new CommunicationPolicyError("COMMUNICATION_IDEMPOTENCY_CONFLICT");
     }
     throw error;
   }
@@ -111,9 +121,14 @@ async function enqueueEncryptedOutbound(
   safeMetadata: Record<string, unknown>,
   session?: mongoose.ClientSession | null,
 ) {
+  const identity = {
+    idempotencyKey, kind,
+    "payload.organizationId": safeMetadata.organizationId || null,
+    "payload.patientId": safeMetadata.patientId || null,
+  };
   try {
     return await OutboundMessage.findOneAndUpdate(
-      { idempotencyKey },
+      identity,
       {
         $setOnInsert: {
           kind,
@@ -130,9 +145,10 @@ async function enqueueEncryptedOutbound(
     );
   } catch (error: any) {
     if (error?.code === 11000) {
-      const query = OutboundMessage.findOne({ idempotencyKey });
+      const query = OutboundMessage.findOne(identity);
       const existing = await (session ? query.session(session) : query);
       if (existing) return existing;
+      throw new CommunicationPolicyError("COMMUNICATION_IDEMPOTENCY_CONFLICT");
     }
     throw error;
   }
@@ -145,7 +161,7 @@ export async function enqueueWhatsAppDocument(options: WhatsAppDocumentMessage) 
   options = { ...options, organizationId: decision.context.organizationId, communicationContext: decision.context, to: decision.recipient };
   const idempotencyKey = options.idempotencyKey || `whatsapp-document:${crypto
     .createHash("sha256")
-    .update(JSON.stringify([options.to, options.documentUrl, options.filename, options.caption || ""]))
+    .update(JSON.stringify([decision.context.organizationId, decision.context.patientId, options.to, options.documentUrl, options.filename, options.caption || ""]))
     .digest("hex")}`;
   return enqueueEncryptedOutbound(
     "whatsapp_document",
@@ -162,7 +178,7 @@ export async function enqueueWhatsAppFreeform(options: WhatsAppFreeformMessage) 
   options = { ...options, organizationId: decision.context.organizationId, communicationContext: decision.context, to: decision.recipient };
   const idempotencyKey = options.idempotencyKey || `whatsapp-freeform:${crypto
     .createHash("sha256")
-    .update(JSON.stringify([options.to, options.text]))
+    .update(JSON.stringify([decision.context.organizationId, decision.context.patientId, options.to, options.text]))
     .digest("hex")}`;
   return enqueueEncryptedOutbound(
     "whatsapp_freeform",
@@ -186,7 +202,7 @@ export async function enqueueTransactionalEmail(options: TransactionalEmailMessa
   const normalized = { ...email, to: email.to.trim() };
   const idempotencyKey = options.idempotencyKey || `transactional-email:${crypto
     .createHash("sha256")
-    .update(JSON.stringify([normalized.to.toLowerCase(), normalized.subject, normalized.text || "", normalized.html, normalized.from || ""]))
+    .update(JSON.stringify([email.communicationContext?.organizationId, email.communicationContext?.patientId, normalized.to.toLowerCase(), normalized.subject, normalized.text || "", normalized.html, normalized.from || ""]))
     .digest("hex")}`;
 
   return enqueueEncryptedOutbound(

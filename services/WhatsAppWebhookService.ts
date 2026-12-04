@@ -21,8 +21,11 @@ export async function enqueueWhatsAppWebhook(req: FastifyRequest) {
   const raw = Buffer.isBuffer(rawBody) ? rawBody : typeof rawBody === "string" ? Buffer.from(rawBody) : null;
   if (!body.entry?.length) assertSignature(req, (await getPlatformAccount()).appSecret, raw);
   for (const entry of body.entry || []) {
+    if (typeof entry.id !== "string" || !entry.id) continue;
     for (const change of entry.changes || []) {
-      const owner = await resolveWebhookOwner(entry.id, change.value?.metadata?.phone_number_id);
+      const phoneNumberId = change.value?.metadata?.phone_number_id;
+      if (change.field === "messages" && (typeof phoneNumberId !== "string" || !phoneNumberId)) continue;
+      const owner = await resolveWebhookOwner(entry.id, phoneNumberId);
       if (!owner) continue;
       assertSignature(req, owner.appSecret, raw);
       const value = change.value || {};
@@ -33,7 +36,7 @@ export async function enqueueWhatsAppWebhook(req: FastifyRequest) {
       for (const event of events) {
         const item = event.value.messages?.[0] || event.value.statuses?.[0];
         const eventId = item ? [item.id, item.status || "inbound", ...(item.status ? [item.timestamp] : [])] : event;
-        const dedupeKey = crypto.createHash("sha256").update(JSON.stringify([entry.id, change.field, eventId])).digest("hex");
+        const dedupeKey = crypto.createHash("sha256").update(JSON.stringify([owner.scope, entry.id, phoneNumberId, change.field, eventId])).digest("hex");
         const payload = { object: body.object, entry: [{ id: entry.id, owner: { scope: owner.scope, organizationId: owner.organizationId }, changes: [event] }] };
         try {
           await WhatsAppWebhookInbox.updateOne({ dedupeKey }, { $setOnInsert: { dedupeKey, scope: owner.scope, payloadCiphertext: encryptField(JSON.stringify(payload)), status: "pending", nextAttemptAt: new Date() } }, { upsert: true });

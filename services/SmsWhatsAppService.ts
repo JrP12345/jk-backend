@@ -109,7 +109,7 @@ async function dispatchBounded(options: SendMessageOptions): Promise<any> {
       windowOpen = await assertWhatsAppConsent(account, phone);
       if (!windowOpen || templateId === "OTP_VERIFICATION") await assertApprovedTemplate(account, templateName, language, parameters.length);
     } catch (error: any) { return suppress(error.message); }
-    const claim = await claimWhatsAppIntent(key, fields);
+    const claim = await claimWhatsAppIntent(key, fields, account);
     if (!claim.claimed) return { ...claim.log!.toObject(), isDuplicate: true, creditsDeducted: 0 };
     const intent = claim.log!;
     let charged = false;
@@ -296,7 +296,7 @@ export function buildMetaTemplateParams(options: SendMessageOptions) {
           v.locationName || "Location",
           v.appointmentTime || "Tomorrow",
         ],
-        messageContent: `Reminder: Appointment with Dr. ${v.doctorName} at ${v.locationName} tomorrow at ${v.appointmentTime}.`,
+        messageContent: `Reminder: Appointment with Dr. ${v.doctorName} at ${v.locationName} scheduled for ${v.appointmentTime}.`,
       };
 
     case "DOCTOR_DISRUPTION":

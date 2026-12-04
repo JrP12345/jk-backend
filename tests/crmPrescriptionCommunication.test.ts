@@ -54,10 +54,14 @@ describe('Truthful prescription communication queue', () => {
   });
   it('records prescription delivery only after a verified provider receipt', async () => {
     const f = await fixture(); const queued = await queuePrescriptionCommunication(f.input);
+    const wabaId = '123456789', phoneNumberId = '987654321';
+    await Organization.updateOne({ _id: f.input.organizationId }, { $set: {
+      'whatsappConfig.mode': 'dedicated', 'whatsappConfig.wabaId': wabaId, 'whatsappConfig.phoneNumberId': phoneNumberId,
+    } });
     vi.spyOn(whatsAppCloudApiService, 'sendDocumentMessage').mockResolvedValue({ success: true, status: 'accepted', providerMessageId: 'wamid.rx-delivery' });
     await new OutboundMessageDeliveryWorker().processBatch(1);
     expect((await OutboundMessage.findById(queued.outboxId))?.status).toBe('accepted'); expect((await Appointment.findById(f.appointment.id))?.rxDispatchedAt).toBeNull();
-    await processWhatsAppWebhookPayload({ entry: [{ owner: { scope: 'platform' }, changes: [{ field: 'messages', value: { statuses: [{ id: 'wamid.rx-delivery', status: 'delivered' }] } }] }] });
+    await processWhatsAppWebhookPayload({ entry: [{ id: wabaId, owner: { scope: f.input.organizationId, organizationId: f.input.organizationId }, changes: [{ field: 'messages', value: { metadata: { phone_number_id: phoneNumberId }, statuses: [{ id: 'wamid.rx-delivery', status: 'delivered' }] } }] }] });
     expect((await Appointment.findById(f.appointment.id))?.rxDispatchedAt).toBeInstanceOf(Date);
   });
 });
