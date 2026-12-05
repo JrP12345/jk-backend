@@ -11,6 +11,10 @@ import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
+import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
 export async function receiveConsignmentInward(req: FastifyRequest, reply: FastifyReply) {
   const input = object(req.body, [
@@ -48,6 +52,18 @@ export async function receiveConsignmentInward(req: FastifyRequest, reply: Fasti
 
     const med = await Medicine.findOne({ _id: medicineId, locationId: scope.locationId, deletedAt: null }).session(session);
     if (!med) throw new CommandError(404, "Medicine not found at this branch");
+    if (isControlledSchedule(med.scheduleType)) {
+      throw new CommandError(409, "Controlled Schedule X and NDPS medicines cannot be handled via consignment agency inward");
+    }
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+    const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
+    validateSellerLicences(issuer, todayKey, {
+      channel: "wholesale",
+      scheduleType: med.scheduleType,
+      requiresScheduleC: Boolean((med as any).requiresScheduleC),
+      locationId: scope.locationId,
+      stateCode: issuer.stateCode,
+    });
 
     const batch = await createWithSession(
       MedicineBatch,
@@ -166,6 +182,18 @@ export async function dispatchConsignmentOutward(req: FastifyRequest, reply: Fas
 
     const med = await Medicine.findOne({ _id: batch.medicineId, locationId: scope.locationId, deletedAt: null }).session(session);
     if (!med) throw new CommandError(404, "Medicine not found");
+    if (isControlledSchedule(med.scheduleType)) {
+      throw new CommandError(409, "Controlled Schedule X and NDPS medicines cannot be dispatched via consignment agency");
+    }
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+    const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
+    validateSellerLicences(issuer, todayKey, {
+      channel: "wholesale",
+      scheduleType: med.scheduleType,
+      requiresScheduleC: Boolean((med as any).requiresScheduleC),
+      locationId: scope.locationId,
+      stateCode: issuer.stateCode,
+    });
 
     const principal = await PharmacyParty.findById(batch.principalPartyId).select("name").session(session).lean();
     const afterBatchQty = batch.quantity - quantity;

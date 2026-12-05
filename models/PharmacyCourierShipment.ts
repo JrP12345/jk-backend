@@ -4,6 +4,7 @@ export interface IPharmacyCourierShipment extends Document {
   organizationId: mongoose.Types.ObjectId;
   locationId: mongoose.Types.ObjectId;
   invoiceId?: mongoose.Types.ObjectId;
+  externalPrescriptionId?: mongoose.Types.ObjectId;
   provider: "shiprocket" | "delhivery" | "dunzo" | "manual";
   awbNumber: string;
   waveCode?: string;
@@ -45,6 +46,7 @@ const schema = new Schema<IPharmacyCourierShipment>(
     organizationId: { type: Schema.Types.ObjectId, ref: "Organization", required: true },
     locationId: { type: Schema.Types.ObjectId, ref: "Location", required: true },
     invoiceId: { type: Schema.Types.ObjectId, ref: "Invoice" },
+    externalPrescriptionId: { type: Schema.Types.ObjectId, ref: "PharmacyExternalPrescription" },
     provider: { type: String, enum: ["shiprocket", "delhivery", "dunzo", "manual"], required: true },
     awbNumber: { type: String, required: true, trim: true, maxlength: 100 },
     waveCode: { type: String, trim: true, maxlength: 60 },

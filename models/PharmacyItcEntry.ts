@@ -23,6 +23,7 @@ export interface IPharmacyItcEntry extends Document {
   taxablePaise: number;
   cgstPaise: number;
   sgstPaise: number;
+  utgstPaise: number;
   igstPaise: number;
   totalTaxPaise: number;
   sectionRef: string;
@@ -58,6 +59,7 @@ const pharmacyItcEntrySchema = new Schema<IPharmacyItcEntry>(
     taxablePaise: { type: Number, required: true, min: 0 },
     cgstPaise: { type: Number, required: true, min: 0 },
     sgstPaise: { type: Number, required: true, min: 0 },
+    utgstPaise: { type: Number, default: 0, min: 0 },
     igstPaise: { type: Number, required: true, min: 0 },
     totalTaxPaise: { type: Number, required: true, min: 0 },
     sectionRef: { type: String, required: true, trim: true, maxlength: 40 },

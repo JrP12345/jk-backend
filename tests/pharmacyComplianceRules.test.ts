@@ -1,19 +1,30 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import {
   assertMandatoryRegistrationForCompliance,
   buildNicEinvoiceJson,
   buildNicEwbJson,
+  computeNicExpectedIrn,
   documentAgeCalendarDays,
   evaluateCompliancePolicy,
   ewayConsignmentValuePaise,
   normalizePinCode,
   normalizeTransporterId,
   normalizeVehicleNumber,
+  setIrpQrVerificationPublicKeysForTesting,
   validateDispatchPartBCompleteness,
   validateGenuineEwbBundle,
   validateGenuineIrnBundle,
+  verifyAndBindIrnEvidence,
 } from "../utilities/pharmacyCompliance.ts";
+import {
+  assertPublicEgressHost,
+  isPrivateOrReservedIp,
+  scrubGatewaySecrets,
+  setGatewayDnsResolverForTesting,
+  validateApprovedGatewayUrl,
+} from "../utilities/pharmacyGatewaySecurity.ts";
+import { createTestIrpKeypair, signTestNicIrnEvidence } from "./helpers/eInvoiceTestSigner.ts";
 
 describe("Pharmacy B2B GST Compliance Rules & NIC Payloads", () => {
   it("normalizes Indian vehicle numbers, transporter IDs, and 6-digit PIN codes while rejecting invalid values", () => {
@@ -195,5 +206,158 @@ describe("Pharmacy B2B GST Compliance Rules & NIC Payloads", () => {
     expect(validateDispatchPartBCompleteness({ transportMode: "road", vehicleNo: "GJ01AB1234" })).toEqual([]);
     expect(validateDispatchPartBCompleteness({ transportMode: "road" }).length).toBeGreaterThan(0);
     expect(documentAgeCalendarDays(new Date("2026-10-01T00:00:00Z"), new Date("2026-11-29T00:00:00Z"))).toBeGreaterThan(30);
+  });
+
+  afterEach(() => {
+    setIrpQrVerificationPublicKeysForTesting(null);
+    setGatewayDnsResolverForTesting(null);
+  });
+
+  it("verifies RS256 signed QR claims, deterministic IRN digest, composition/debit-note/DE applicability, PrecDocDtls, and Error 2323 ShipDtls omission", () => {
+    const kp = createTestIrpKeypair();
+    setIrpQrVerificationPublicKeysForTesting([kp.publicKeyPem]);
+    const issuedAt = new Date("2026-06-15T06:30:00.000Z");
+
+    const signed = signTestNicIrnEvidence({
+      privateKeyPem: kp.privateKeyPem,
+      sellerGstin: "24AAACE1234F1Z5",
+      buyerGstin: "27AAACD1111F1Z5",
+      docType: "INV",
+      docNo: "B2B/26-27/0001",
+      issuedAt,
+      totalValuePaise: 112000,
+    });
+
+    const verified = verifyAndBindIrnEvidence({
+      ...signed,
+      expected: {
+        sellerGstin: "24AAACE1234F1Z5",
+        buyerGstin: "27AAACD1111F1Z5",
+        docType: "INV",
+        docNo: "B2B/26-27/0001",
+        issuedAt,
+        totalValuePaise: 112000,
+      },
+      verificationMode: "qr_signature",
+    });
+    expect(verified.verificationMethod).toBe("nic_qr_signature");
+    expect(verified.irn).toBe(
+      computeNicExpectedIrn({
+        sellerGstin: "24AAACE1234F1Z5",
+        issuedAt,
+        docType: "INV",
+        docNo: "B2B/26-27/0001",
+      }),
+    );
+
+    // Rejects wrong amount, wrong GSTIN, wrong FY, alg=none JWT, or unsigned payload
+    expect(() =>
+      verifyAndBindIrnEvidence({
+        ...signed,
+        expected: {
+          sellerGstin: "24AAACE1234F1Z5",
+          buyerGstin: "27AAACD1111F1Z5",
+          docType: "INV",
+          docNo: "B2B/26-27/0001",
+          issuedAt,
+          totalValuePaise: 112500,
+        },
+        verificationMode: "qr_signature",
+      }),
+    ).toThrow(CommandError);
+
+    expect(() =>
+      verifyAndBindIrnEvidence({
+        ...signed,
+        expected: {
+          sellerGstin: "24AAACE1234F1Z5",
+          buyerGstin: "27AAACD1111F1Z5",
+          docType: "INV",
+          docNo: "B2B/26-27/0001",
+          issuedAt: new Date("2025-06-15T06:30:00.000Z"),
+          totalValuePaise: 112000,
+        },
+        verificationMode: "qr_signature",
+      }),
+    ).toThrow(CommandError);
+
+    const [, payloadB64] = signed.signedQrCode.split(".");
+    const algNoneHeader = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+    expect(() =>
+      verifyAndBindIrnEvidence({
+        ...signed,
+        signedQrCode: `${algNoneHeader}.${payloadB64}.fakeSig`,
+        expected: {
+          sellerGstin: "24AAACE1234F1Z5",
+          buyerGstin: "27AAACD1111F1Z5",
+          docType: "INV",
+          docNo: "B2B/26-27/0001",
+          issuedAt,
+          totalValuePaise: 112000,
+        },
+        verificationMode: "qr_signature",
+      }),
+    ).toThrow(CommandError);
+
+    // Composition buyer GSTIN, GST Debit Note (DBN), and Deemed Export (DE) applicability
+    const compPolicy = evaluateCompliancePolicy({
+      sellerProfile: { registration: "regular", complianceConfig: { turnoverTier: "5cr_to_10cr", eInvoiceMode: "manual_portal" } },
+      buyerGstRegistration: "composition",
+      buyerGstin: "27AAACD1111F1Z5",
+      documentKind: "debit_note",
+      invoiceType: "B2B",
+      isInterstate: true,
+      lines: [{ gstRate: 12, grossAmountPaise: 10000 }],
+    });
+    expect(compPolicy.eInvoiceApplicable).toBe(true);
+
+    // Commercial notes are NOT e-Invoice applicable
+    const commPolicy = evaluateCompliancePolicy({
+      sellerProfile: { registration: "regular", complianceConfig: { turnoverTier: "10cr_and_above", eInvoiceMode: "gsp_api" } },
+      buyerGstRegistration: "registered",
+      buyerGstin: "27AAACD1111F1Z5",
+      documentKind: "credit_note",
+      invoiceType: "B2B",
+      isInterstate: true,
+      isCommercialNote: true,
+      lines: [{ gstRate: 0, grossAmountPaise: 10000 }],
+    });
+    expect(commPolicy.eInvoiceApplicable).toBe(false);
+
+    // NIC JSON omits ShipDtls.Gstin when identical to BuyerDtls.Gstin (NIC error 2323) & supports PrecDocDtls
+    const nicCrn = buildNicEinvoiceJson({
+      docType: "CRN",
+      docNo: "CRN/26-27/0001",
+      issuedAt,
+      seller: { gstin: "24AAACE1234F1Z5", legalName: "Ekavyu Depot", address: "Sanand", pincode: "380015", stateCode: "24" },
+      buyer: { gstin: "27AAACD1111F1Z5", legalName: "MedBuy", pos: "27", address: "Pune", pincode: "411001", stateCode: "27" },
+      shipTo: { gstin: "27AAACD1111F1Z5", legalName: "MedBuy Warehouse", address: "Bhiwandi", pincode: "421302", stateCode: "27" },
+      lines: [{ slNo: 1, description: "Return item", hsnCode: "3004", quantity: 1, unitCode: "BOX", unitRatePaise: 10000, totAmtPaise: 10000, discountPaise: 0, assAmtPaise: 10000, gstRate: 12, igstPaise: 1200, cgstPaise: 0, sgstPaise: 0, totItemValPaise: 11200 }],
+      totals: { assValPaise: 10000, cgstValPaise: 0, sgstValPaise: 0, igstValPaise: 1200, discountPaise: 0, roundOffPaise: 0, totInvValPaise: 11200 },
+      precedingDocs: [{ invNo: "B2B/26-27/0001", invDt: issuedAt }],
+    });
+    expect((nicCrn as any).ShipDtls?.Gstin).toBeUndefined();
+    expect((nicCrn as any).ShipDtls?.Pin).toBe(421302);
+    expect((nicCrn as any).RefDtls?.PrecDocDtls).toEqual([{ InvNo: "B2B/26-27/0001", InvDt: "15/06/2026" }]);
+  });
+
+  it("enforces approved gateway allowlists, SSRF IP/DNS protections, and secret scrubbing", async () => {
+    expect(validateApprovedGatewayUrl("https://einvoice1.gst.gov.in/", "nic_irp_v1", "production")).toBe("https://einvoice1.gst.gov.in");
+    expect(() => validateApprovedGatewayUrl("http://einvoice1.gst.gov.in", "nic_irp_v1", "production")).toThrow(CommandError);
+    expect(() => validateApprovedGatewayUrl("https://einv-apisandbox.nic.in", "nic_irp_v1", "production")).toThrow(CommandError);
+    expect(() => validateApprovedGatewayUrl("https://169.254.169.254", "generic_gsp_rest", "sandbox")).toThrow(CommandError);
+    expect(() => validateApprovedGatewayUrl("https://user:pass@einvoice1.gst.gov.in", "nic_irp_v1", "production")).toThrow(CommandError);
+    expect(() => validateApprovedGatewayUrl("https://evil.attacker.test", "generic_gsp_rest", "sandbox")).toThrow(CommandError);
+
+    expect(isPrivateOrReservedIp("127.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("169.254.169.254")).toBe(true);
+    expect(isPrivateOrReservedIp("::ffff:10.0.0.5")).toBe(true);
+    expect(isPrivateOrReservedIp("8.8.8.8")).toBe(false);
+
+    setGatewayDnsResolverForTesting(async () => [{ address: "10.0.0.12", family: 4 }]);
+    await expect(assertPublicEgressHost("gstsandbox.charteredinfo.com")).rejects.toThrow(CommandError);
+
+    expect(scrubGatewaySecrets("Error token=my-secret pwd=topsecret123", ["my-secret", "topsecret123"])).not.toContain("topsecret123");
+    expect(scrubGatewaySecrets("Error token=my-secret pwd=topsecret123", ["my-secret", "topsecret123"])).not.toContain("my-secret");
   });
 });

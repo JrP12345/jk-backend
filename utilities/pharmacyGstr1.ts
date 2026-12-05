@@ -224,7 +224,14 @@ export interface Gstr1DocIssueBlock {
   }>;
 }
 
-/** GSTN GSTR-1 JSON schema v3.2.4 (May 2025+ Phase 3 Table 12 B2B/B2C split + Table 13). */
+export interface Gstr1NilEntry {
+  sply_ty: "INTRB2B" | "INTRAB2B" | "INTRB2C" | "INTRAB2C";
+  expt_amt: number;
+  nil_amt: number;
+  ngsup_amt: number;
+}
+
+/** GSTN GSTR-1 JSON schema v3.2.4 (May 2025+ Phase 3 Table 8 Nil/Exempt/Non-GST + Table 12 B2B/B2C split + Table 13). */
 export interface Gstr1JsonPayload {
   gstin: string;
   fp: string;
@@ -235,6 +242,9 @@ export interface Gstr1JsonPayload {
   b2cs?: Gstr1B2csEntry[];
   cdnr?: Gstr1CdnrGroup[];
   cdnur?: Gstr1CdnurEntry[];
+  nil?: {
+    inv: Gstr1NilEntry[];
+  };
   hsn: {
     hsn_b2b?: Gstr1HsnEntry[];
     hsn_b2c?: Gstr1HsnEntry[];
@@ -250,6 +260,7 @@ export interface Gstr1SourceLine {
   unitCode: string;
   quantity: number;
   gstRateBps: number;
+  taxTreatment?: string;
   baseAmountPaise: number;
   cgstPaise: number;
   sgstPaise: number;
@@ -284,7 +295,8 @@ export interface Gstr1SourceInvoice {
 export interface Gstr1SourceCreditNote {
   id: string;
   creditNoteNumber: string;
-  noteKind: "gst_credit_note" | "commercial_credit_note";
+  noteKind: "gst_credit_note" | "commercial_credit_note" | "gst_debit_note";
+  eInvoiceStatus?: string;
   issuedAt: Date;
   sourceInvoiceId: string;
   sourceInvoiceNumber: string;
@@ -318,6 +330,10 @@ export interface Gstr1ReconciliationSummary {
   cdnrCount: number;
   cdnrTaxablePaise: number;
   cdnrTaxPaise: number;
+  cdnrDebitCount: number;
+  cdnrDebitTaxablePaise: number;
+  cdnrDebitTaxPaise: number;
+  nilExemptPaise: number;
   commercialExcludedCount: number;
   commercialExcludedPaise: number;
   deliveryChallanCount: number;
@@ -497,6 +513,7 @@ export function buildGstr1Payload(params: {
   const b2bByGstin = new Map<string, Gstr1InvoiceEntry[]>();
   const b2clByPos = new Map<string, Gstr1B2clGroup["inv"]>();
   const b2csMap = new Map<string, { sply_ty: "INTRA" | "INTER"; pos: string; rtBps: number; txval: bigint; iamt: bigint; camt: bigint; samt: bigint }>();
+  const nilMap = new Map<Gstr1NilEntry["sply_ty"], { expt: bigint; nil: bigint; ngsup: bigint }>();
   const hsnB2bMap = new Map<string, HsnBucket>();
   const hsnB2cMap = new Map<string, HsnBucket>();
 
@@ -507,6 +524,13 @@ export function buildGstr1Payload(params: {
   let b2cInvoiceCount = 0;
   let b2cTaxablePaise = 0n;
   let b2cTaxPaise = 0n;
+  let nilB2bPaise = 0n;
+  let nilB2cPaise = 0n;
+
+  const isTable8NilLine = (line: Gstr1SourceLine) =>
+    line.taxTreatment === "exempt" ||
+    line.taxTreatment === "nil_rated" ||
+    line.taxTreatment === "non_gst";
 
   for (const inv of params.invoices) {
     if (inv.status === "cancelled" || inv.eInvoiceStatus === "cancelled") {
@@ -522,85 +546,115 @@ export function buildGstr1Payload(params: {
     if (!inv.lines.length) {
       throw new CommandError(409, `Invoice ${inv.invoiceNumber} is missing tax line evidence`);
     }
-    const lineRates = groupLinesByRate(inv.lines);
+    const allLineRates = groupLinesByRate(inv.lines);
     const invTaxSum = BigInt(inv.cgstPaise + inv.sgstPaise + inv.utgstPaise + inv.igstPaise);
-    const lineBaseSum = lineRates.reduce((s, r) => s + r.txval, 0n);
-    const lineTaxSum = lineRates.reduce((s, r) => s + r.iamt + r.camt + r.samt, 0n);
+    const lineBaseSum = allLineRates.reduce((s, r) => s + r.txval, 0n);
+    const lineTaxSum = allLineRates.reduce((s, r) => s + r.iamt + r.camt + r.samt, 0n);
     if (lineBaseSum !== BigInt(inv.baseAmountPaise) || lineTaxSum !== invTaxSum) {
       throw new CommandError(409, `Invoice ${inv.invoiceNumber} line tax breakdown does not reconcile with invoice totals`);
     }
 
     const buyerGstin = String(inv.customerGstin || "").trim().toUpperCase();
     const isRegisteredB2b = inv.documentVersion === 4 && GSTIN_PATTERN.test(buyerGstin);
+    const isInter: boolean = pos !== sellerState || Boolean(inv.isInterstate);
+
+    const nilLines = inv.lines.filter(isTable8NilLine);
+    const taxableOrZeroLines = inv.lines.filter(l => !isTable8NilLine(l));
+
+    if (nilLines.length > 0) {
+      const sply_ty: Gstr1NilEntry["sply_ty"] = isRegisteredB2b
+        ? (isInter ? "INTRB2B" : "INTRAB2B")
+        : (isInter ? "INTRB2C" : "INTRAB2C");
+      const nilAgg = nilMap.get(sply_ty) || { expt: 0n, nil: 0n, ngsup: 0n };
+      for (const nl of nilLines) {
+        const amt = BigInt(nl.baseAmountPaise);
+        if (nl.taxTreatment === "exempt") nilAgg.expt += amt;
+        else if (nl.taxTreatment === "non_gst") nilAgg.ngsup += amt;
+        else nilAgg.nil += amt;
+        if (isRegisteredB2b) nilB2bPaise += amt;
+        else nilB2cPaise += amt;
+      }
+      nilMap.set(sply_ty, nilAgg);
+    }
+
+    const taxableLineRates = groupLinesByRate(taxableOrZeroLines);
+    const taxableLinesBasePaise = taxableLineRates.reduce((s, r) => s + r.txval, 0n);
+    const taxableLinesTaxPaise = taxableLineRates.reduce((s, r) => s + r.iamt + r.camt + r.samt, 0n);
 
     if (isRegisteredB2b) {
-      b2bInvoiceCount++;
-      b2bTaxablePaise += BigInt(inv.baseAmountPaise);
-      b2bTaxPaise += invTaxSum;
-      b2bTotalPaise += BigInt(inv.payablePaise);
+      if (taxableOrZeroLines.length > 0) {
+        const b2bValPaise = nilLines.length === 0 ? inv.payablePaise : Number(taxableLinesBasePaise + taxableLinesTaxPaise);
+        b2bInvoiceCount++;
+        b2bTaxablePaise += taxableLinesBasePaise;
+        b2bTaxPaise += taxableLinesTaxPaise;
+        b2bTotalPaise += BigInt(b2bValPaise);
 
-      const list = b2bByGstin.get(buyerGstin) || [];
-      list.push({
-        inum: inv.invoiceNumber,
-        idt: formatGstr1Date(inv.issuedAt, params.timezone),
-        val: paiseToGstRupees(inv.payablePaise),
-        pos,
-        rchrg: inv.reverseCharge ? "Y" : "N",
-        inv_typ: inv.invoiceType === "SEZ" ? (invTaxSum > 0n ? "SEWP" : "SEWOP") : inv.invoiceType === "DE" ? "DE" : "R",
-        itms: lineRates.map((bucket, idx) => ({
-          num: idx + 1,
-          itm_det: {
-            rt: Number((bucket.rtBps / 100).toFixed(2)),
-            txval: paiseToGstRupees(bucket.txval),
-            iamt: paiseToGstRupees(bucket.iamt),
-            camt: paiseToGstRupees(bucket.camt),
-            samt: paiseToGstRupees(bucket.samt),
-            csamt: 0,
-          },
-        })),
-      });
-      b2bByGstin.set(buyerGstin, list);
-      addHsnBuckets(hsnB2bMap, inv.lines, 1n);
-    } else {
-      b2cInvoiceCount++;
-      b2cTaxablePaise += BigInt(inv.baseAmountPaise);
-      b2cTaxPaise += invTaxSum;
-
-      const sply_ty: "INTRA" | "INTER" = pos !== sellerState || inv.isInterstate ? "INTER" : "INTRA";
-      if (sply_ty === "INTER" && inv.payablePaise > GSTR1_B2CL_THRESHOLD_PAISE) {
-        const list = b2clByPos.get(pos) || [];
+        const list = b2bByGstin.get(buyerGstin) || [];
         list.push({
           inum: inv.invoiceNumber,
           idt: formatGstr1Date(inv.issuedAt, params.timezone),
-          val: paiseToGstRupees(inv.payablePaise),
-          itms: lineRates.map((bucket, idx) => ({
+          val: paiseToGstRupees(b2bValPaise),
+          pos,
+          rchrg: inv.reverseCharge ? "Y" : "N",
+          inv_typ: inv.invoiceType === "SEZ" ? (taxableLinesTaxPaise > 0n ? "SEWP" : "SEWOP") : inv.invoiceType === "DE" ? "DE" : "R",
+          itms: taxableLineRates.map((bucket, idx) => ({
             num: idx + 1,
             itm_det: {
               rt: Number((bucket.rtBps / 100).toFixed(2)),
               txval: paiseToGstRupees(bucket.txval),
               iamt: paiseToGstRupees(bucket.iamt),
+              camt: paiseToGstRupees(bucket.camt),
+              samt: paiseToGstRupees(bucket.samt),
               csamt: 0,
             },
           })),
         });
-        b2clByPos.set(pos, list);
-      } else {
-        for (const bucket of lineRates) {
-          const key = `${sply_ty}:${pos}:${bucket.rtBps}`;
-          const agg = b2csMap.get(key) || {
-            sply_ty,
-            pos,
-            rtBps: bucket.rtBps,
-            txval: 0n,
-            iamt: 0n,
-            camt: 0n,
-            samt: 0n,
-          };
-          agg.txval += bucket.txval;
-          agg.iamt += bucket.iamt;
-          agg.camt += bucket.camt;
-          agg.samt += bucket.samt;
-          b2csMap.set(key, agg);
+        b2bByGstin.set(buyerGstin, list);
+      }
+      addHsnBuckets(hsnB2bMap, inv.lines, 1n);
+    } else {
+      if (taxableOrZeroLines.length > 0) {
+        b2cInvoiceCount++;
+        b2cTaxablePaise += taxableLinesBasePaise;
+        b2cTaxPaise += taxableLinesTaxPaise;
+
+        const sply_ty: "INTRA" | "INTER" = isInter ? "INTER" : "INTRA";
+        const taxableValPaise = nilLines.length === 0 ? inv.payablePaise : Number(taxableLinesBasePaise + taxableLinesTaxPaise);
+        if (sply_ty === "INTER" && taxableValPaise > GSTR1_B2CL_THRESHOLD_PAISE) {
+          const list = b2clByPos.get(pos) || [];
+          list.push({
+            inum: inv.invoiceNumber,
+            idt: formatGstr1Date(inv.issuedAt, params.timezone),
+            val: paiseToGstRupees(taxableValPaise),
+            itms: taxableLineRates.map((bucket, idx) => ({
+              num: idx + 1,
+              itm_det: {
+                rt: Number((bucket.rtBps / 100).toFixed(2)),
+                txval: paiseToGstRupees(bucket.txval),
+                iamt: paiseToGstRupees(bucket.iamt),
+                csamt: 0,
+              },
+            })),
+          });
+          b2clByPos.set(pos, list);
+        } else {
+          for (const bucket of taxableLineRates) {
+            const key = `${sply_ty}:${pos}:${bucket.rtBps}`;
+            const agg = b2csMap.get(key) || {
+              sply_ty,
+              pos,
+              rtBps: bucket.rtBps,
+              txval: 0n,
+              iamt: 0n,
+              camt: 0n,
+              samt: 0n,
+            };
+            agg.txval += bucket.txval;
+            agg.iamt += bucket.iamt;
+            agg.camt += bucket.camt;
+            agg.samt += bucket.samt;
+            b2csMap.set(key, agg);
+          }
         }
       }
       addHsnBuckets(hsnB2cMap, inv.lines, 1n);
@@ -612,23 +666,34 @@ export function buildGstr1Payload(params: {
   let cdnrCount = 0;
   let cdnrTaxablePaise = 0n;
   let cdnrTaxPaise = 0n;
+  let cdnrDebitCount = 0;
+  let cdnrDebitTaxablePaise = 0n;
+  let cdnrDebitTaxPaise = 0n;
   let commercialExcludedCount = 0;
   let commercialExcludedPaise = 0n;
   let b2cCreditTaxablePaise = 0n;
   let b2cCreditTaxPaise = 0n;
+  let b2cDebitTaxablePaise = 0n;
+  let b2cDebitTaxPaise = 0n;
 
   for (const cn of params.creditNotes) {
+    if (cn.eInvoiceStatus === "cancelled") {
+      continue;
+    }
     if (cn.noteKind === "commercial_credit_note") {
       commercialExcludedCount++;
       commercialExcludedPaise += BigInt(cn.payablePaise);
       continue;
     }
+    const isDebit = cn.noteKind === "gst_debit_note";
+    const ntty: "C" | "D" = isDebit ? "D" : "C";
+    const sign: 1n | -1n = isDebit ? 1n : -1n;
     const lineRates = groupLinesByRate(cn.lines);
     const cnTaxSum = BigInt(cn.cgstPaise + cn.sgstPaise + cn.utgstPaise + cn.igstPaise);
     const lineBaseSum = lineRates.reduce((s, r) => s + r.txval, 0n);
     const lineTaxSum = lineRates.reduce((s, r) => s + r.iamt + r.camt + r.samt, 0n);
     if (lineBaseSum !== BigInt(cn.baseAmountPaise) || lineTaxSum !== cnTaxSum) {
-      throw new CommandError(409, `Credit note ${cn.creditNoteNumber} return lines do not reconcile with GST credit note totals`);
+      throw new CommandError(409, `${isDebit ? "Debit" : "Credit"} note ${cn.creditNoteNumber} lines do not reconcile with GST note totals`);
     }
 
     const buyerGstin = String(cn.customerGstin || "").trim().toUpperCase();
@@ -636,13 +701,19 @@ export function buildGstr1Payload(params: {
     const isRegisteredB2b = cn.sourceDocumentVersion === 4 && GSTIN_PATTERN.test(buyerGstin);
 
     if (isRegisteredB2b) {
-      cdnrCount++;
-      cdnrTaxablePaise += BigInt(cn.baseAmountPaise);
-      cdnrTaxPaise += cnTaxSum;
+      if (isDebit) {
+        cdnrDebitCount++;
+        cdnrDebitTaxablePaise += BigInt(cn.baseAmountPaise);
+        cdnrDebitTaxPaise += cnTaxSum;
+      } else {
+        cdnrCount++;
+        cdnrTaxablePaise += BigInt(cn.baseAmountPaise);
+        cdnrTaxPaise += cnTaxSum;
+      }
 
       const list = cdnrByGstin.get(buyerGstin) || [];
       list.push({
-        ntty: "C",
+        ntty,
         nt_num: cn.creditNoteNumber,
         nt_dt: formatGstr1Date(cn.issuedAt, params.timezone),
         p_gst: "N",
@@ -665,15 +736,20 @@ export function buildGstr1Payload(params: {
         })),
       });
       cdnrByGstin.set(buyerGstin, list);
-      addHsnBuckets(hsnB2bMap, cn.lines, -1n);
+      addHsnBuckets(hsnB2bMap, cn.lines, sign);
     } else {
-      b2cCreditTaxablePaise += BigInt(cn.baseAmountPaise);
-      b2cCreditTaxPaise += cnTaxSum;
+      if (isDebit) {
+        b2cDebitTaxablePaise += BigInt(cn.baseAmountPaise);
+        b2cDebitTaxPaise += cnTaxSum;
+      } else {
+        b2cCreditTaxablePaise += BigInt(cn.baseAmountPaise);
+        b2cCreditTaxPaise += cnTaxSum;
+      }
       const sply_ty: "INTRA" | "INTER" = pos !== sellerState || cn.isInterstate ? "INTER" : "INTRA";
       if (sply_ty === "INTER" && (cn.sourcePayablePaise ?? 0) > GSTR1_B2CL_THRESHOLD_PAISE) {
         cdnurList.push({
           typ: "B2CL",
-          ntty: "C",
+          ntty,
           nt_num: cn.creditNoteNumber,
           nt_dt: formatGstr1Date(cn.issuedAt, params.timezone),
           p_gst: "N",
@@ -703,14 +779,14 @@ export function buildGstr1Payload(params: {
             camt: 0n,
             samt: 0n,
           };
-          agg.txval -= bucket.txval;
-          agg.iamt -= bucket.iamt;
-          agg.camt -= bucket.camt;
-          agg.samt -= bucket.samt;
+          agg.txval += sign * bucket.txval;
+          agg.iamt += sign * bucket.iamt;
+          agg.camt += sign * bucket.camt;
+          agg.samt += sign * bucket.samt;
           b2csMap.set(key, agg);
         }
       }
-      addHsnBuckets(hsnB2cMap, cn.lines, -1n);
+      addHsnBuckets(hsnB2cMap, cn.lines, sign);
     }
   }
 
@@ -763,11 +839,18 @@ export function buildGstr1Payload(params: {
     })),
   );
   if (invDoc) docDet.push(invDoc);
+  const dnDoc = buildDocIssueBlock(
+    4,
+    params.creditNotes
+      .filter(cn => cn.noteKind === "gst_debit_note")
+      .map(cn => ({ number: cn.creditNoteNumber, cancelled: cn.eInvoiceStatus === "cancelled" })),
+  );
+  if (dnDoc) docDet.push(dnDoc);
   const cnDoc = buildDocIssueBlock(
     5,
     params.creditNotes
-      .filter(cn => cn.noteKind !== "commercial_credit_note")
-      .map(cn => ({ number: cn.creditNoteNumber })),
+      .filter(cn => cn.noteKind === "gst_credit_note")
+      .map(cn => ({ number: cn.creditNoteNumber, cancelled: cn.eInvoiceStatus === "cancelled" })),
   );
   if (cnDoc) docDet.push(cnDoc);
   const deliveryChallanList = params.challans || [];
@@ -783,7 +866,22 @@ export function buildGstr1Payload(params: {
     if (dcDoc) docDet.push(dcDoc);
   }
 
-  const curGt = paiseToGstRupees(b2bTaxablePaise + b2cTaxablePaise);
+  const nilInv: Gstr1NilEntry[] = (["INTRB2B", "INTRAB2B", "INTRB2C", "INTRAB2C"] as const)
+    .filter(sply_ty => {
+      const row = nilMap.get(sply_ty);
+      return Boolean(row && (row.expt > 0n || row.nil > 0n || row.ngsup > 0n));
+    })
+    .map(sply_ty => {
+      const row = nilMap.get(sply_ty)!;
+      return {
+        sply_ty,
+        expt_amt: paiseToGstRupees(row.expt),
+        nil_amt: paiseToGstRupees(row.nil),
+        ngsup_amt: paiseToGstRupees(row.ngsup),
+      };
+    });
+
+  const curGt = paiseToGstRupees(b2bTaxablePaise + b2cTaxablePaise + nilB2bPaise + nilB2cPaise);
   const payload: Gstr1JsonPayload = {
     gstin,
     fp,
@@ -794,6 +892,7 @@ export function buildGstr1Payload(params: {
     ...(b2cs.length ? { b2cs } : {}),
     ...(cdnr.length ? { cdnr } : {}),
     ...(cdnurList.length ? { cdnur: cdnurList } : {}),
+    ...(nilInv.length ? { nil: { inv: nilInv } } : {}),
     hsn: {
       ...(hsnB2b.length ? { hsn_b2b: hsnB2b } : {}),
       ...(hsnB2c.length ? { hsn_b2c: hsnB2c } : {}),
@@ -813,13 +912,13 @@ export function buildGstr1Payload(params: {
   const hsnB2bSum = sumHsnMap(hsnB2bMap);
   const hsnB2cSum = sumHsnMap(hsnB2cMap);
   const crossTableBalanced =
-    hsnB2bSum.tx === b2bTaxablePaise - cdnrTaxablePaise &&
-    hsnB2bSum.tax === b2bTaxPaise - cdnrTaxPaise &&
-    hsnB2cSum.tx === b2cTaxablePaise - b2cCreditTaxablePaise &&
-    hsnB2cSum.tax === b2cTaxPaise - b2cCreditTaxPaise;
+    hsnB2bSum.tx === b2bTaxablePaise + nilB2bPaise - cdnrTaxablePaise + cdnrDebitTaxablePaise &&
+    hsnB2bSum.tax === b2bTaxPaise - cdnrTaxPaise + cdnrDebitTaxPaise &&
+    hsnB2cSum.tx === b2cTaxablePaise + nilB2cPaise - b2cCreditTaxablePaise + b2cDebitTaxablePaise &&
+    hsnB2cSum.tax === b2cTaxPaise - b2cCreditTaxPaise + b2cDebitTaxPaise;
 
   if (!crossTableBalanced) {
-    throw new CommandError(409, "GSTR-1 Table 12 HSN totals do not reconcile with B2B/B2C/Credit Note totals");
+    throw new CommandError(409, "GSTR-1 Table 12 HSN totals do not reconcile with B2B/B2C/Debit/Credit Note totals");
   }
 
   return {
@@ -837,6 +936,10 @@ export function buildGstr1Payload(params: {
       cdnrCount,
       cdnrTaxablePaise: Number(cdnrTaxablePaise),
       cdnrTaxPaise: Number(cdnrTaxPaise),
+      cdnrDebitCount,
+      cdnrDebitTaxablePaise: Number(cdnrDebitTaxablePaise),
+      cdnrDebitTaxPaise: Number(cdnrDebitTaxPaise),
+      nilExemptPaise: Number(nilB2bPaise + nilB2cPaise),
       commercialExcludedCount,
       commercialExcludedPaise: Number(commercialExcludedPaise),
       deliveryChallanCount: deliveryChallanList.length,

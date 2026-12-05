@@ -19,7 +19,7 @@ import { receivePharmacyStockInTransaction, requireReceiptIndexes } from "./Phar
 import { purchasePostingInput, purchaseReceiptInput } from "../schemas/pharmacyPurchases.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
-import { validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { UTGST_STATE_CODES, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
@@ -60,6 +60,9 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
     if (!profile?.confirmedAt || !profile.confirmedBy || profile.revision < 1) throw new CommandError(409, "Review the recipient branch tax profile before posting");
     validatePharmacyProfile(profile, false);
     if ((input.supplierStateCode !== profile.stateCode) !== (input.taxMode === "igst")) throw new CommandError(409, "Reviewed GST mode differs from supplier and recipient states");
+    if (input.taxMode !== "igst" && UTGST_STATE_CODES.has(profile.stateCode) !== (input.taxMode === "utgst")) {
+      throw new CommandError(409, `Intra-territory purchase in state ${profile.stateCode} requires taxMode = '${UTGST_STATE_CODES.has(profile.stateCode) ? "utgst" : "sgst"}'`);
+    }
     const supplier = await PharmacyParty.findOneAndUpdate({ _id: current.supplierId, organizationId: scope.organizationId, locationIds: scope.locationId, revision: input.expectedSupplierRevision, archived: false, kinds: "supplier" }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false });
     const today = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
     if (!supplier?.licence?.number || supplier.licence.validUntil && supplier.licence.validUntil < today) throw new CommandError(409, "Supplier eligibility or revision needs review before posting");
@@ -68,7 +71,9 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
     for (const line of current.lines) {
       const unit = products.find(product => String(product._id) === String(line.medicineId))?.unitDefinition;
       if (!unit || !line.unitSnapshot || (["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => unit[field] !== line.unitSnapshot![field])) throw new CommandError(409, "A source product or its units changed; review the draft");
-      if (supplier.gstRegistration === "unregistered" && line.gstRateBps !== 0) throw new CommandError(409, "Unregistered supplier cannot collect GST on this purchase");
+      if ((supplier.gstRegistration === "unregistered" || supplier.gstRegistration === "composition") && line.gstRateBps !== 0) {
+        throw new CommandError(409, `${supplier.gstRegistration === "composition" ? "Composition" : "Unregistered"} supplier cannot collect GST on this purchase`);
+      }
     }
     const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "exclusive", taxMode: input.taxMode, roundOffPaise: input.roundOffPaise,
       lines: current.lines.map(line => ({ lineId: line.lineId, quantity: line.billedBaseUnits + line.freeBaseUnits,
@@ -99,20 +104,23 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
         return { lineId: line.lineId, billedBaseUnits: received, freeBaseUnits: 0, costPaise: cumulativeCost(input.costTreatment === "include_tax" ? priced.grossAmountPaise : priced.baseAmountPaise, received, line.billedBaseUnits + line.freeBaseUnits) };
       }), updatedBy: scope.actorId }, $inc: { revision: 1 } }, { session, returnDocument: "after", runValidators: true });
     if (!updated) throw new CommandError(409, "Purchase changed; reopen before posting");
-    await recordPurchaseItcInTransaction({
-      organizationId: scope.organizationId,
-      locationId: scope.locationId,
-      actorId: scope.actorId,
-      purchaseId,
-      supplierId: current.supplierId,
-      supplierGstin: supplier.gstin || undefined,
-      invoiceNumber: current.supplierInvoiceNumber,
-      invoiceDate: current.invoiceDate,
-      taxablePaise: calculation.totals.baseAmountPaise ?? 0,
-      cgstPaise: calculation.totals.cgstPaise ?? 0,
-      sgstPaise: calculation.totals.sgstPaise ?? 0,
-      igstPaise: calculation.totals.igstPaise ?? 0,
-    }, session);
+    if (profile.registration === "regular" && supplier.gstRegistration === "registered") {
+      await recordPurchaseItcInTransaction({
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        actorId: scope.actorId,
+        purchaseId,
+        supplierId: current.supplierId,
+        supplierGstin: supplier.gstin || undefined,
+        invoiceNumber: current.supplierInvoiceNumber,
+        invoiceDate: current.invoiceDate,
+        taxablePaise: calculation.totals.baseAmountPaise ?? 0,
+        cgstPaise: calculation.totals.cgstPaise ?? 0,
+        sgstPaise: calculation.totals.sgstPaise ?? 0,
+        utgstPaise: calculation.totals.utgstPaise ?? 0,
+        igstPaise: calculation.totals.igstPaise ?? 0,
+      }, session);
+    }
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_PURCHASE_POSTED", category: "BILLING", targetModel: "PharmacyPurchase", targetId: current._id, details: { revision: updated.revision, payablePaise: posting.payablePaise, policy: calculation.policy, stockPosted: false } }, session);
     await pinActivePharmacyLocation(scope.locationId, session);
     await capture(scope, purchaseId, "post", key, purchaseId, { purchaseId, status: "posted", revision: updated.revision, payablePaise: posting.payablePaise, requestKey: key });

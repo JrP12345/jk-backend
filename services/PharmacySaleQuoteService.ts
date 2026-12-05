@@ -10,14 +10,19 @@ import { loadPharmacyIssuer, pricePharmacySupply } from "./PharmacyDocumentServi
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
 import { createCounterStockPreparer, type CounterStockPreparation } from "./PharmacyInventoryService.ts";
 import { createCapturedLotValidator } from "../utilities/pharmacyLot.ts";
-import { toPaise } from "../utilities/pharmacyTax.ts";
+import { resolveRetailTaxContext, toPaise } from "../utilities/pharmacyTax.ts";
 import { withTransaction } from "../utilities/transaction.ts";
-import { authorizeExternalSale, reviewedExternalMedicine } from "./PharmacyExternalPrescriptionService.ts";
+import { authorizeExternalSale, reviewedControlledExternalMedicine, reviewedExternalMedicine } from "./PharmacyExternalPrescriptionService.ts";
 import { pharmacyInventoryMode, normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { pickupForCounter } from "./PharmacyPickupService.ts";
 import { saleBlocked } from "../utilities/pharmacySaleControl.ts";
+import { Organization } from "../models/Organization.ts";
+import { Location } from "../models/Location.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { assertControlledWorkflowAllowed, isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
 type Scope = { organizationId: string; locationId: string; actorId: string };
@@ -29,7 +34,13 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
   const captured: any[] = [], versions: Array<{ lineId: string; medicineId: string; expectedUnitVersion: number; expectedStockRevision: number; quantity: number; discountPaise: number }> = [];
   const stockPreparations = new Map<string, CounterStockPreparation>();
   const validateLot = createCapturedLotValidator();
-  const medicines = await Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session);
+  const [medicines, organization, location, timezone] = await Promise.all([
+    Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session),
+    Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
+    Location.findById(scope.locationId).select("pharmacyCapability").session(session).lean(),
+    getLocationTimezone(scope.locationId),
+  ]);
+  const todayKey = locationDateKey(new Date(), timezone);
   const byId = new Map(medicines.map(medicine => [String(medicine._id), medicine]));
   const prepareStock = billingOnly ? null : await createCounterStockPreparer(medicines, scope, session, retainStock, validateLot, retainStock, retainStock ? { actorId: scope.actorId, organizationId: scope.organizationId } : undefined);
   for (const line of input.lines) {
@@ -38,15 +49,55 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     if (saleBlocked(medicine)) throw new CommandError(409, `${medicine.name} is on a sale hold. Ask an authorized administrator to review it.`);
     if (!medicine.unitDefinition) throw new CommandError(409, `Set up billing units for ${medicine.name} in Inventory before selling it.`);
     if (medicine.unitDefinition.version !== line.expectedUnitVersion || !billingOnly && enforceVersions && medicine.stockRevision !== line.expectedStockRevision) throw new CommandError(409, `Units or stock changed for ${medicine.name}. Refresh the item before saving.`);
+    validateSellerLicences(issuer, todayKey, {
+      channel: "retail",
+      scheduleType: medicine.scheduleType,
+      requiresScheduleC: Boolean((medicine as any).requiresScheduleC),
+      workspaceProfile: organization?.workspaceProfile,
+      locationId: scope.locationId,
+      stateCode: issuer.stateCode,
+    });
     const prescribed = external?.document.lines.find(allowed => allowed.medicineId === line.medicineId);
-    const isControlledReviewed =
-      ["schedule_x", "narcotic"].includes(medicine.scheduleType || "") &&
-      Boolean(input.scheduleXControl) &&
-      (!retainStock || input.scheduleXControl?.vaultCustodyVerified === true) &&
-      medicine.dispensingReview?.scheduleType === medicine.scheduleType &&
-      Boolean(medicine.dispensingReview.confirmedAt && medicine.dispensingReview.confirmedBy && medicine.dispensingReview.reviewReference) &&
-      medicine.dispensingRevision >= 1;
-    if (external ? !reviewedExternalMedicine(medicine) || (prescribed ? prescribed.expectedDispensingRevision !== medicine.dispensingRevision || prescribed.expectedUnitVersion !== line.expectedUnitVersion || line.quantity > prescribed.quantity - prescribed.supplied : medicine.scheduleType !== "general") : !isControlledReviewed && (medicine.scheduleType !== "general" || medicine.dispensingReview?.scheduleType !== "general" || !medicine.dispensingReview.confirmedAt || !medicine.dispensingReview.confirmedBy || !medicine.dispensingReview.reviewReference || medicine.dispensingRevision < 1)) {
+    const controlled = isControlledSchedule(medicine.scheduleType);
+    if (controlled) {
+      if (!external || !prescribed) {
+        throw new CommandError(
+          409,
+          `${medicine.name} is a controlled (${medicine.scheduleType}) medicine and cannot be sold over the counter without an approved prescription and retained copy upload`,
+        );
+      }
+      assertControlledWorkflowAllowed({
+        scheduleType: medicine.scheduleType as "schedule_x" | "narcotic",
+        channel: "retail",
+        capability: (location as any)?.pharmacyCapability,
+        profile: issuer,
+        workspaceProfile: organization?.workspaceProfile,
+        todayKey,
+        locationId: scope.locationId,
+      });
+      if (retainStock && input.scheduleXControl?.vaultCustodyVerified !== true) {
+        throw new CommandError(409, `Verified double-lock vault custody is required before dispensing ${medicine.name}`);
+      }
+    }
+    const externalAllowed = Boolean(
+      external &&
+      (controlled ? reviewedControlledExternalMedicine(medicine) : reviewedExternalMedicine(medicine)) &&
+      (prescribed
+        ? prescribed.expectedDispensingRevision === medicine.dispensingRevision &&
+          prescribed.expectedUnitVersion === line.expectedUnitVersion &&
+          line.quantity <= prescribed.quantity - prescribed.supplied
+        : medicine.scheduleType === "general"),
+    );
+    const ordinaryAllowed = Boolean(
+      !external &&
+      medicine.scheduleType === "general" &&
+      medicine.dispensingReview?.scheduleType === "general" &&
+      medicine.dispensingReview.confirmedAt &&
+      medicine.dispensingReview.confirmedBy &&
+      medicine.dispensingReview.reviewReference &&
+      medicine.dispensingRevision >= 1,
+    );
+    if (external ? !externalAllowed : !ordinaryAllowed) {
       throw new CommandError(409, external
         ? `${medicine.name} does not match the approved prescription or its remaining quantity. Review the prescription before supplying it.`
         : `${medicine.name} cannot be sold in this counter workflow. Review its dispensing classification or use its authorized prescription workflow.`);
@@ -77,7 +128,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
       allocations = selected.map(({ batch, quantity }) => ({ batchId: String(batch._id), batchNumber: batch.batchNumber, expiryDate: batch.expiryDate, quantity, unitPrice: batch.sellingPrice, hsnCode: batch.hsnCode || "", gstRate: batch.gstRate,
         mrpPaise: batch.mrpPaise!, expiryPrecision: batch.expirySnapshot!.precision, expiryValue: batch.expirySnapshot!.value }));
     }
-    const priced = pricePharmacySupply(medicine, allocations, issuer), unit = medicine.unitDefinition;
+    const priced = pricePharmacySupply(medicine, allocations, issuer, todayKey), unit = medicine.unitDefinition;
     captured.push({ calculationLineId: line.lineId, medicineId: medicine._id, description: medicine.name, quantity: line.quantity,
       unitSnapshot: normalizeUnitDefinition(unit, unit.version),
       ...priced, discountPaise: line.discountPaise, prescriptions: [], batches: billingOnly ? [] : allocations.map(({ batchId, batchNumber, quantity }) => ({ batchId, batchNumber, quantity })),
@@ -85,7 +136,8 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     });
     versions.push({ ...line, medicineId: String(medicine._id), expectedUnitVersion: unit.version, expectedStockRevision: billingOnly ? 0 : medicine.stockRevision });
   }
-  const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode: issuer.registration === "regular" ? "sgst" : "none", invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise,
+  const retailContext = resolveRetailTaxContext(issuer);
+  const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode: retailContext.taxMode, invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise,
     lines: captured.map(line => ({ lineId: line.calculationLineId, quantity: line.quantity, unitPrice: { numeratorPaise: line.grossAmountPaise, denominatorUnits: line.quantity }, lineDiscountPaise: line.discountPaise, gstRateBps: Math.round(line.gstRate * 100) })) });
   const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode: branch.mode, pickup: input.pickup || null, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
     lines: captured.map(line => ({ ...line, medicineId: String(line.medicineId), pricingAllocations: line.pricingAllocations.map((lot: any) => ({ ...lot, expiryDate: lot.expiryDate.toISOString() })) })), calculation });

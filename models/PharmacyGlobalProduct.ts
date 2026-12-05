@@ -13,7 +13,7 @@ const schema = new Schema({
   packSize: { type: String, maxlength: 200, default: "" }, barcodes: { type: [String], default: [] },
   hsnCode: { type: String, trim: true, maxlength: 16 },
   gstRate: { type: Number, min: 0, max: 28 },
-  taxClassification: { type: String, enum: ["taxable", "exempt", "nil_rated"], default: undefined },
+  taxClassification: { type: String, enum: ["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"], default: undefined },
   unitDefinition: { type: Schema.Types.Mixed, default: undefined },
   revision: { type: Number, required: true, default: 1, min: 1, validate: Number.isSafeInteger },
   active: { type: Boolean, required: true, default: true },

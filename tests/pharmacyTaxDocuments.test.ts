@@ -41,7 +41,12 @@ describe("Pharmacy issued documents, reviewed tax profiles and fiscal numbering"
   });
   const profile = (registration = "regular") => ({ expectedRevision: 0, registration, legalName: "Synthetic Licensed Pharmacy",
     address: "Synthetic business address, Pune 411001", stateCode: "27", ...(registration !== "unregistered" ? { gstin: "27ABCDE1234F1Z5" } : {}),
-    drugLicenceNumbers: ["SYNTHETIC-LICENCE-20", "SYNTHETIC-LICENCE-21"], authorisedSignatory: "Synthetic authorised person",
+    drugLicenceNumbers: ["SYNTHETIC-LICENCE-20", "SYNTHETIC-LICENCE-21"],
+    drugLicences: [
+      { formType: "20", number: "SYNTHETIC-LICENCE-20", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+      { formType: "21", number: "SYNTHETIC-LICENCE-21", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+    ],
+    authorisedSignatory: "Synthetic authorised person",
     reviewReference: "Synthetic test review; no real professional approval", pricesIncludeTax: true, minimumHsnDigits: 6, electronicReportingRequired: false });
   const taxClass = (gstRate = 5) => ({ expectedRevision: 0, hsnCode: "300490", unitCode: "NOS", gstRate,
     treatment: gstRate ? "taxable" : "nil_rated", reviewReference: "Synthetic tax classification reference" });

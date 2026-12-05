@@ -67,18 +67,19 @@ export async function reviewMedicineDispensing(req: FastifyRequest, reply: Fasti
     if (!medicine) throw new CommandError(404, "Medicine not found");
     const access = await checkOperationalRecordAccess(req, medicine);
     if (!access.allowed) return reply.code(access.statusCode).send(errorResponse(access.message));
-    const { expectedRevision, scheduleType, reviewReference } = req.body as any;
+    const { expectedRevision, scheduleType, requiresScheduleC, reviewReference } = req.body as any;
     const revision = revisionFilter(expectedRevision);
     if (!genuineDetail(reviewReference)) throw new CommandError(409, "A genuine classification review reference is required");
+    const nextScheduleC = typeof requiresScheduleC === "boolean" ? requiresScheduleC : Boolean(medicine.requiresScheduleC);
     const saved = await withTransaction(async session => {
       const updated = await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null,
         ...(revision ? { dispensingRevision: revision } : { $or: [{ dispensingRevision: 0 }, { dispensingRevision: { $exists: false } }] }) },
-      { $set: { scheduleType, dispensingReview: { scheduleType, reviewReference, confirmedBy: req.user!.id, confirmedAt: new Date() } }, $inc: { dispensingRevision: 1 } }, { returnDocument: "after", runValidators: true });
+      { $set: { scheduleType, requiresScheduleC: nextScheduleC, dispensingReview: { scheduleType, requiresScheduleC: nextScheduleC, reviewReference, confirmedBy: req.user!.id, confirmedAt: new Date() } }, $inc: { dispensingRevision: 1 } }, { returnDocument: "after", runValidators: true });
       if (!updated) throw new CommandError(409, "Dispensing classification changed; reload before saving");
       await pinPharmacyContinuityLocation(String(medicine.locationId), session);
-      await AuditLog.create({ organizationId: access.organizationId, userId: req.user!.id, action: "PHARMACY_DISPENSING_CLASSIFICATION_REVIEWED", targetId: medicine._id, targetModel: "Medicine", category: "ADMIN", details: { revision: revision + 1, scheduleType } });
+      await AuditLog.create({ organizationId: access.organizationId, userId: req.user!.id, action: "PHARMACY_DISPENSING_CLASSIFICATION_REVIEWED", targetId: medicine._id, targetModel: "Medicine", category: "ADMIN", details: { revision: revision + 1, scheduleType, requiresScheduleC: nextScheduleC } });
       return updated;
     });
-    return reply.send(successResponse({ id: saved.id, dispensingRevision: saved.dispensingRevision, scheduleType: saved.scheduleType, dispensingReview: saved.dispensingReview }));
+    return reply.send(successResponse({ id: saved.id, dispensingRevision: saved.dispensingRevision, scheduleType: saved.scheduleType, requiresScheduleC: Boolean(saved.requiresScheduleC), dispensingReview: saved.dispensingReview }));
   } catch (error) { return failure(reply, error); }
 }

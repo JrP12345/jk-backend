@@ -100,7 +100,9 @@ it("rejects counter-availability access outside the tenant, without selling perm
 it("freezes issuer and product classification while held and restores normal reviewed settings after unused release", async () => {
   const f = await setup(), initial = (await PharmacyTaxProfile.findOne({ locationId: f.locationId }))!;
   const profile = { expectedRevision: initial.revision, registration: initial.registration, legalName: initial.legalName, address: initial.address,
-    stateCode: initial.stateCode, drugLicenceNumbers: [...initial.drugLicenceNumbers], authorisedSignatory: initial.authorisedSignatory,
+    stateCode: initial.stateCode, drugLicenceNumbers: [...initial.drugLicenceNumbers],
+    drugLicences: (initial.drugLicences || []).map(d => ({ formType: d.formType, number: d.number, validUntil: d.validUntil, stateCode: d.stateCode, status: d.status })),
+    authorisedSignatory: initial.authorisedSignatory,
     reviewReference: "Synthetic updated profile review", pricesIncludeTax: true, minimumHsnDigits: 4, electronicReportingRequired: false };
   const tax = { expectedRevision: 1, hsnCode: f.medicine.hsnCode, gstRate: f.medicine.gstRate, unitCode: "NOS", treatment: "taxable", reviewReference: "Synthetic product tax review" };
   const dispensing = { expectedRevision: 1, scheduleType: "general", reviewReference: "Synthetic classification review" };

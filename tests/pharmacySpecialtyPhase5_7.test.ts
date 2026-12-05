@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import mongoose from "mongoose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { app } from "../index.ts";
 import { CashierShift } from "../models/CashierShift.ts";
 import { Location } from "../models/Location.ts";
@@ -8,21 +8,30 @@ import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
+import { PharmacyExternalPrescription } from "../models/PharmacyExternalPrescription.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyProfessionalReview } from "../models/PharmacyProfessionalReview.ts";
 import { PharmacyScheduleXRecord } from "../models/PharmacyScheduleXRecord.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
+import { encryptField } from "../utilities/cryptoEnvelope.ts";
+import * as storage from "../utilities/r2.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
-import { prepareRestrictedSupply } from "../services/PharmacyRestrictedSupply.ts";
+import { prepareRestrictedSupply, recordRestrictedSupply } from "../services/PharmacyRestrictedSupply.ts";
 
 const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
 
 beforeAll(async () => {
   await app.ready();
   await Promise.all(Object.values(mongoose.models).map(m => m.init()));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 async function setupOrg() {
@@ -83,8 +92,12 @@ async function setupOrg() {
     drugLicenceNumbers: ["GJ-20F-100"],
     wholesaleDrugLicenceNumbers: ["GJ-20B-100", "GJ-20G-100"],
     drugLicences: [
-      { formType: "20F", number: "GJ-20F-100", validUntil: "2030-12-31" },
-      { formType: "20G", number: "GJ-20G-100", validUntil: "2030-12-31" },
+      { formType: "20", number: "GJ-20-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
+      { formType: "20B", number: "GJ-20B-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
+      { formType: "21B", number: "GJ-21B-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
+      { formType: "20F", number: "GJ-20F-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
+      { formType: "20G", number: "GJ-20G-100", validUntil: "2030-12-31", stateCode: "24", status: "active" },
     ],
     authorisedSignatory: "Specialty Signatory",
     reviewReference: "REV-SPEC-1",
@@ -94,6 +107,22 @@ async function setupOrg() {
     confirmedAt: new Date(),
     confirmedBy: user._id,
     revision: 1,
+  });
+
+  await PharmacyProfessionalReview.create({
+    organizationId,
+    locationId,
+    userId: user.id,
+    profession: "pharmacist",
+    registrationNumber: "GJ-SPEC-PH-1",
+    council: "Gujarat Pharmacy Council",
+    address: "100 MG Road, Ahmedabad",
+    reviewReference: "REV-SPEC-PH-1",
+    validUntil: new Date("2030-12-31"),
+    active: true,
+    revision: 1,
+    confirmedBy: user.id,
+    confirmedAt: new Date(),
   });
 
   return { organizationId, locationId, userId: user.id, token: session.accessToken };
@@ -246,28 +275,88 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
     });
     expect(ltcRes.statusCode).toBe(201);
 
+    vi.spyOn(storage.s3Client, "send").mockResolvedValue({} as never);
+    vi.stubEnv("R2_BUCKET_NAME", "test-only-fake-bucket");
+    vi.stubEnv("PHARMACY_CONTROLLED_WORKFLOWS_ENABLED", "true");
+    await Location.updateOne(
+      { _id: ctx.locationId },
+      {
+        $set: {
+          "pharmacyCapability.scheduleXEnabled": true,
+          "pharmacyCapability.controlledQualification": {
+            reviewReference: "QUAL-SPEC-1",
+            verifiedAt: new Date(),
+            verifiedBy: ctx.userId,
+          },
+        },
+      },
+    );
+
     const sxMed = await Medicine.create({
       locationId: ctx.locationId,
       name: `Ketamine 50mg ${uid()}`,
       genericName: "Ketamine",
       category: "injection",
       scheduleType: "schedule_x",
+      dispensingRevision: 1,
+      dispensingReview: { scheduleType: "schedule_x", confirmedAt: new Date(), confirmedBy: ctx.userId, reviewReference: "DISP-KT-1" },
       price: 120,
       stockQuantity: 10,
       unitDefinition: { version: 1, baseUnit: "ml", packUnit: "ampoule", unitsPerPack: 2 },
     });
 
-    await withTransaction(() =>
-      prepareRestrictedSupply(sxMed.id, ctx.locationId, 1, {
+    const extRx = await PharmacyExternalPrescription.create({
+      organizationId: ctx.organizationId,
+      locationId: ctx.locationId,
+      sourceKey: crypto.randomUUID(),
+      evidenceCiphertext: encryptField(JSON.stringify({
+        reference: "RX-SPEC-KT",
+        issuedOn: new Date().toISOString().slice(0, 10),
+        patientName: "Patient Patel",
+        patientAddress: "Navrangpura, Ahmedabad",
+        prescriberName: "Dr. Patel",
+        prescriberAddress: "Navrangpura Clinic, Ahmedabad",
+        prescriberRegistration: "MCI-4412",
+        prescriberCouncil: "Gujarat Medical Council",
+        prescriberReviewReference: "REV-RMP-KT",
+        sourceReference: "Retained signed Schedule X Rx",
+        products: [{ medicineId: sxMed.id, name: sxMed.name, baseUnit: "ml" }],
+        lines: [{ medicineId: sxMed.id, quantity: 4, supplied: 0, expectedUnitVersion: 1, expectedDispensingRevision: 1, instructions: "1 amp" }],
+      })),
+      reviewedBy: ctx.userId,
+      reviewedAt: new Date(),
+      validUntil: new Date("2030-12-31"),
+      revision: 0,
+      status: "approved",
+      supplies: [],
+    });
+    const up = await app.inject({
+      method: "POST",
+      remoteAddress: "127.11.0.1",
+      url: `/api/pharmacy/external-prescriptions/${extRx.id}/files`,
+      headers: { ...auth, "idempotency-key": `spec-kt-${uid()}` },
+      payload: {
+        locationId: ctx.locationId,
+        name: "ketamine-rx.pdf",
+        contentType: "application/pdf",
+        base64Data: Buffer.from("%PDF-1.4\nSigned Ketamine Rx\n%%EOF").toString("base64"),
+        confirmed: true,
+      },
+    });
+    expect(up.statusCode, up.body).toBe(201);
+
+    await withTransaction(async () => {
+      const prepared = await prepareRestrictedSupply(sxMed.id, ctx.locationId, 1, {
         organizationId: ctx.organizationId,
         invoiceId: new mongoose.Types.ObjectId(),
         dispensedBy: ctx.userId,
         vaultCustodyVerified: true,
+        externalPrescriptionId: extRx.id,
+        externalPrescriptionRevision: 0,
         prescriptionCopyRef: "RX-DUP-2026-55",
-        prescriberName: "Dr. Patel",
-        prescriberRegNo: "MCI-4412",
-      }),
-    );
+      });
+      await recordRestrictedSupply(prepared, [{ batchNumber: "SX-SPEC-1", expiryDate: new Date("2030-12-31"), quantity: 1 }]);
+    });
     expect(await PharmacyScheduleXRecord.countDocuments({ organizationId: ctx.organizationId, channel: "retail" })).toBe(1);
   });
 
@@ -383,16 +472,11 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
     expect(searchRes.json().data.items[0].scheduleType).toBe("schedule_x");
     expect(searchRes.json().data.items[0].specialtyProfile.withdrawalPeriodDays).toBe(7);
 
+    vi.spyOn(storage.s3Client, "send").mockResolvedValue({} as never);
+    vi.stubEnv("R2_BUCKET_NAME", "test-only-fake-bucket");
     const plainLine = [{ lineId: "line_e2e_1", medicineId: sxMed.id, quantity: 1, expectedUnitVersion: 1, discountPaise: 0 }];
-    const blockedRetailQuote = await app.inject({
-      method: "POST",
-      url: "/api/pharmacy/sales/quote",
-      headers: auth,
-      payload: { locationId: ctx.locationId, invoiceDiscountPaise: 0, roundOffPaise: 0, lines: plainLine },
-    });
-    expect(blockedRetailQuote.statusCode).toBe(409);
-
-    const retailQuote = await app.inject({
+    // Walk-in POS counter ALWAYS rejects Schedule X (no client vaultCustodyVerified bypass)
+    const blockedWalkInQuote = await app.inject({
       method: "POST",
       url: "/api/pharmacy/sales/quote",
       headers: auth,
@@ -400,38 +484,130 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
         locationId: ctx.locationId,
         invoiceDiscountPaise: 0,
         roundOffPaise: 0,
-        scheduleXControl: { vaultCustodyVerified: false },
+        scheduleXControl: { vaultCustodyVerified: true, prescriptionCopyRef: "RX-BYPASS-TRY" },
         lines: plainLine,
       },
     });
-    expect(retailQuote.statusCode, retailQuote.body).toBe(200);
-    const quoteData = retailQuote.json().data;
-    const retailIssue = await app.inject({
+    expect(blockedWalkInQuote.statusCode).toBe(409);
+
+    // Qualified external Rx flow still fails closed when env/branch gate is disabled
+    const extRxCreate = await app.inject({
       method: "POST",
-      url: "/api/pharmacy/sales",
-      headers: { ...auth, "idempotency-key": `sx_ret_${uid()}` },
+      url: "/api/pharmacy/external-prescriptions",
+      headers: { ...auth, "idempotency-key": `spec_ext_${uid()}` },
       payload: {
-        ...quoteData.issueInput,
-        scheduleXControl: {
-          vaultCustodyVerified: true,
-          prescriptionCopyRef: "RX-DUP-E2E-99",
-          prescriberName: "Dr. Menon",
-          prescriberRegNo: "KMC-9981",
-        },
-        payment: {
-          locationId: ctx.locationId,
-          expectedPaymentRevision: 0,
-          expectedBalancePaise: quoteData.calculation.totals.payablePaise,
-          manualConfirmed: true,
-          cashTenderedPaise: quoteData.calculation.totals.payablePaise,
-          entries: [{ componentId: `pay_${uid()}`, amountPaise: quoteData.calculation.totals.payablePaise, paymentMethod: "cash" }],
-        },
+        locationId: ctx.locationId,
+        reference: `RX-SPEC-${uid()}`,
+        issuedOn: new Date().toISOString().slice(0, 10),
+        validUntil: "2030-12-31",
+        patientName: "Patient Menon",
+        patientAddress: "14 Navrangpura, Ahmedabad",
+        patientPhone: "9876543210",
+        prescriberName: "Dr. Menon",
+        prescriberAddress: "Menon Clinic, Ahmedabad",
+        prescriberRegistration: "KMC-9981",
+        prescriberCouncil: "Gujarat Medical Council",
+        prescriberReviewReference: "REV-MENON-1",
+        sourceReference: "Retained signed Schedule X duplicate",
+        reviewConfirmed: true,
+        lines: [{ medicineId: sxMed.id, quantity: 2, expectedUnitVersion: 1, expectedDispensingRevision: 1, instructions: "1 ml slow IV" }],
       },
     });
-    expect(retailIssue.statusCode, retailIssue.body).toBe(201);
+    expect(extRxCreate.statusCode, extRxCreate.body).toBe(409);
+
+    // Qualify server gate + branch scheduleXEnabled -> create Rx, require retained copy before dispensing
+    vi.stubEnv("PHARMACY_CONTROLLED_WORKFLOWS_ENABLED", "true");
+    await Location.updateOne(
+      { _id: ctx.locationId },
+      {
+        $set: {
+          "pharmacyCapability.scheduleXEnabled": true,
+          "pharmacyCapability.controlledQualification": {
+            reviewReference: "QUAL-SPEC-E2E",
+            verifiedAt: new Date(),
+            verifiedBy: ctx.userId,
+          },
+        },
+      },
+    );
+    const qualifiedRxRes = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/external-prescriptions",
+      headers: { ...auth, "idempotency-key": `spec_ext_q_${uid()}` },
+      payload: {
+        locationId: ctx.locationId,
+        reference: `RX-SPEC-${uid()}`,
+        issuedOn: new Date().toISOString().slice(0, 10),
+        validUntil: "2030-12-31",
+        patientName: "Patient Menon",
+        patientAddress: "14 Navrangpura, Ahmedabad",
+        patientPhone: "9876543210",
+        prescriberName: "Dr. Menon",
+        prescriberAddress: "Menon Clinic, Ahmedabad",
+        prescriberRegistration: "KMC-9981",
+        prescriberCouncil: "Gujarat Medical Council",
+        prescriberReviewReference: "REV-MENON-1",
+        sourceReference: "Retained signed Schedule X duplicate",
+        reviewConfirmed: true,
+        lines: [{ medicineId: sxMed.id, quantity: 2, expectedUnitVersion: 1, expectedDispensingRevision: 1, instructions: "1 ml slow IV" }],
+      },
+    });
+    expect(qualifiedRxRes.statusCode, qualifiedRxRes.body).toBe(201);
+    const extRx = qualifiedRxRes.json().data;
+
+    // Without an uploaded retained copy, quoting & supply must fail closed
+    const noFileQuote = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/external-prescriptions/quote",
+      headers: auth,
+      payload: {
+        locationId: ctx.locationId,
+        externalPrescription: { id: extRx.id, revision: extRx.revision },
+        lines: [{ lineId: "ext_sx_1", medicineId: sxMed.id, quantity: 1, expectedUnitVersion: 1 }],
+      },
+    });
+    expect(noFileQuote.statusCode, noFileQuote.body).toBe(409);
+
+    const fileUp = await app.inject({
+      method: "POST",
+      remoteAddress: "127.11.0.2",
+      url: `/api/pharmacy/external-prescriptions/${extRx.id}/files`,
+      headers: { ...auth, "idempotency-key": `spec_file_${uid()}` },
+      payload: {
+        locationId: ctx.locationId,
+        name: "menon-schx.pdf",
+        contentType: "application/pdf",
+        base64Data: Buffer.from("%PDF-1.4\nSigned Menon SchX\n%%EOF").toString("base64"),
+        confirmed: true,
+      },
+    });
+    expect(fileUp.statusCode, fileUp.body).toBe(201);
+
+    const extQuote = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/external-prescriptions/quote",
+      headers: auth,
+      payload: {
+        locationId: ctx.locationId,
+        externalPrescription: { id: extRx.id, revision: extRx.revision },
+        lines: [{ lineId: "ext_sx_1", medicineId: sxMed.id, quantity: 1, expectedUnitVersion: 1 }],
+      },
+    });
+    expect(extQuote.statusCode, extQuote.body).toBe(200);
+    const extIssueInput = extQuote.json().data.issueInput;
+
+    const extSupply = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/external-prescriptions/supply",
+      headers: { ...auth, "idempotency-key": `sx_ret_${uid()}` },
+      payload: { ...extIssueInput, scheduleXControl: { vaultCustodyVerified: true, prescriptionCopyRef: "RX-DUP-E2E-99" } },
+    });
+    expect(extSupply.statusCode, extSupply.body).toBe(201);
     expect(drawer._id).toBeDefined();
     expect(await PharmacyScheduleXRecord.countDocuments({ organizationId: ctx.organizationId, channel: "retail" })).toBe(1);
 
+    // Wholesale Schedule X: disable controlled gate -> fail closed without deducting stock
+    vi.stubEnv("PHARMACY_CONTROLLED_WORKFLOWS_ENABLED", "false");
     const buyer = await PharmacyParty.create({
       organizationId: ctx.organizationId,
       locationIds: [ctx.locationId],
@@ -443,7 +619,7 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
       stateCode: "24",
       gstRegistration: "registered",
       gstin: "24AABCS1111F1Z5",
-      licence: { number: "GJ-20G-BUY-1", formType: "20_21", validUntil: "2030-12-31" },
+      licence: { number: "GJ-20G-BUY-1", formType: "20F", validUntil: "2030-12-31", stateCode: "24", status: "active" },
       revision: 0,
       createdBy: ctx.userId,
       updatedBy: ctx.userId,
@@ -457,46 +633,7 @@ describe("Phase 5 & 7 Specialty Pharmacy Workflows", () => {
       payload: { locationId: ctx.locationId, customerId: buyer.id, invoiceDiscountPaise: 0, roundOffPaise: 0, lines: whlLines },
     });
     expect(blockedWhl.statusCode).toBe(409);
-
-    const whlQuote = await app.inject({
-      method: "POST",
-      url: "/api/pharmacy/wholesale/quote",
-      headers: auth,
-      payload: {
-        locationId: ctx.locationId,
-        customerId: buyer.id,
-        invoiceDiscountPaise: 0,
-        roundOffPaise: 0,
-        scheduleXControl: { vaultCustodyVerified: false },
-        lines: whlLines,
-      },
-    });
-    expect(whlQuote.statusCode, whlQuote.body).toBe(200);
-    const whlData = whlQuote.json().data;
-    const whlIssue = await app.inject({
-      method: "POST",
-      url: "/api/pharmacy/wholesale/invoices",
-      headers: { ...auth, "idempotency-key": `sx_whl_${uid()}` },
-      payload: {
-        locationId: ctx.locationId,
-        customerId: buyer.id,
-        expectedCustomerRevision: buyer.revision,
-        expectedProfileRevision: whlData.seller.revision,
-        expectedInventoryMode: "tracked",
-        expectedTotalPaise: whlData.calculation.totals.payablePaise,
-        expectedQuoteHash: whlData.quoteHash,
-        invoiceDiscountPaise: 0,
-        roundOffPaise: 0,
-        scheduleXControl: { vaultCustodyVerified: true, signedIndentRef: "INDENT-SX-2026-88", buyerLicenceNumber: "GJ-20G-BUY-1" },
-        lines: whlLines.map((l, i) => ({
-          ...l,
-          expectedStockRevision: 1,
-          expectedLineTotalPaise: whlData.calculation.lines[i].grossAmountPaise,
-        })),
-      },
-    });
-    expect(whlIssue.statusCode, whlIssue.body).toBe(409);
-    expect(whlIssue.body).toContain("wholesale supply is disabled pending regulatory validation");
+    expect(blockedWhl.body).toContain("disabled pending statutory");
     expect(await PharmacyScheduleXRecord.countDocuments({ organizationId: ctx.organizationId, channel: "wholesale" })).toBe(0);
     expect((await MedicineBatch.findById(sxBatch._id))?.quantity).toBe(9);
   });

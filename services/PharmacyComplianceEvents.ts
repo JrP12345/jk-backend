@@ -7,10 +7,16 @@ eventBus.subscribe("pharmacy.einvoice.generate", async (event: DomainEventPayloa
   if (!meta?.organizationId || !meta?.locationId || !meta?.targetId || !meta?.targetKind) {
     return;
   }
+  const targetKind =
+    meta.targetKind === "credit_note"
+      ? "credit_note"
+      : meta.targetKind === "financial_note"
+        ? "financial_note"
+        : "invoice";
   await processQueuedEinvoiceJob({
     organizationId: String(meta.organizationId),
     locationId: String(meta.locationId),
-    targetKind: meta.targetKind === "credit_note" ? "credit_note" : "invoice",
+    targetKind,
     targetId: String(meta.targetId),
     actorId: meta.actorId ? String(meta.actorId) : undefined,
     requestKey: String(meta.requestKey || event.eventId || "einvoice-job"),

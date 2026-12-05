@@ -10,8 +10,15 @@ export async function pharmacyTaxFixture(locationId: string, medicineIds: string
   if (!location) throw new Error("Synthetic tax fixture location missing");
   await Organization.updateOne({ _id: location.organizationId }, { $set: { countryCode: "IN", currency: "INR" } });
   if (!await PharmacyTaxProfile.exists({ locationId })) await PharmacyTaxProfile.create({ organizationId: location.organizationId, locationId, revision: 1,
-    registration: "unregistered", legalName: "Synthetic pharmacy issuer", address: "Synthetic branch address, Pune", stateCode: "27",
-    drugLicenceNumbers: ["SYNTHETIC-TEST-LICENCE"], authorisedSignatory: "Synthetic signatory", reviewReference: "Synthetic test review - not professional approval",
+    registration: "unregistered", dispensaryMode: "licensed_pharmacy", legalName: "Synthetic pharmacy issuer", address: "Synthetic branch address, Pune", stateCode: "27",
+    drugLicenceNumbers: ["SYN-20-100", "SYN-21-100", "SYN-20B-100", "SYN-21B-100"],
+    drugLicences: [
+      { formType: "20", number: "SYN-20-100", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+      { formType: "21", number: "SYN-21-100", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+      { formType: "20B", number: "SYN-20B-100", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+      { formType: "21B", number: "SYN-21B-100", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+    ],
+    authorisedSignatory: "Synthetic signatory", reviewReference: "Synthetic test review - not professional approval",
     pricesIncludeTax: true, minimumHsnDigits: 4, electronicReportingRequired: false, confirmedBy: actorId, confirmedAt: new Date() });
   for (const id of medicineIds) {
     const medicine = await Medicine.findById(id);

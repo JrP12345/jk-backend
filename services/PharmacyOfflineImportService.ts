@@ -13,7 +13,7 @@ import { PharmacyOfflineSnapshotPage } from "../models/PharmacyOfflineSnapshotPa
 import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { AuditLog } from "../models/AuditLog.ts";
-import { buildOfflinePharmacyDocument, offlineEvidenceCanonical, type OfflineDocumentProduct, type OfflineDocumentLot, type OfflineIssuedReceipt } from "../utilities/pharmacyOfflineDocument.ts";
+import { offlineEvidenceCanonical, type OfflineDocumentProduct, type OfflineDocumentLot, type OfflineIssuedReceipt } from "../utilities/pharmacyOfflineDocument.ts";
 import { offlineDocumentPolicy } from "../utilities/pharmacyOfflinePolicy.ts";
 import { validPharmacyInvoiceNumber } from "../utilities/pharmacyInvoiceNumberFormat.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
@@ -27,6 +27,10 @@ import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { verifyOfflineDeviceMessage, requireOfflineImportIndexes } from "./PharmacyOfflineGrantService.ts";
 import { object } from "../schemas/pharmacyPurchases.ts";
 import { CommandError } from "./CommandReceiptService.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
+import { Organization } from "../models/Organization.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
 const hash = (value: unknown) => crypto.createHash("sha256").update(offlineEvidenceCanonical(value)).digest("hex");
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{24}$/.test(value);
@@ -126,7 +130,7 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
         if (!product) return conflict("An offline product was not assigned to this device");
         return { lineId: line.lineId, product, allocations, discountPaise: line.discountPaise };
       });
-      let document: ReturnType<typeof buildOfflinePharmacyDocument>;
+      let document: ReturnType<NonNullable<typeof rebuild>>;
       try { document = rebuild!({ actorId: owner.actorId, issuedAt: receipt.invoice.issuedAt, financialYear: grant.lease.financialYear, issuer: prepared.issuer, issuerRevision: prepared.issuerRevision,
         issuerReviewReference: prepared.issuerReviewReference, lines: sourceLines, invoiceDiscountPaise: receipt.invoice.calculation?.totals.invoiceDiscountPaise, roundOffPaise: receipt.invoice.calculation?.totals.roundOffPaise }); }
       catch { return conflict("Captured offline amounts or tax do not match the originally prepared supply"); }
@@ -140,11 +144,30 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
       if (hash(expectedRequest) !== receipt.requestDigest) return conflict("Original offline Save intent does not match its receipt");
       return withVerifiedOfflineOwnership({ ...owner, authorityId: receipt.authorityId, drawerId: grant.drawer.id }, async () => {
         await pinPharmacyContinuityLocation(locationId, session);
+        const [taxProfile, org, tz] = await Promise.all([
+          PharmacyTaxProfile.findOne({ organizationId: owner.organizationId, locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").session(session).lean(),
+          Organization.findById(owner.organizationId).select("workspaceProfile").session(session).lean(),
+          getLocationTimezone(locationId),
+        ]);
+        const issuedDateKey = locationDateKey(issuedAt, tz);
         const medicines = await Medicine.find({ _id: { $in: receipt.lines.map(line => line.medicineId) }, locationId, deletedAt: null });
         const batches = await MedicineBatch.find({ _id: { $in: receipt.stock.map(row => row.lotId) }, organizationId: owner.organizationId, locationId });
         const byMedicine = new Map(medicines.map(medicine => [String(medicine._id), medicine])), byBatch = new Map(batches.map(batch => [String(batch._id), batch]));
         for (const line of receipt.lines) {
           const medicine = byMedicine.get(line.medicineId), productState = receipt.products.find(row => row.medicineId === line.medicineId)!;
+          if (medicine && medicine.scheduleType !== "general") {
+            return conflict("Restricted or controlled medicines cannot be imported via offline bills.");
+          }
+          if (medicine) {
+            validateSellerLicences(taxProfile, issuedDateKey, {
+              channel: "offline",
+              scheduleType: medicine.scheduleType,
+              requiresScheduleC: Boolean((medicine as any).requiresScheduleC),
+              workspaceProfile: org?.workspaceProfile,
+              locationId,
+              stateCode: taxProfile?.stateCode,
+            });
+          }
           if (medicine && saleBlocked(medicine, issuedAt)) return conflict("The original offline bill was issued during a product sale hold. Retain its invoice, payment and stock evidence for review.");
           const quantity = line.allocations.reduce((sum, allocation) => sum + BigInt(allocation.quantity), 0n);
           if (!medicine || medicine.stockQuantity !== productState.before || medicine.stockRevision !== productState.revision - 1 || BigInt(productState.before) - quantity !== BigInt(productState.after)) return conflict("Offline product checkpoint differs from the owned server stock");
@@ -167,7 +190,8 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
         const invoiceId = new mongoose.Types.ObjectId(), dispenseId = new mongoose.Types.ObjectId(), totals = document.calculation.totals;
         const lines = sourceLines.map((line, index) => ({ _id: new mongoose.Types.ObjectId(), calculationLineId: line.lineId, medicineId: line.product.id, description: line.product.name,
           unitSnapshot: line.product.unitDefinition, quantity: document.items[index].quantity, amount: document.items[index].amount, lineAmount: document.items[index].grossAmountPaise / 100,
-          baseAmountPaise: document.items[index].baseAmountPaise, cgstPaise: document.items[index].cgstPaise, sgstPaise: document.items[index].sgstPaise, grossAmountPaise: document.items[index].grossAmountPaise,
+          baseAmountPaise: document.items[index].baseAmountPaise, cgstPaise: document.items[index].cgstPaise, sgstPaise: document.items[index].sgstPaise,
+          utgstPaise: (document.items[index] as any).utgstPaise ?? 0, igstPaise: (document.items[index] as any).igstPaise ?? 0, grossAmountPaise: document.items[index].grossAmountPaise,
           hsnSacCode: line.product.hsnSacCode, unitCode: line.product.unitCode, gstRate: line.product.gstRateBps / 100, taxTreatment: line.product.taxTreatment,
           taxReviewReference: captured.get(`product:${line.product.id}`)!.taxReviewReference, prescriptions: [],
           batches: line.allocations.map(lot => ({ batchId: lot.id, batchNumber: lot.batchNumber, quantity: lot.quantity })),
@@ -175,9 +199,9 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
             expiryPrecision: lot.expiryPrecision === "date" ? "day" : "month", quantity: lot.quantity, unitPrice: lot.sellingPricePaise / 100, mrpPaise: lot.mrpPaise, hsnCode: captured.get(`lot:${lot.id}`)!.hsnCode, gstRate: captured.get(`lot:${lot.id}`)!.gstRateBps / 100 })) }));
         const invoice = await createWithSession<InstanceType<typeof Invoice>>(Invoice, { ...document, ...numbering, invoiceNumber, _id: invoiceId, organizationId: owner.organizationId, locationId,
           createdAt: issuedAt, issuedAt, creditAtIssuePaise: 0, status: "unpaid", amountPaid: 0, balanceDue: totals.payablePaise / 100, taxableAmount: totals.baseAmountPaise / 100,
-          igstTotal: 0, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100, invoiceType: "B2C", supplierGstin: prepared.issuer.gstin,
+          utgstTotal: (document as any).utgstTotal ?? 0, igstTotal: (document as any).igstTotal ?? 0, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100, invoiceType: "B2C", supplierGstin: prepared.issuer.gstin,
           placeOfSupply: prepared.issuer.stateCode, isInterstate: false, items: lines.map(line => ({ ...line, pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, totalItemAmount: line.lineAmount,
-            cgstAmount: Number(line.cgstPaise) / 100, sgstAmount: Number(line.sgstPaise) / 100 })) }, session);
+            cgstAmount: Number(line.cgstPaise) / 100, sgstAmount: Number(line.sgstPaise) / 100, utgstAmount: Number(line.utgstPaise) / 100, igstAmount: Number(line.igstPaise) / 100 })) }, session);
         await createWithSession(PharmacyDispense, { _id: dispenseId, kind: "pharmacy", inventoryMode: "tracked", organizationId: owner.organizationId, locationId, actorId: owner.actorId, invoiceId,
           operationKey: receipt.commandId, prescriptionIds: [], lines }, session);
         const collection = await recordPharmacyCollection(owner, String(invoiceId), { locationId, expectedPaymentRevision: 0, expectedBalancePaise: totals.payablePaise, manualConfirmed: true,

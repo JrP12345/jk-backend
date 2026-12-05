@@ -33,11 +33,12 @@ export function partyInput(raw: unknown, editing: boolean) {
     if (body.customerType !== "retail" && !body.kinds.includes("customer")) return invalid("Business customer type requires the customer role");
     customerType = body.customerType;
   }
-  if (!["registered", "unregistered"].includes(body.gstRegistration)) return invalid("Select the actual GST registration status");
-  const gstin = body.gstRegistration === "registered" ? text(body.gstin, "GSTIN", 15, 15).toUpperCase() : undefined;
-  if (gstin && !/^(0[1-9]|[12][0-9]|3[0-8])[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin) || !gstin && body.gstin) return invalid("GSTIN does not match the registration selection");
+  if (!["registered", "composition", "unregistered"].includes(body.gstRegistration)) return invalid("Select the actual GST registration status");
+  const gstin = ["registered", "composition"].includes(body.gstRegistration) ? text(body.gstin, "GSTIN", 15, 15).toUpperCase() : undefined;
+  if (gstin && !/^(0[1-9]|[12][0-9]|3[0-8]|97)[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin) || !gstin && body.gstin) return invalid("GSTIN does not match the registration selection");
   const rawStateCode = typeof body.stateCode === "string" && body.stateCode.trim() ? text(body.stateCode, "state code", 2, 2) : undefined;
-  if (rawStateCode && !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(rawStateCode)) return invalid("State code must be a valid 2-digit Indian GST state code (01–38)");
+  if (rawStateCode && rawStateCode === "25") return invalid("State code 25 merged into 26 (Dadra & Nagar Haveli and Daman & Diu); select state code 26");
+  if (rawStateCode && !/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(rawStateCode)) return invalid("State code must be a valid 2-digit Indian GST state/territory code (01–38 or 97)");
   if (gstin && rawStateCode && gstin.slice(0, 2) !== rawStateCode) return invalid("GSTIN state prefix must match the party state code");
   const stateCode = rawStateCode ?? (gstin ? gstin.slice(0, 2) : undefined);
   const city = typeof body.city === "string" && body.city.trim() ? text(body.city, "city", 2, 100) : undefined;
@@ -48,22 +49,65 @@ export function partyInput(raw: unknown, editing: boolean) {
   const shippingPincode = typeof body.shippingPincode === "string" && body.shippingPincode.trim() ? text(body.shippingPincode, "shipping PIN code", 6, 6) : undefined;
   if (shippingPincode && !/^[1-9][0-9]{5}$/.test(shippingPincode)) return invalid("Shipping PIN code must be a valid 6-digit Indian postal code");
   const shippingStateCode = typeof body.shippingStateCode === "string" && body.shippingStateCode.trim() ? text(body.shippingStateCode, "shipping state code", 2, 2) : undefined;
-  if (shippingStateCode && !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(shippingStateCode)) return invalid("Shipping state code must be a valid 2-digit Indian GST state code (01–38)");
+  if (shippingStateCode && shippingStateCode === "25") return invalid("Shipping state code 25 merged into 26 (DNH & DD); select state code 26");
+  if (shippingStateCode && !/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(shippingStateCode)) return invalid("Shipping state code must be a valid 2-digit Indian GST state/territory code (01–38 or 97)");
   let licence;
   if (body.licence !== undefined) {
-    const value = object(body.licence, ["number", "validUntil", "formType"]);
+    const value = object(body.licence, [
+      "number",
+      "validUntil",
+      "formType",
+      "stateCode",
+      "retentionPaidAt",
+      "retentionReceiptRef",
+      "nextRetentionDue",
+      "continuationKind",
+      "continuationRef",
+      "continuationSubmittedOn",
+      "status",
+    ]);
     if (value.formType !== undefined && (typeof value.formType !== "string" || !(DRUG_LICENCE_FORM_TYPES as readonly string[]).includes(value.formType))) return invalid("Invalid drug licence form type");
+    const licenceStateCode = typeof value.stateCode === "string" && value.stateCode.trim() ? text(value.stateCode, "licence state code", 2, 2).toUpperCase() : undefined;
+    if (licenceStateCode && licenceStateCode === "25") return invalid("Licence state code 25 merged into 26 (DNH & DD); select state code 26");
+    if (licenceStateCode && !/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(licenceStateCode)) return invalid("Licence state code must be a valid 2-digit Indian GST state/territory code (01–38 or 97)");
+    if (value.continuationKind !== undefined && !["retention_pending", "renewal_pending"].includes(value.continuationKind)) return invalid("Invalid licence continuation kind");
+    if (value.status !== undefined && !["active", "suspended", "cancelled"].includes(value.status)) return invalid("Invalid licence status");
     licence = {
       number: text(value.number, "drug licence", 3, 80),
-      ...(value.validUntil !== undefined ? { validUntil: calendarDate(value.validUntil) } : {}),
+      ...(value.validUntil !== undefined && String(value.validUntil).trim() ? { validUntil: calendarDate(value.validUntil) } : {}),
       ...(value.formType !== undefined ? { formType: value.formType } : {}),
+      ...(licenceStateCode ? { stateCode: licenceStateCode } : {}),
+      ...(value.retentionPaidAt !== undefined && String(value.retentionPaidAt).trim() ? { retentionPaidAt: calendarDate(value.retentionPaidAt) } : {}),
+      ...(value.retentionReceiptRef !== undefined && String(value.retentionReceiptRef).trim() ? { retentionReceiptRef: text(value.retentionReceiptRef, "retention receipt reference", 3, 80) } : {}),
+      ...(value.nextRetentionDue !== undefined && String(value.nextRetentionDue).trim() ? { nextRetentionDue: calendarDate(value.nextRetentionDue) } : {}),
+      ...(value.continuationKind !== undefined ? { continuationKind: value.continuationKind } : {}),
+      ...(value.continuationRef !== undefined && String(value.continuationRef).trim() ? { continuationRef: text(value.continuationRef, "continuation reference", 3, 80) } : {}),
+      ...(value.continuationSubmittedOn !== undefined && String(value.continuationSubmittedOn).trim() ? { continuationSubmittedOn: calendarDate(value.continuationSubmittedOn) } : {}),
+      ...(value.status !== undefined ? { status: value.status } : {}),
     };
   }
   if (body.kinds.includes("supplier") && !licence) return invalid("Record the actual supplier licence number");
   if (customerType && customerType !== "retail") {
     if (!licence) return invalid("Record the buyer drug licence or institutional registration number");
-    if ((customerType === "distributor" || customerType === "stockist") && licence.formType && licence.formType !== "20B_21B") return invalid("Distributors and stockists require Form 20B / 21B wholesale licence");
-    if (customerType === "chemist" && licence.formType && !["20_21", "20B_21B"].includes(licence.formType)) return invalid("Retail chemists require Form 20 / 21 or Form 20B / 21B drug licence");
+    if (!licence.formType || licence.formType === "other" || licence.formType === "20A" || licence.formType === "21A") {
+      return invalid("Select an eligible B2B buyer drug licence form (20, 21, 20_21, 20B, 21B, 20B_21B, 20F, 20G, institutional, or NDPS)");
+    }
+    if ((customerType === "distributor" || customerType === "stockist") && !["20B", "21B", "20B_21B", "20G", "ndps_dealer"].includes(licence.formType)) {
+      return invalid("Distributors and stockists require Form 20B / 21B, 20G, or NDPS dealer licence");
+    }
+    if (customerType === "chemist" && !["20", "21", "20_21", "20B", "21B", "20B_21B", "20F", "20G", "ndps_chemist", "ndps_dealer"].includes(licence.formType)) {
+      return invalid("Retail chemists require Form 20 / 21, 20B / 21B, 20F / 20G, or NDPS chemist licence");
+    }
+    if (customerType === "institution" && !["institutional", "20", "21", "20_21", "20B", "21B", "20B_21B", "20F", "ndps_rmi"].includes(licence.formType)) {
+      return invalid("Institutions require an institutional permit, Form 20/21/20B/21B/20F, or NDPS RMI licence");
+    }
+    if (!licence.validUntil && !(licence.retentionPaidAt && licence.retentionReceiptRef && licence.nextRetentionDue)) {
+      return invalid("B2B buyer drug licence requires a validity date or Rule 63 retention due date");
+    }
+    const buyerPremisesState = shippingStateCode || stateCode;
+    if (buyerPremisesState && (!licence.stateCode || licence.stateCode !== buyerPremisesState)) {
+      return invalid(`Buyer drug licence premises state must match delivery/billing state (${buyerPremisesState})`);
+    }
   }
   let creditPolicy: { limitPaise?: number; termsDays?: number; blockOverdue: boolean } | null | undefined;
   if (body.memberDiscountBps !== undefined && !body.kinds.includes("customer")) return invalid("Member pricing applies only to customers");
@@ -91,7 +135,7 @@ export function partyInput(raw: unknown, editing: boolean) {
     ...(city ? { city } : {}), ...(pincode ? { pincode } : {}),
     ...(stateCode ? { stateCode } : {}), ...(shippingAddress ? { shippingAddress } : {}), ...(shippingCity ? { shippingCity } : {}), ...(shippingPincode ? { shippingPincode } : {}), ...(shippingStateCode ? { shippingStateCode } : {}),
     phone, email,
-    gstRegistration: body.gstRegistration as "registered" | "unregistered", ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), ...(creditPolicy !== undefined ? { creditPolicy } : {}), ...(memberDiscountBps !== undefined ? { memberDiscountBps } : {}), archived: body.archived ?? false,
+    gstRegistration: body.gstRegistration as "registered" | "composition" | "unregistered", ...(gstin ? { gstin } : {}), ...(licence ? { licence } : {}), ...(creditPolicy !== undefined ? { creditPolicy } : {}), ...(memberDiscountBps !== undefined ? { memberDiscountBps } : {}), archived: body.archived ?? false,
     ...(editing ? { expectedRevision: whole(body.expectedRevision, "party revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };
 }
 export function purchaseLineInput(rawLine: unknown) {
@@ -128,7 +172,8 @@ export function draftInput(raw: unknown, editing: boolean) {
 export function purchasePostingInput(raw: unknown) {
   const body = object(raw, ["locationId", "expectedRevision", "expectedSupplierRevision", "supplierStateCode", "taxMode", "costTreatment", "roundOffPaise", "reviewReference", "organizationId", "organization_id"]);
   const supplierStateCode = text(body.supplierStateCode, "supplier state", 2, 2);
-  if (!/^(0[1-9]|[12][0-9]|3[0-8])$/.test(supplierStateCode) || !["sgst", "utgst", "igst"].includes(body.taxMode) || !["include_tax", "exclude_tax"].includes(body.costTreatment) ||
+  if (supplierStateCode === "25") return invalid("Supplier state code 25 merged into 26 (DNH & DD); select state code 26");
+  if (!/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(supplierStateCode) || !["sgst", "utgst", "igst"].includes(body.taxMode) || !["include_tax", "exclude_tax"].includes(body.costTreatment) ||
       !Number.isSafeInteger(body.roundOffPaise) || Math.abs(body.roundOffPaise) > 99) return invalid("Select reviewed supply state, tax mode, cost treatment and bounded explicit round-off");
   return { locationId: identifier(body.locationId), expectedRevision: whole(body.expectedRevision, "purchase revision", Number.MAX_SAFE_INTEGER - 1),
     expectedSupplierRevision: whole(body.expectedSupplierRevision, "supplier revision", Number.MAX_SAFE_INTEGER - 1), supplierStateCode,

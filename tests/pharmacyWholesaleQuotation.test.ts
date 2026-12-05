@@ -58,6 +58,12 @@ async function setupWholesaleFixture(sellerStateCode = "24", sellerGstin = "24AA
     gstin: sellerGstin,
     drugLicenceNumbers: ["GJ-20-100"],
     wholesaleDrugLicenceNumbers: ["GJ-20B-200", "GJ-21B-201"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-100", validUntil: "2099-12-31", stateCode: sellerStateCode, status: "active" },
+      { formType: "21", number: "GJ-21-101", validUntil: "2099-12-31", stateCode: sellerStateCode, status: "active" },
+      { formType: "20B", number: "GJ-20B-200", validUntil: "2099-12-31", stateCode: sellerStateCode, status: "active" },
+      { formType: "21B", number: "GJ-21B-201", validUntil: "2099-12-31", stateCode: sellerStateCode, status: "active" },
+    ],
     authorisedSignatory: "Jay Prajapati",
     reviewReference: "REV-WHL-1",
     pricesIncludeTax: false,
@@ -209,7 +215,7 @@ async function setupWholesaleFixture(sellerStateCode = "24", sellerGstin = "24AA
     organizationId, locationIds: [locationId], name: "Ahmedabad Chemist", normalizedName: "ahmedabad chemist",
     kinds: ["customer"], customerType: "chemist", address: "CG Road, Ahmedabad", stateCode: "24",
     gstRegistration: "registered", gstin: "24AABCA1111F1Z5",
-    licence: { number: "GJ-20-500", validUntil: "2099-12-31", formType: "20_21" },
+    licence: { number: "GJ-20-500", validUntil: "2099-12-31", formType: "20_21", stateCode: "24" },
     revision: 0, createdBy: owner.user.id, updatedBy: owner.user.id,
   });
 
@@ -218,7 +224,7 @@ async function setupWholesaleFixture(sellerStateCode = "24", sellerGstin = "24AA
     kinds: ["customer"], customerType: "distributor", address: "Andheri East, Mumbai", stateCode: "27",
     shippingAddress: "Gujarat Depot, Surat", shippingStateCode: "24",
     gstRegistration: "registered", gstin: "27AABCM2222F1Z5",
-    licence: { number: "MH-20B-600", validUntil: "2099-12-31", formType: "20B_21B" },
+    licence: { number: "MH-20B-600", validUntil: "2099-12-31", formType: "20B_21B", stateCode: "24" },
     revision: 0, createdBy: owner.user.id, updatedBy: owner.user.id,
   });
 
@@ -351,15 +357,46 @@ describe("Pharmacy outbound B2B / wholesale pricing and GST quotation", () => {
     // 10 * 510 = 5100 paise -> 5% GST = 255 -> 127 CGST + 128 SGST
     expect(shipIntra.json().data.calculation.totals).toMatchObject({ cgstPaise: 127, sgstPaise: 128, igstPaise: 0, payablePaise: 5355 });
 
-    // Overriding shippingStateCode to "27" (Maharashtra) -> inter_state IGST!
-    // Plus invoiceDiscountPaise = 100 paise -> taxable = 5000 -> 5% IGST = 250 -> total = 5250
-    const shipInter = await app.inject({
+    // Overriding shippingStateCode to "27" (Maharashtra) for a buyer whose drug licence is in Gujarat ("24") is rejected (409)
+    const unlicensedShipOverride = await app.inject({
       method: "POST",
       url: "/api/pharmacy/wholesale/quote",
       headers: f.owner.headers,
       payload: {
         locationId: f.locationId,
         customerId: f.interDistributor.id,
+        shippingStateCode: "27",
+        invoiceDiscountPaise: 100,
+        lines: [{ lineId: "line_pos_blocked", medicineId: f.medC.id, expectedUnitVersion: 1, quantity: 10, priceBasis: "ptr" }],
+      },
+    });
+    expect(unlicensedShipOverride.statusCode, unlicensedShipOverride.body).toBe(409);
+
+    // Inter-state IGST supply to a buyer licensed in Maharashtra ("27") -> IGST!
+    // Plus invoiceDiscountPaise = 100 paise -> taxable = 5000 -> 5% IGST = 250 -> total = 5250
+    const mhLicensedDistributor = await PharmacyParty.create({
+      organizationId: f.organizationId,
+      locationIds: [f.locationId],
+      name: "Pune Licensed Wholesaler",
+      normalizedName: "pune licensed wholesaler",
+      kinds: ["customer"],
+      customerType: "distributor",
+      address: "Shivajinagar, Pune",
+      stateCode: "27",
+      gstRegistration: "registered",
+      gstin: "27AABCP3333F1Z5",
+      licence: { number: "MH-20B-601", validUntil: "2099-12-31", formType: "20B_21B", stateCode: "27" },
+      revision: 0,
+      createdBy: f.owner.user.id,
+      updatedBy: f.owner.user.id,
+    });
+    const shipInter = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/wholesale/quote",
+      headers: f.owner.headers,
+      payload: {
+        locationId: f.locationId,
+        customerId: mhLicensedDistributor.id,
         shippingStateCode: "27",
         invoiceDiscountPaise: 100,
         lines: [{ lineId: "line_pos_2", medicineId: f.medC.id, expectedUnitVersion: 1, quantity: 10, priceBasis: "ptr" }],
@@ -380,7 +417,7 @@ describe("Pharmacy outbound B2B / wholesale pricing and GST quotation", () => {
       organizationId: ut.organizationId, locationIds: [ut.locationId], name: "Chandigarh Stockist", normalizedName: "chandigarh stockist",
       kinds: ["customer"], customerType: "stockist", address: "Sector 17, Chandigarh", stateCode: "04",
       gstRegistration: "registered", gstin: "04AABCS1111F1Z5",
-      licence: { number: "CH-20B-11", validUntil: "2099-12-31", formType: "20B_21B" },
+      licence: { number: "CH-20B-11", validUntil: "2099-12-31", formType: "20B_21B", stateCode: "04" },
       revision: 0, createdBy: ut.owner.user.id, updatedBy: ut.owner.user.id,
     });
     const utRes = await app.inject({

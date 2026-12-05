@@ -496,7 +496,8 @@ export async function dispensePrescription(req: FastifyRequest, reply: FastifyRe
       for (const m of medsToUpdate) {
         const result = await dispenseMedicineFEFO(m.medicine._id.toString(), locationId, m.deductAmount, session, {
           organizationId: authority.organizationId, patientId, doctorId: invoiceDoctorId, encounterId: resolvedEncounterId,
-          dispenseId, invoiceId, dispensedBy: userId, dispensedAt: issuedAt,
+          dispenseId, invoiceId, dispensedBy: userId, dispensedAt: issuedAt, channel: "clinical",
+          ...(normalized.vaultCustodyVerified ? { vaultCustodyVerified: true } : {}),
           prescriptionAllocations: source.mappings.filter(rx => rx.medicineId === String(m.medicine._id)),
         });
         dispensedResults.push({ medicine: m.medicine, item: { quantity: m.deductAmount }, result });
@@ -513,22 +514,22 @@ export async function dispensePrescription(req: FastifyRequest, reply: FastifyRe
           })), batches: result.dispensedBatches, pricingAllocations: result.pricedAllocations,
         };
       });
-      const sumPaise = (key: "baseAmountPaise" | "cgstPaise" | "sgstPaise" | "grossAmountPaise") => {
+      const sumPaise = (key: "baseAmountPaise" | "cgstPaise" | "sgstPaise" | "utgstPaise" | "igstPaise" | "grossAmountPaise") => {
         const total = supplyLines.reduce((sum, line) => sum + line[key], 0);
         if (!Number.isSafeInteger(total)) throw new CommandError(409, "Pharmacy document amount exceeds the supported bound");
         return total;
       };
       const subtotal = sumPaise("baseAmountPaise") / 100;
-      const cgstTotal = sumPaise("cgstPaise") / 100, sgstTotal = sumPaise("sgstPaise") / 100;
+      const cgstTotal = sumPaise("cgstPaise") / 100, sgstTotal = sumPaise("sgstPaise") / 100, utgstTotal = sumPaise("utgstPaise") / 100, igstTotal = sumPaise("igstPaise") / 100;
       const totalAmount = sumPaise("grossAmountPaise") / 100;
-      if (totalAmount >= 50000 && (!patient.address || !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(patient.state || ""))) {
+      if (totalAmount >= 50000 && (!patient.address || !/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(patient.state || ""))) {
         throw new CommandError(409, "A recipient address and explicit GST state code are required for this pharmacy document value");
       }
       const taxDocument = await pharmacyDocumentSnapshot(issuer, patient, userId, issuedAt, supplyLines);
       const numbering = await allocatePharmacyInvoiceNumber(locationId, issuedAt);
       const invoiceItems = supplyLines.map(line => ({
         ...line, pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id,
-        cgstAmount: line.cgstPaise / 100, sgstAmount: line.sgstPaise / 100, igstAmount: 0, totalItemAmount: line.lineAmount,
+        cgstAmount: line.cgstPaise / 100, sgstAmount: line.sgstPaise / 100, utgstAmount: line.utgstPaise / 100, igstAmount: line.igstPaise / 100, totalItemAmount: line.lineAmount,
       }));
       await createWithSession(PharmacyDispense, {
         _id: dispenseId, ...authority, patientId, doctorId: invoiceDoctorId,
@@ -544,8 +545,8 @@ export async function dispensePrescription(req: FastifyRequest, reply: FastifyRe
         patientId, locationId, organizationId: authority.organizationId, doctorId: invoiceDoctorId,
         appointmentId: resolvedAppointmentId, encounterId: resolvedEncounterId,
         supplierGstin: issuer.gstin, placeOfSupply: issuer.stateCode, isInterstate: false, invoiceType: "B2C",
-        items: invoiceItems, subtotal, taxableAmount: subtotal, tax: (sumPaise("cgstPaise") + sumPaise("sgstPaise")) / 100,
-        cgstTotal, sgstTotal, igstTotal: 0, discount: 0, totalAmount, balanceDue: totalAmount, status: "unpaid",
+        items: invoiceItems, subtotal, taxableAmount: subtotal, tax: (sumPaise("cgstPaise") + sumPaise("sgstPaise") + sumPaise("utgstPaise") + sumPaise("igstPaise")) / 100,
+        cgstTotal, sgstTotal, utgstTotal, igstTotal, discount: 0, totalAmount, balanceDue: totalAmount, status: "unpaid",
       }, session);
       if (resolvedAppointmentId) {
         const activeBills = visitInvoices.filter(invoice => !["cancelled", "refunded"].includes(invoice.status));

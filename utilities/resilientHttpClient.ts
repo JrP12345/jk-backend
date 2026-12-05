@@ -114,6 +114,18 @@ export class AmbiguousOutcomeError extends Error {
   }
 }
 
+export class RedirectBlockedError extends Error {
+  public readonly provider: string;
+  public readonly status: number;
+
+  constructor(provider: string, status = 302) {
+    super(`Blocked HTTP redirect (status ${status}) from provider '${provider}' to protect credentials and egress policy.`);
+    this.name = "RedirectBlockedError";
+    this.provider = provider;
+    this.status = status;
+  }
+}
+
 export interface ResilientRequestOptions {
   provider: string; // e.g. "razorpay", "whatsapp", "abdm", "sms"
   method?: HttpMethod;
@@ -126,6 +138,7 @@ export interface ResilientRequestOptions {
   isIdempotent?: boolean; // Override automated classification
   maxRetries?: number;
   enableCircuitBreaker?: boolean;
+  rejectRedirects?: boolean;
 }
 
 export interface ResilientResponse<T = any> {
@@ -274,10 +287,21 @@ export class ResilientHttpClient {
           headers,
           body: requestBody,
           signal: controller.signal,
+          ...(options.rejectRedirects ? { redirect: "manual" as RequestRedirect } : {}),
         });
+        if (options.rejectRedirects && (response.redirected || (response.status >= 300 && response.status < 400))) {
+          clearTimeout(timeoutId);
+          breaker?.recordFailure();
+          metric.failedRequests++;
+          metric.lastError = `Redirect blocked: HTTP ${response.status}`;
+          metric.lastErrorTime = new Date().toISOString();
+          throw new RedirectBlockedError(provider, response.status || 302);
+        }
         const contentType = response.headers.get("content-type") || "";
         data = contentType.includes("application/json") ? await response.json() : await response.text();
       } catch (err: any) {
+        clearTimeout(timeoutId);
+        if (err instanceof RedirectBlockedError) throw err;
         clearTimeout(timeoutId);
         metric.failedRequests++;
         metric.lastError = err?.message || "Outbound HTTP failed";
@@ -331,6 +355,7 @@ export class ResilientHttpClient {
       const errText = typeof data === "string" ? data : JSON.stringify(data);
       const error = new Error(`Provider '${provider}' request failed with status ${response.status}`);
       (error as any).status = response.status;
+      (error as any).data = data;
       (error as any).responseBody = errText;
       throw error;
     }

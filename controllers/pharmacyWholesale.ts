@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { CommandError } from "../services/CommandReceiptService.ts";
+import { IrpUpstreamError } from "../services/providers/IrpGspProvider.ts";
 import { PharmacyInventoryError } from "../utilities/pharmacyInventory.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
 import { quoteWholesaleSale, searchWholesaleCustomers, searchWholesaleProducts } from "../services/PharmacyWholesaleQuoteService.ts";
@@ -7,16 +8,23 @@ import { listRateContracts, upsertRateContract } from "../services/PharmacyRateC
 import { getWholesaleInvoicePdfData, issueWholesaleSale, recoverWholesaleSale } from "../services/PharmacyWholesaleSaleService.ts";
 import { PharmacySaveTimings } from "../services/PharmacySaveTimings.ts";
 import {
+  cancelCreditNoteIrn,
   cancelDocumentEwayBill,
+  cancelFinancialNoteIrn,
   cancelWholesaleInvoiceIrn,
   complianceGatewaySettings,
   generateDocumentEwayBill,
   generateOrRecordCreditNoteIrn,
+  generateOrRecordFinancialNoteIrn,
   generateOrRetryWholesaleIrn,
   getCreditNoteComplianceStatus,
   getCreditNoteNicEinvoiceJson,
   getDocumentNicEwbJson,
+  getFinancialNoteComplianceStatus,
+  getFinancialNoteNicEinvoiceJson,
   getWholesaleInvoiceNicEinvoiceJson,
+  reconcileCreditNoteIrn,
+  reconcileFinancialNoteIrn,
   reconcileWholesaleInvoiceIrn,
   recordManualDocumentEwayBill,
   recordManualWholesaleInvoiceIrn,
@@ -35,6 +43,9 @@ import {
 function failure(reply: FastifyReply, error: unknown, req?: FastifyRequest, fallback?: string) {
   if (error instanceof CommandError || error instanceof PharmacyInventoryError) {
     return reply.code(error.statusCode).send(errorResponse(error.message, error instanceof CommandError ? error.details : undefined));
+  }
+  if (error instanceof IrpUpstreamError) {
+    return reply.code(error.statusCode).send(errorResponse(error.message));
   }
   if ((error as { code?: number }).code === 11000) {
     return reply.code(409).send(errorResponse("Wholesale invoice source or reference conflicts; recover the original reference"));
@@ -287,6 +298,77 @@ export function postCreditNoteIrn(manual: boolean) {
       return failure(reply, error, req);
     }
   };
+}
+
+export async function postCreditNoteIrnReconcile(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await reconcileCreditNoteIrn(req, (req.params as { id: string }).id)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function postCreditNoteIrnCancel(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await cancelCreditNoteIrn(req, (req.params as { id: string }).id)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function getFinancialNoteCompliance(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await getFinancialNoteComplianceStatus(req, (req.params as { id: string }).id)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function getFinancialNoteEinvoiceJson(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    const { filename, payload } = await getFinancialNoteNicEinvoiceJson(req, (req.params as { id: string }).id);
+    if ((req.query as { download?: string }).download === "1") {
+      reply.header("Content-Type", "application/json; charset=utf-8");
+      reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+      return reply.send(JSON.stringify(payload, null, 2));
+    }
+    return reply.send(successResponse({ filename, payload }));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export function postFinancialNoteIrn(manual: boolean) {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return reply.send(successResponse(await generateOrRecordFinancialNoteIrn(req, (req.params as { id: string }).id, manual)));
+    } catch (error) {
+      return failure(reply, error, req);
+    }
+  };
+}
+
+export async function postFinancialNoteIrnReconcile(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await reconcileFinancialNoteIrn(req, (req.params as { id: string }).id)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function postFinancialNoteIrnCancel(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await cancelFinancialNoteIrn(req, (req.params as { id: string }).id)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
 }
 
 export async function postDeliveryChallan(req: FastifyRequest, reply: FastifyReply) {

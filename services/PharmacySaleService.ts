@@ -108,14 +108,12 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     }
     await timings.measure("stock", async () => { for (const line of captured) {
       if (prepared.inventoryMode === "billing_only") {
-        if (external || sx?.vaultCustodyVerified) {
-          const reviewed = await prepareRestrictedSupply(String(line.medicineId), scope.locationId, line.quantity, { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedBy: scope.actorId, dispensedAt: issuedAt, ...(external ? { externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}), ...sxFields });
-          await recordRestrictedSupply(reviewed, line.pricingAllocations.map((lot: any) => ({ batchNumber: lot.batchNumber, expiryDate: lot.expiryDate, quantity: lot.quantity })));
-        }
+        const reviewed = await prepareRestrictedSupply(String(line.medicineId), scope.locationId, line.quantity, { organizationId: scope.organizationId, invoiceId, dispenseId, dispensedBy: scope.actorId, dispensedAt: issuedAt, channel: "retail", ...(external ? { externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}), ...sxFields });
+        await recordRestrictedSupply(reviewed, line.pricingAllocations.map((lot: any) => ({ batchNumber: lot.batchNumber, expiryDate: lot.expiryDate, quantity: lot.quantity })));
         continue;
       }
       const result = await dispenseMedicineFEFO(String(line.medicineId), scope.locationId, line.quantity, session, { dispensedBy: scope.actorId,
-        organizationId: scope.organizationId, invoiceId, dispenseId, dispensedAt: issuedAt,
+        organizationId: scope.organizationId, invoiceId, dispenseId, dispensedAt: issuedAt, channel: "retail",
         ...(external ? { externalPrescriptionId: input.externalPrescription!.id, externalPrescriptionRevision: input.externalPrescription!.revision + 1 } : {}), ...sxFields }, prepared.stockPreparations.get(line.calculationLineId));
       if (JSON.stringify(result.dispensedBatches) !== JSON.stringify(line.batches)) throw new CommandError(409, "Eligible lots changed; refresh the sale");
     }
@@ -123,23 +121,24 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     });
     if (calculation.totals.payablePaise !== input.expectedTotalPaise) throw new CommandError(409, "Calculated total differs from the confirmed sale; refresh before issuing");
     const lines = captured.map(line => { const priced = calculation.lines.find(row => row.lineId === line.calculationLineId)!;
-      return { ...line, baseAmountPaise: priced.baseAmountPaise, cgstPaise: priced.cgstPaise, sgstPaise: priced.sgstPaise, grossAmountPaise: priced.grossAmountPaise, amount: priced.baseAmountPaise / line.quantity / 100, lineAmount: priced.grossAmountPaise / 100 }; });
+      return { ...line, baseAmountPaise: priced.baseAmountPaise, cgstPaise: priced.cgstPaise, sgstPaise: priced.sgstPaise, utgstPaise: priced.utgstPaise, igstPaise: priced.igstPaise, grossAmountPaise: priced.grossAmountPaise, amount: priced.baseAmountPaise / line.quantity / 100, lineAmount: priced.grossAmountPaise / 100 }; });
     const finishDocuments = timings.start("documents");
     const numbering = await allocatePharmacyInvoiceNumber(scope.locationId, issuedAt), totals = calculation.totals;
     const taxDocument = { ...await pharmacyDocumentSnapshot(issuer, { name: customer.name || external?.document.patientName || "Walk-in customer", address: customer.address || external?.document.patientAddress || "", state: issuer.stateCode }, scope.actorId, issuedAt, lines), version: 2, pricingPolicy: PHARMACY_CALCULATION_POLICY };
     // Retain the existing boundary for identified recipient evidence at high invoice values.
     if (totals.payablePaise >= 5_000_000 && (!customer.name || !customer.address) && !external) throw new CommandError(409, "Record actual recipient name/address before this high-value counter invoice");
+    const totalTaxPaise = totals.cgstPaise + totals.sgstPaise + totals.utgstPaise + totals.igstPaise;
     const invoice = new Invoice({ _id: invoiceId, kind: "pharmacy", createdBy: scope.actorId, customerSnapshot: customer, calculation, creditAtIssuePaise: totals.payablePaise - (input.payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0) || 0), ...(creditDueAt ? { creditDueAt } : {}),
       ...(ownerOverride ? { creditOverride: { reference: input.creditOverrideReference, reason: "Counter credit policy override", approvedBy: scope.actorId, approvedAt: issuedAt } } : {}),
       organizationId: scope.organizationId, locationId: scope.locationId, currency: "INR", documentVersion: 2, issuedAt, ...numbering, taxDocument,
       items: lines.map(line => ({ pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, calculationLineId: line.calculationLineId, description: line.description,
         quantity: line.quantity, amount: line.amount, totalItemAmount: line.lineAmount, hsnSacCode: line.hsnSacCode, gstRate: line.gstRate, unitCode: line.unitCode, taxTreatment: line.taxTreatment,
-        baseAmountPaise: line.baseAmountPaise, cgstPaise: line.cgstPaise, sgstPaise: line.sgstPaise, grossAmountPaise: line.grossAmountPaise,
-        cgstAmount: line.cgstPaise / 100, sgstAmount: line.sgstPaise / 100 })),
-      subtotal: totals.baseAmountPaise / 100, taxableAmount: totals.baseAmountPaise / 100, tax: (totals.cgstPaise + totals.sgstPaise) / 100,
-      cgstTotal: totals.cgstPaise / 100, sgstTotal: totals.sgstPaise / 100, igstTotal: 0, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100,
+        baseAmountPaise: line.baseAmountPaise, cgstPaise: line.cgstPaise, sgstPaise: line.sgstPaise, utgstPaise: line.utgstPaise, igstPaise: line.igstPaise, grossAmountPaise: line.grossAmountPaise,
+        cgstAmount: line.cgstPaise / 100, sgstAmount: line.sgstPaise / 100, utgstAmount: line.utgstPaise / 100, igstAmount: line.igstPaise / 100 })),
+      subtotal: totals.baseAmountPaise / 100, taxableAmount: totals.baseAmountPaise / 100, tax: totalTaxPaise / 100,
+      cgstTotal: totals.cgstPaise / 100, sgstTotal: totals.sgstPaise / 100, utgstTotal: totals.utgstPaise / 100, igstTotal: totals.igstPaise / 100, discount: (totals.lineDiscountPaise + totals.invoiceDiscountPaise) / 100,
       totalAmount: totals.payablePaise / 100, status: totals.payablePaise === 0 ? "paid" : "unpaid", amountPaid: 0, balanceDue: totals.payablePaise / 100,
-      invoiceType: "B2C", supplierGstin: issuer.gstin, placeOfSupply: issuer.stateCode, isInterstate: false,
+      invoiceType: "B2C", supplierGstin: issuer.gstin, placeOfSupply: taxDocument.placeOfSupply, isInterstate: calculation.taxMode === "igst",
     });
     if (!input.payment) await invoice.save({ session });
     await createWithSession(PharmacyDispense, { _id: dispenseId, kind: "pharmacy", inventoryMode: prepared.inventoryMode, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, actorId: scope.actorId, operationKey: key, prescriptionIds: [], lines,

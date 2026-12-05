@@ -1,11 +1,21 @@
 import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import mongoose from "mongoose";
+import { Invoice } from "../models/Invoice.ts";
 import { Medicine } from "../models/Medicine.ts";
+import { Organization } from "../models/Organization.ts";
 import { PharmacyCourierShipment } from "../models/PharmacyCourierShipment.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
+import { qualifyPharmacyProfessional } from "./PharmacyPharmacistAuthority.ts";
+import { readExternalPrescription, externalPrescriptionDocument, reviewedExternalMedicine } from "./PharmacyExternalPrescriptionService.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { assertSaleAllowed } from "../utilities/pharmacySaleControl.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 
@@ -50,12 +60,24 @@ export async function createCourierShipment(req: FastifyRequest, reply: FastifyR
 
   const shipment = await withTransaction(async session => {
     if (!session) throw new CommandError(503, "Courier booking requires transaction support");
+    let verifiedInvoiceId: string | undefined;
+    if (input.invoiceId) {
+      verifiedInvoiceId = identifier(input.invoiceId);
+      const exists = await Invoice.exists({
+        _id: verifiedInvoiceId,
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        kind: "pharmacy",
+        deletedAt: null,
+      }).session(session);
+      if (!exists) throw new CommandError(404, "Referenced invoice not found at this branch");
+    }
     const doc = await createWithSession(
       PharmacyCourierShipment,
       {
         organizationId: scope.organizationId,
         locationId: scope.locationId,
-        ...(input.invoiceId ? { invoiceId: identifier(input.invoiceId) } : {}),
+        ...(verifiedInvoiceId ? { invoiceId: verifiedInvoiceId } : {}),
         provider,
         awbNumber,
         recipientName,
@@ -92,6 +114,7 @@ export async function createDarkStoreWavePick(req: FastifyRequest, reply: Fastif
     "recipientName",
     "recipientPincode",
     "pharmacistApproved",
+    "externalPrescriptionId",
     "lines",
     "organizationId",
     "organization_id",
@@ -103,16 +126,39 @@ export async function createDarkStoreWavePick(req: FastifyRequest, reply: Fastif
   const rawLines = Array.isArray(input.lines) ? input.lines : [];
   if (!rawLines.length) throw new CommandError(400, "Wave picking requires at least 1 medicine line");
 
+  const [issuer, org, timezone] = await Promise.all([
+    loadPharmacyIssuer(scope.organizationId, scope.locationId),
+    Organization.findById(scope.organizationId).select("workspaceProfile").lean(),
+    getLocationTimezone(scope.locationId),
+  ]);
+  const todayKey = locationDateKey(new Date(), timezone);
+
   const pickLines: Array<{ medicineId: mongoose.Types.ObjectId; medicineName: string; binLocation: string; quantity: number; picked: boolean }> = [];
-  let requiresPharmacist = false;
+  const scheduledByMed = new Map<string, { medicineId: string; quantity: number; med: any }>();
   for (const r of rawLines as Array<Record<string, unknown>>) {
     const medId = identifier(r?.medicineId);
     const quantity = whole(r?.quantity, "pick quantity");
+    if (quantity < 1) throw new CommandError(400, "Wave pick quantity must be at least 1");
     const med = await Medicine.findOne({ _id: medId, locationId: scope.locationId, deletedAt: null })
-      .select("name scheduleType binLocation")
+      .select("name scheduleType requiresScheduleC binLocation saleControl dispensingRevision dispensingReview unitDefinition")
       .lean();
     if (!med) throw new CommandError(404, "Pick medicine not found at this branch");
-    if (med.scheduleType !== "general") requiresPharmacist = true;
+    assertSaleAllowed(med);
+    if (isControlledSchedule(med.scheduleType)) {
+      throw new CommandError(409, "Controlled Schedule X and NDPS medicines cannot be queued through courier wave picking");
+    }
+    validateSellerLicences(issuer, todayKey, {
+      channel: "retail",
+      scheduleType: med.scheduleType,
+      requiresScheduleC: Boolean((med as any).requiresScheduleC),
+      workspaceProfile: org?.workspaceProfile,
+      locationId: scope.locationId,
+      stateCode: issuer.stateCode,
+    });
+    if (med.scheduleType !== "general") {
+      const prior = scheduledByMed.get(medId);
+      scheduledByMed.set(medId, { medicineId: medId, quantity: (prior?.quantity || 0) + quantity, med });
+    }
     pickLines.push({
       medicineId: med._id,
       medicineName: med.name,
@@ -121,24 +167,67 @@ export async function createDarkStoreWavePick(req: FastifyRequest, reply: Fastif
       picked: false,
     });
   }
-  if (requiresPharmacist && input.pharmacistApproved !== true) {
-    throw new CommandError(409, "Pharmacist approval is required before wave-picking scheduled medicines");
-  }
-  pickLines.sort((a, b) => a.binLocation.localeCompare(b.binLocation));
+  let approvedPharmacistId: string | undefined;
+  let approvedExternalRxId: string | undefined;
+  const doc = await withTransaction(async session => {
+    if (!session?.inTransaction()) {
+      throw new CommandError(503, "Wave-pick scheduling requires a transaction-capable database");
+    }
+    if (scheduledByMed.size > 0) {
+      if (input.pharmacistApproved !== true) {
+        throw new CommandError(409, "Pharmacist approval is required before wave-picking scheduled medicines");
+      }
+      if (req.user?.role !== "root" && !await pharmacyRequestAllows(req, "dispense")) {
+        throw new CommandError(403, "Restricted medicine permission (PHARMACY_DISPENSE_RESTRICTED) is required for scheduled courier picks");
+      }
+      const pharmacist = await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, scope.actorId, "pharmacist");
+      approvedPharmacistId = String(pharmacist.person._id);
+      if (!input.externalPrescriptionId) {
+        throw new CommandError(409, "Approved external prescription reference is required before wave-picking Schedule H / H1 medicines");
+      }
+      const rxId = identifier(input.externalPrescriptionId);
+      approvedExternalRxId = rxId;
+      const extRow = await readExternalPrescription(scope, rxId);
+      const extDoc = externalPrescriptionDocument(extRow);
+      if (extRow.status !== "approved" || extRow.validUntil.getTime() < Date.now()) {
+        throw new CommandError(409, "External prescription for scheduled wave-pick is not active or has expired");
+      }
+      for (const { medicineId: sMedId, quantity: totalQty, med: sMed } of scheduledByMed.values()) {
+        const allowed = extDoc.lines.find(l => l.medicineId === sMedId);
+        if (
+          !allowed ||
+          !reviewedExternalMedicine(sMed) ||
+          sMed.dispensingRevision !== allowed.expectedDispensingRevision ||
+          sMed.unitDefinition?.version !== allowed.expectedUnitVersion
+        ) {
+          throw new CommandError(409, "Scheduled medicine classification or units changed since prescription review");
+        }
+        if (totalQty > allowed.quantity - allowed.supplied) {
+          throw new CommandError(409, "Wave-pick scheduled medicine exceeds approved prescription allowance");
+        }
+      }
+    }
+    pickLines.sort((a, b) => a.binLocation.localeCompare(b.binLocation));
 
-  const doc = await PharmacyCourierShipment.create({
-    organizationId: scope.organizationId,
-    locationId: scope.locationId,
-    provider: "manual",
-    awbNumber: `WAVE-${waveCode}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`,
-    waveCode,
-    recipientName,
-    recipientPincode,
-    ...(input.pharmacistApproved === true ? { pharmacistApprovedBy: scope.actorId, pharmacistApprovedAt: new Date() } : {}),
-    pickLines,
-    status: "picking",
-    trackingEvents: [{ status: "picking", timestamp: new Date(), remarks: `Wave ${waveCode} queued by bin` }],
-    createdBy: scope.actorId,
+    return createWithSession(
+      PharmacyCourierShipment,
+      {
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        provider: "manual",
+        awbNumber: `WAVE-${waveCode}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`,
+        waveCode,
+        recipientName,
+        recipientPincode,
+        ...(approvedExternalRxId ? { externalPrescriptionId: approvedExternalRxId } : {}),
+        ...(approvedPharmacistId ? { pharmacistApprovedBy: approvedPharmacistId, pharmacistApprovedAt: new Date() } : {}),
+        pickLines,
+        status: "picking",
+        trackingEvents: [{ status: "picking", timestamp: new Date(), remarks: `Wave ${waveCode} queued by bin` }],
+        createdBy: scope.actorId,
+      },
+      session,
+    );
   });
 
   return reply.code(201).send({ success: true, data: doc.toJSON() });

@@ -12,7 +12,7 @@ import { CommandError, commandHash, executeRecordedCommand } from "./CommandRece
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { invoiceBalancePaise } from "./InvoicePaymentService.ts";
-import { ordinaryPublicProducts, publicPharmacyFlags, publicPharmacyLocation } from "./PharmacyStorefrontService.ts";
+import { ordinaryPublicProducts, publicPharmacyFlags, publicPharmacyLocation, publicRetailAllowsScheduleC } from "./PharmacyStorefrontService.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
 import { object, identifier, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { resolvePublicId } from "../utilities/publicLinks.ts";
@@ -164,7 +164,8 @@ export async function requestPublicPickup(req: FastifyRequest) {
       if (await PharmacyPickup.countDocuments({ locationId, phoneHash, status: { $in: ["requested", "ready"] }, expiresAt: { $gt: new Date() } }).session(session) >= 5) throw new CommandError(429, "You already have pending requests here. Contact the pharmacy for help");
       let captured: Array<{ medicineId: string; quantity: number; unitVersion: number; name: string; strength?: string; baseUnit: string }> = [];
       if (items.length) {
-        const medicines = await Medicine.find({ ...ordinaryPublicProducts(branch._id), _id: { $in: items.map(item => item.medicineId) } }).session(session).lean();
+        const scheduleCAllowed = await publicRetailAllowsScheduleC(branch.organizationId, branch._id);
+        const medicines = await Medicine.find({ ...ordinaryPublicProducts(branch._id, scheduleCAllowed), _id: { $in: items.map(item => item.medicineId) } }).session(session).lean();
         const lots = await MedicineBatch.aggregate([{ $match: { organizationId: branch.organizationId, locationId: branch._id, medicineId: { $in: medicines.map(item => item._id) }, lotVersion: 1, status: "active", "saleControl.blocked": { $ne: true }, quantity: { $gt: 0 }, expiryDate: { $gt: new Date() } } }, { $group: { _id: "$medicineId", quantity: { $sum: "$quantity" } } }]).session(session);
         const available = new Map(lots.map(row => [String(row._id), row.quantity as number]));
         captured = items.map(item => { const medicine = medicines.find(row => String(row._id) === item.medicineId); if (!medicine?.unitDefinition || medicine.unitDefinition.version !== item.unitVersion || !Number.isSafeInteger(available.get(item.medicineId)) || (available.get(item.medicineId) || 0) < item.quantity) throw new CommandError(409, "A medicine, quantity or unit is no longer available. Refresh the list"); return { ...item, name: medicine.name, strength: medicine.strength || "", baseUnit: medicine.unitDefinition.baseUnit }; });
@@ -277,10 +278,11 @@ export async function transitionPickup(req: FastifyRequest) {
         const pinnedProducts = await Medicine.updateMany({ _id: { $in: billedIds }, locationId: scope.locationId, deletedAt: null }, { $inc: { __v: 1 } }, { session, timestamps: false });
         if (pinnedProducts.matchedCount !== billedIds.length) throw new CommandError(409, "Pickup products changed during preparation");
       } else {
-        const products = await Medicine.find({ ...ordinaryPublicProducts(scope.locationId), _id: { $in: row.items.map(item => item.medicineId) } }).select("unitDefinition").session(session).lean();
+        const scheduleCAllowed = await publicRetailAllowsScheduleC(scope.organizationId, scope.locationId);
+        const products = await Medicine.find({ ...ordinaryPublicProducts(scope.locationId, scheduleCAllowed), _id: { $in: row.items.map(item => item.medicineId) } }).select("unitDefinition").session(session).lean();
         if (products.length !== row.items.length || row.items.some(item => !products.some(product => String(product._id) === String(item.medicineId) && product.unitDefinition?.version === item.unitVersion && product.unitDefinition.baseUnit === item.baseUnit))) throw new CommandError(409, "A requested product now needs pharmacist or unit review. Review the parcel before handover");
         // Conflict with simultaneous classification/unit edits; this does not deduct stock again.
-        const pinnedProducts = await Medicine.updateMany({ ...ordinaryPublicProducts(scope.locationId), _id: { $in: products.map(product => product._id) } }, { $inc: { __v: 1 } }, { session, timestamps: false });
+        const pinnedProducts = await Medicine.updateMany({ ...ordinaryPublicProducts(scope.locationId, scheduleCAllowed), _id: { $in: products.map(product => product._id) } }, { $inc: { __v: 1 } }, { session, timestamps: false });
         if (pinnedProducts.matchedCount !== row.items.length) throw new CommandError(409, "Pickup products changed during preparation");
         if (source.lines.length !== row.items.length || row.items.some(item => !source.lines.some(line => String(line.medicineId) === String(item.medicineId) && line.quantity === item.quantity && line.unitSnapshot?.baseUnit === item.baseUnit && line.unitSnapshot.version === item.unitVersion))) throw new CommandError(409, "Use a saved counter bill issued for exactly this pickup's medicines and quantities");
       }

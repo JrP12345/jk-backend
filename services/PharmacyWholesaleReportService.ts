@@ -1,7 +1,10 @@
 import { Invoice } from "../models/Invoice.ts";
 import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
+import { PharmacyCreditNoteCompliance } from "../models/PharmacyCreditNoteCompliance.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { PharmacyFinancialNote } from "../models/PharmacyFinancialNote.ts";
+import { PharmacyFinancialNoteCompliance } from "../models/PharmacyFinancialNoteCompliance.ts";
 import { PharmacyReturn } from "../models/PharmacyReturn.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { PharmacyDeliveryChallan } from "../models/PharmacyDeliveryChallan.ts";
@@ -63,6 +66,7 @@ function invoiceLinesForGstr1(invoice: any): Gstr1SourceLine[] {
       unitCode: String(item.unitCode || "OTH"),
       quantity: Number(item.quantity || 0),
       gstRateBps: rateBps,
+      taxTreatment: item.taxTreatment || (rateBps > 0 ? "taxable" : "nil_rated"),
       baseAmountPaise: calcLine?.baseAmountPaise ?? item.baseAmountPaise ?? 0,
       cgstPaise: calcLine?.cgstPaise ?? item.cgstPaise ?? 0,
       sgstPaise: calcLine?.sgstPaise ?? item.sgstPaise ?? 0,
@@ -112,7 +116,8 @@ async function loadReconciledCreditNotes(params: {
 
   const invoiceIds = Array.from(new Set(rawNotes.map(n => n.invoiceId)));
   const returnIds = Array.from(new Set(rawNotes.map(n => n.returnId)));
-  const [invoices, returns] = await Promise.all([
+  const noteIds = rawNotes.map(n => n._id);
+  const [invoices, returns, compRows] = await Promise.all([
     Invoice.find({ ...params.owner, _id: { $in: invoiceIds }, kind: "pharmacy", deletedAt: null })
       .select("documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
       .limit(params.limit + 1)
@@ -125,13 +130,22 @@ async function loadReconciledCreditNotes(params: {
       .maxTimeMS(5000)
       .session(params.session)
       .lean(),
+    PharmacyCreditNoteCompliance.find({ ...params.owner, creditNoteId: { $in: noteIds } })
+      .select("creditNoteId status")
+      .limit(params.limit + 1)
+      .maxTimeMS(5000)
+      .session(params.session)
+      .lean(),
   ]);
 
   const invMap = new Map(invoices.map(inv => [String(inv._id), inv]));
   const retMap = new Map(returns.map(ret => [String(ret._id), ret]));
+  const compMap = new Map(compRows.map(c => [String(c.creditNoteId), c]));
   const out: Array<Gstr1SourceCreditNote & { customerName: string; disposition: string; taxAdjustment: string; sourceInvoice: any; returnDoc: any }> = [];
 
   for (const cn of rawNotes as any[]) {
+    const eInvoiceStatus = compMap.get(String(cn._id))?.status;
+    if (!params.strictGstr1 && eInvoiceStatus === "cancelled") continue;
     if (cn.currency !== "INR") throw new CommandError(409, "Credit note report currency requires review");
     const srcInv: any = invMap.get(String(cn.invoiceId));
     const retDoc: any = retMap.get(String(cn.returnId));
@@ -174,6 +188,7 @@ async function loadReconciledCreditNotes(params: {
       id: String(cn._id),
       creditNoteNumber: cn.creditNoteNumber,
       noteKind: cn.noteKind === "commercial_credit_note" ? "commercial_credit_note" : "gst_credit_note",
+      ...(eInvoiceStatus ? { eInvoiceStatus } : {}),
       issuedAt: cn.issuedAt,
       sourceInvoiceId: String(cn.invoiceId),
       sourceInvoiceNumber: cn.sourceInvoiceNumber,
@@ -197,6 +212,132 @@ async function loadReconciledCreditNotes(params: {
       taxAdjustment: String(cn.taxAdjustment || "professional_review_required"),
       sourceInvoice: srcInv,
       returnDoc: retDoc,
+    });
+  }
+  return out;
+}
+
+async function loadFinancialNotesForGstr1(params: {
+  owner: { organizationId: string; locationId: string };
+  dates: { $gte: Date; $lte: Date };
+  session: any;
+  customerId?: string;
+  limit: number;
+}): Promise<Gstr1SourceCreditNote[]> {
+  const notes = await PharmacyFinancialNote.find({
+    ...params.owner,
+    partyRole: "customer",
+    issuedAt: params.dates,
+    ...(params.customerId ? { partyId: params.customerId } : {}),
+  })
+    .select(
+      "noteKind taxTreatment noteNumber issuedAt sourceInvoiceId sourceInvoiceNumber taxMode gstRate baseAmountPaise cgstPaise sgstPaise utgstPaise igstPaise totalPaise partySnapshot",
+    )
+    .sort({ _id: 1 })
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  requireReportBound(notes, params.limit);
+  if (!notes.length) return [];
+
+  const srcIds = Array.from(new Set(notes.map((n: any) => n.sourceInvoiceId).filter(Boolean)));
+  const fnoteIds = notes.map((n: any) => n._id);
+  const [srcInvoices, fnCompRows] = await Promise.all([
+    srcIds.length
+      ? Invoice.find({ ...params.owner, _id: { $in: srcIds }, kind: "pharmacy", deletedAt: null })
+          .select("issuedAt invoiceNumber documentVersion invoiceType customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
+          .limit(params.limit + 1)
+          .maxTimeMS(5000)
+          .session(params.session)
+          .lean()
+      : Promise.resolve([]),
+    PharmacyFinancialNoteCompliance.find({ ...params.owner, financialNoteId: { $in: fnoteIds } })
+      .select("financialNoteId status")
+      .limit(params.limit + 1)
+      .maxTimeMS(5000)
+      .session(params.session)
+      .lean(),
+  ]);
+  const srcMap = new Map((srcInvoices as any[]).map((inv: any) => [String(inv._id), inv]));
+  const fnCompMap = new Map((fnCompRows as any[]).map((c: any) => [String(c.financialNoteId), c]));
+
+  const out: Gstr1SourceCreditNote[] = [];
+  for (const n of notes as any[]) {
+    const eInvoiceStatus = fnCompMap.get(String(n._id))?.status;
+    if (n.taxTreatment === "commercial_no_gst") {
+      const srcInv = n.sourceInvoiceId ? srcMap.get(String(n.sourceInvoiceId)) : undefined;
+      out.push({
+        id: String(n._id),
+        creditNoteNumber: n.noteNumber,
+        noteKind: "commercial_credit_note",
+        issuedAt: n.issuedAt,
+        sourceInvoiceId: n.sourceInvoiceId ? String(n.sourceInvoiceId) : String(n._id),
+        sourceInvoiceNumber: n.sourceInvoiceNumber || n.noteNumber,
+        sourceIssuedAt: srcInv?.issuedAt || n.issuedAt,
+        sourceInvoiceType: srcInv?.invoiceType,
+        sourceDocumentVersion: srcInv?.documentVersion,
+        sourcePayablePaise: srcInv?.calculation?.totals?.payablePaise ?? Math.round((srcInv?.totalAmount ?? 0) * 100),
+        customerGstin: String(srcInv?.customerGstin || srcInv?.taxDocument?.recipient?.gstin || n.partySnapshot?.gstin || "").trim().toUpperCase() || undefined,
+        placeOfSupply: String(srcInv?.placeOfSupply || n.partySnapshot?.stateCode || ""),
+        isInterstate: n.taxMode === "igst",
+        payablePaise: n.totalPaise,
+        baseAmountPaise: n.baseAmountPaise,
+        cgstPaise: 0,
+        sgstPaise: 0,
+        utgstPaise: 0,
+        igstPaise: 0,
+        roundOffPaise: 0,
+        lines: [],
+      });
+      continue;
+    }
+    const srcInv = n.sourceInvoiceId ? srcMap.get(String(n.sourceInvoiceId)) : undefined;
+    if (!srcInv) {
+      throw new CommandError(409, `GST financial note ${n.noteNumber} is missing linked source invoice evidence for GSTR-1 export`);
+    }
+    const firstItem = Array.isArray(srcInv.items) ? srcInv.items[0] : undefined;
+    const hsnCode = String(firstItem?.hsnSacCode || "3004");
+    const unitCode = String(firstItem?.unitCode || "OTH");
+    const buyerGstin = String(srcInv.customerGstin || srcInv.taxDocument?.recipient?.gstin || n.partySnapshot?.gstin || "").trim().toUpperCase();
+    const pos = String(srcInv.placeOfSupply || n.partySnapshot?.stateCode || srcInv.taxDocument?.issuer?.stateCode || "").trim();
+    out.push({
+      id: String(n._id),
+      creditNoteNumber: n.noteNumber,
+      noteKind: n.noteKind === "debit_note" ? "gst_debit_note" : "gst_credit_note",
+      ...(eInvoiceStatus ? { eInvoiceStatus } : {}),
+      issuedAt: n.issuedAt,
+      sourceInvoiceId: String(srcInv._id),
+      sourceInvoiceNumber: srcInv.invoiceNumber,
+      sourceIssuedAt: srcInv.issuedAt,
+      sourceInvoiceType: srcInv.invoiceType,
+      sourceDocumentVersion: srcInv.documentVersion,
+      sourcePayablePaise: srcInv.calculation?.totals?.payablePaise ?? Math.round((srcInv.totalAmount ?? 0) * 100),
+      customerGstin: buyerGstin || undefined,
+      placeOfSupply: pos,
+      isInterstate: n.taxMode === "igst",
+      payablePaise: n.totalPaise,
+      baseAmountPaise: n.baseAmountPaise,
+      cgstPaise: n.cgstPaise ?? 0,
+      sgstPaise: n.sgstPaise ?? 0,
+      utgstPaise: n.utgstPaise ?? 0,
+      igstPaise: n.igstPaise ?? 0,
+      roundOffPaise: 0,
+      lines: [
+        {
+          hsnCode,
+          description: firstItem?.description || `${n.noteKind === "debit_note" ? "Debit" : "Credit"} note adjustment`,
+          unitCode,
+          quantity: 0,
+          gstRateBps: Math.round((n.gstRate || 0) * 100),
+          taxTreatment: "taxable",
+          baseAmountPaise: n.baseAmountPaise,
+          cgstPaise: n.cgstPaise ?? 0,
+          sgstPaise: n.sgstPaise ?? 0,
+          utgstPaise: n.utgstPaise ?? 0,
+          igstPaise: n.igstPaise ?? 0,
+        },
+      ],
     });
   }
   return out;
@@ -1213,14 +1354,24 @@ export async function exportPeriodGstr1Json(params: {
     .maxTimeMS(10000)
     .session(params.session)
     .lean();
-  const creditNotes = await loadReconciledCreditNotes({
-    owner,
-    dates,
-    session: params.session,
-    customerId: params.customerId,
-    limit: 25000,
-    strictGstr1: true,
-  });
+  const [creditNotes, financialNotes] = await Promise.all([
+    loadReconciledCreditNotes({
+      owner,
+      dates,
+      session: params.session,
+      customerId: params.customerId,
+      limit: 25000,
+      strictGstr1: true,
+    }),
+    loadFinancialNotesForGstr1({
+      owner,
+      dates,
+      session: params.session,
+      customerId: params.customerId,
+      limit: 25000,
+    }),
+  ]);
+  const allNotesForGstr1: Gstr1SourceCreditNote[] = [...creditNotes, ...financialNotes];
   const challans = await PharmacyDeliveryChallan.find({
     ...owner,
     issuedAt: dates,
@@ -1273,7 +1424,7 @@ export async function exportPeriodGstr1Json(params: {
     startDate: params.startDate,
     endDate: params.endDate,
     invoices: gstr1Invoices,
-    creditNotes,
+    creditNotes: allNotesForGstr1,
     challans: challans.map(c => ({ challanNumber: c.challanNumber, series: c.series, status: c.status })),
   });
 }

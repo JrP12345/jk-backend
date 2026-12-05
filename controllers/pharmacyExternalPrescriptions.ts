@@ -1,9 +1,16 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { Location } from "../models/Location.ts";
 import { Medicine } from "../models/Medicine.ts";
+import { Organization } from "../models/Organization.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { PharmacyExternalPrescription } from "../models/PharmacyExternalPrescription.ts";
-import { externalPrescriptionDocument, readExternalPrescription, recordExternalPrescription, reviewedExternalMedicine } from "../services/PharmacyExternalPrescriptionService.ts";
+import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts";
+import { externalPrescriptionDocument, readExternalPrescription, recordExternalPrescription, reviewedControlledExternalMedicine, reviewedExternalMedicine } from "../services/PharmacyExternalPrescriptionService.ts";
+import { isControlledWorkflowEnvEnabled } from "../utilities/pharmacyControlledPolicy.ts";
+import { evaluateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { purchaseScope } from "../services/PharmacyPurchaseDraftService.ts";
 import { object, identifier, text, whole } from "../schemas/pharmacyPurchases.ts";
@@ -30,8 +37,30 @@ export function externalPrescriptionController(action: "list" | "read" | "bill" 
       }
       if (action === "products") {
         const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100), escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const rows = await Medicine.find({ locationId: scope.locationId, deletedAt: null, ...(search ? { $or: [{ name: new RegExp(`^${escaped}`, "i") }, { genericName: new RegExp(`^${escaped}`, "i") }] } : {}) }).select("name genericName scheduleType unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).lean();
-        return reply.send(successResponse({ items: rows.filter(reviewedExternalMedicine).map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, scheduleType: row.scheduleType, baseUnit: row.unitDefinition!.baseUnit, unitVersion: row.unitDefinition!.version, dispensingRevision: row.dispensingRevision })) }));
+        const [rows, location, org, taxProfile, canDispense] = await Promise.all([
+          Medicine.find({ locationId: scope.locationId, deletedAt: null, ...(search ? { $or: [{ name: new RegExp(`^${escaped}`, "i") }, { genericName: new RegExp(`^${escaped}`, "i") }] } : {}) }).select("name genericName scheduleType requiresScheduleC unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).lean(),
+          Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
+          Organization.findById(scope.organizationId).select("workspaceProfile").lean(),
+          PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").lean(),
+          pharmacyRequestAllows(req, "dispense"),
+        ]);
+        const envControlled = isControlledWorkflowEnvEnabled();
+        const todayKey = envControlled && canDispense ? locationDateKey(new Date(), await getLocationTimezone(scope.locationId)) : "";
+        const items = rows.filter(row => {
+          if (reviewedExternalMedicine(row)) return true;
+          if (!envControlled || !canDispense || !reviewedControlledExternalMedicine(row)) return false;
+          if (row.scheduleType === "schedule_x" && !location?.pharmacyCapability?.scheduleXEnabled) return false;
+          if (row.scheduleType === "narcotic" && !location?.pharmacyCapability?.ndpsEnabled) return false;
+          return evaluateSellerLicences(taxProfile, todayKey, {
+            channel: "retail",
+            scheduleType: row.scheduleType,
+            requiresScheduleC: Boolean((row as any).requiresScheduleC),
+            workspaceProfile: org?.workspaceProfile,
+            locationId: scope.locationId,
+            stateCode: taxProfile?.stateCode,
+          }).eligible;
+        });
+        return reply.send(successResponse({ items: items.map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, scheduleType: row.scheduleType, baseUnit: row.unitDefinition!.baseUnit, unitVersion: row.unitDefinition!.version, dispensingRevision: row.dispensingRevision })) }));
       }
       if (action === "list") {
         const rows = await PharmacyExternalPrescription.find({ organizationId: scope.organizationId, locationId: scope.locationId, ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {}) }).select("+evidenceCiphertext").sort({ _id: -1 }).limit(26);

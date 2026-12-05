@@ -15,6 +15,13 @@ const LocationSchema = new Schema({
     inventoryMode: { type: String, enum: ["tracked", "billing_only"], default: "tracked", required: true },
     retailEnabled: { type: Boolean, default: true },
     wholesaleEnabled: { type: Boolean, default: false },
+    scheduleXEnabled: { type: Boolean, default: false },
+    ndpsEnabled: { type: Boolean, default: false },
+    controlledQualification: {
+      reviewReference: String,
+      verifiedAt: Date,
+      verifiedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    },
     reviewReference: String, confirmedBy: { type: Schema.Types.ObjectId, ref: "User" }, confirmedAt: Date }, { _id: false }), default: undefined },
   logo: { type: String },
   images: [{ type: String }],
@@ -47,7 +54,14 @@ LocationSchema.set("toJSON", {
   virtuals: true,
   transform: (doc, ret: any) => {
     ret.id = ret._id.toString();
-    if (ret.pharmacyCapability) ret.pharmacyCapability = { enabled: ret.pharmacyCapability.enabled, revision: ret.pharmacyCapability.revision, inventoryMode: ret.pharmacyCapability.inventoryMode, wholesaleEnabled: Boolean(ret.pharmacyCapability.wholesaleEnabled) };
+    if (ret.pharmacyCapability) ret.pharmacyCapability = {
+      enabled: ret.pharmacyCapability.enabled,
+      revision: ret.pharmacyCapability.revision,
+      inventoryMode: ret.pharmacyCapability.inventoryMode,
+      wholesaleEnabled: Boolean(ret.pharmacyCapability.wholesaleEnabled),
+      scheduleXEnabled: Boolean(ret.pharmacyCapability.scheduleXEnabled),
+      ndpsEnabled: Boolean(ret.pharmacyCapability.ndpsEnabled),
+    };
     delete ret._id;
     delete ret.__v;
     delete ret.pharmacyOfflineOwner;

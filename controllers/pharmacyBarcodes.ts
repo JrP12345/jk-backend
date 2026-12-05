@@ -171,7 +171,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) throw new CommandError(400, "GST rate must be between 0 and 100");
     inclusiveTax(0, gstRate);
     const taxTreatment = raw.taxTreatment ? String(raw.taxTreatment) : gstRate === 0 ? "nil_rated" : "taxable";
-    if (!["taxable", "exempt", "nil_rated"].includes(taxTreatment) || (taxTreatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
+    if (!["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(taxTreatment) || (taxTreatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
       throw new CommandError(400, "Tax treatment and GST rate must match");
     }
     const unitCode = typeof raw.unitCode === "string" && raw.unitCode.trim() ? raw.unitCode.trim().toUpperCase() : (UNIT_CODES[unitDefinition.baseUnit] || "PCS");
@@ -249,7 +249,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
           dispensingRevision: 1,
           dispensingReview: { scheduleType: "general", reviewReference, confirmedBy: authority.actorId, confirmedAt: now },
           taxRevision: 1,
-          taxClassification: { hsnCode, unitCode, gstRate, treatment: taxTreatment, reviewReference, confirmedBy: authority.actorId, confirmedAt: now },
+          taxClassification: { hsnCode, unitCode, gstRate, treatment: taxTreatment, effectiveFrom: new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(now), reviewReference, confirmedBy: authority.actorId, confirmedAt: now },
         } : {}),
       }, session);
 

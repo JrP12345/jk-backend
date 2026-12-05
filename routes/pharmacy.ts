@@ -40,6 +40,13 @@ import {
   getCreditNoteCompliance,
   getCreditNoteEinvoiceJson,
   postCreditNoteIrn,
+  postCreditNoteIrnReconcile,
+  postCreditNoteIrnCancel,
+  getFinancialNoteCompliance,
+  getFinancialNoteEinvoiceJson,
+  postFinancialNoteIrn,
+  postFinancialNoteIrnReconcile,
+  postFinancialNoteIrnCancel,
   postDeliveryChallan,
   getDeliveryChallanList,
   getDeliveryChallanDetail,
@@ -258,7 +265,9 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.get("/api/pharmacy/returns/credit-notes/:id/compliance", action("viewReturns"), getCreditNoteCompliance);
   app.get("/api/pharmacy/returns/credit-notes/:id/e-invoice/json", action("viewReturns"), getCreditNoteEinvoiceJson);
   app.post("/api/pharmacy/returns/credit-notes/:id/e-invoice/generate", action("approveReturn"), postCreditNoteIrn(false));
+  app.post("/api/pharmacy/returns/credit-notes/:id/e-invoice/reconcile", action("approveReturn"), postCreditNoteIrnReconcile);
   app.post("/api/pharmacy/returns/credit-notes/:id/e-invoice/manual", action("approveReturn"), postCreditNoteIrn(true));
+  app.post("/api/pharmacy/returns/credit-notes/:id/e-invoice/cancel", action("approveReturn"), postCreditNoteIrnCancel);
   const settlementWriteAccess = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["settle", "collect"])] };
   const settlementReadAccess = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["viewSettlements", "viewReturns", "viewWholesale", "sellWholesale"])] };
   const pdcClearHandler = await postCustomerPdcResolution("clear");
@@ -280,6 +289,15 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
     getPharmacyFinancialNotes,
   );
   app.post("/api/pharmacy/financial-notes", action("settle"), postPharmacyFinancialNote);
+  const financialNoteReadAccess = {
+    preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requireAnyPharmacyAction(["viewSettlements", "viewReturns", "viewWholesale", "sellWholesale", "viewPurchases"])],
+  };
+  app.get("/api/pharmacy/financial-notes/:id/compliance", financialNoteReadAccess, getFinancialNoteCompliance);
+  app.get("/api/pharmacy/financial-notes/:id/e-invoice/json", financialNoteReadAccess, getFinancialNoteEinvoiceJson);
+  app.post("/api/pharmacy/financial-notes/:id/e-invoice/generate", action("settle"), postFinancialNoteIrn(false));
+  app.post("/api/pharmacy/financial-notes/:id/e-invoice/reconcile", action("settle"), postFinancialNoteIrnReconcile);
+  app.post("/api/pharmacy/financial-notes/:id/e-invoice/manual", action("settle"), postFinancialNoteIrn(true));
+  app.post("/api/pharmacy/financial-notes/:id/e-invoice/cancel", action("settle"), postFinancialNoteIrnCancel);
   app.post("/api/pharmacy/opening-balances", action("openingBalances"), postOpeningBalance);
   app.get("/api/pharmacy/opening-balances/:id", action("viewSettlements"), getOpeningBalance);
   app.get("/api/pharmacy/opening-balance-operations/:key", action("viewSettlements"), getOpeningBalanceOperation);
@@ -293,17 +311,6 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
   app.put("/api/pharmacy/batches/:id/sale-control", configurePharmacyTax, pharmacySaleControlController("batch"));
   const { recordColdChainExcursion } = await import("../services/PharmacyColdChainService.ts");
   app.post("/api/pharmacy/batches/:batchId/cold-chain-excursion", action("receiveStock"), recordColdChainExcursion);
-  app.get("/api/pharmacy/schedule-x-register", action("viewReports"), async (req, reply) => {
-    const { locationId } = (req.query || {}) as { locationId?: string };
-    const { purchaseScope } = await import("../services/PharmacyPurchaseDraftService.ts");
-    const { PharmacyScheduleXRecord } = await import("../models/PharmacyScheduleXRecord.ts");
-    const scope = await purchaseScope(req, locationId);
-    const items = await PharmacyScheduleXRecord.find({ organizationId: scope.organizationId, locationId: scope.locationId })
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .lean();
-    return reply.send({ success: true, data: { items } });
-  });
   const { listDpcoCeilings, upsertDpcoCeiling } = await import("../services/PharmacyDpcoService.ts");
   app.get("/api/pharmacy/dpco-ceilings", action("viewStock"), listDpcoCeilings);
   app.post("/api/pharmacy/dpco-ceilings", action("manageCatalog"), upsertDpcoCeiling);

@@ -170,11 +170,15 @@ it("never reuses a parcel's bill and rejects changed classification or expired b
   expect((await app.inject({ method: "POST", url: "/api/pharmacy/pickups/scan", payload: { locationId: f.locationId, ticket: f.token } })).statusCode).toBe(401);
 });
 
-it("can publish a simple list before billing setup, but requires a reviewed issuer before accepting parcels", async () => {
-  const f = await fixture(); await PharmacyTaxProfile.deleteOne({ locationId: f.locationId });
+it("can publish a simple list before billing setup, but requires a reviewed issuer before accepting parcels and requires a retail licence", async () => {
+  const f = await fixture();
+  await PharmacyTaxProfile.updateOne({ locationId: f.locationId }, { $set: { pricesIncludeTax: false } });
   expect((await publish(f, true, false)).statusCode).toBe(200);
   expect((await app.inject({ method: "GET", url: `/api/public/locations/${f.slug}/medicines` })).statusCode).toBe(200);
   expect((await publish(f, true, true, 1)).statusCode).toBe(409);
+  await PharmacyTaxProfile.deleteOne({ locationId: f.locationId });
+  expect((await publish(f, true, false, 1)).statusCode).toBe(409);
+  expect((await app.inject({ method: "GET", url: `/api/public/locations/${f.slug}/medicines` })).statusCode).toBe(404);
 });
 
 it("accepts written descriptions and verified uploaded prescription images, serves them safely to staff and ticket holders, and bills custom pickups", async () => {

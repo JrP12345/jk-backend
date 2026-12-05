@@ -1,158 +1,357 @@
-export const PHARMACY_CUSTOMER_TYPES = ["retail", "distributor", "stockist", "chemist", "institution"] as const;
-export type PharmacyCustomerType = (typeof PHARMACY_CUSTOMER_TYPES)[number];
+import { CommandError } from "../services/CommandReceiptService.ts";
+import { GSTIN_REGEX, GST_STATE_CODE_REGEX, MERGED_STATE_CODES } from "./pharmacyTax.ts";
+import type { WholesaleSupplyNature } from "./pharmacyWholesaleGst.ts";
+import {
+  DRUG_LICENCE_FORM_CODES,
+  evaluateLicenceDateStatus,
+  evaluateSellerLicences,
+  normalizeStateCode,
+  type DrugLicenceFormCode,
+  type LicenceContinuationKind,
+  type LicenceStatus,
+  type SellerLicenceInputLike,
+  type SellerLicenceRecord,
+} from "./pharmacyLicences.ts";
+
+export interface ThirdPartyShipToLike {
+  legalName?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  city?: string | null;
+  pincode?: string | null;
+  stateCode?: string | null;
+  licenceNumber?: string | null;
+  licenceFormType?: string | null;
+  directionReference?: string | null;
+}
 
 export const B2B_CUSTOMER_TYPES = ["distributor", "stockist", "chemist", "institution"] as const;
-export type B2BCustomerType = (typeof B2B_CUSTOMER_TYPES)[number];
+export type B2bCustomerType = (typeof B2B_CUSTOMER_TYPES)[number];
+export const PHARMACY_CUSTOMER_TYPES = ["retail", "distributor", "stockist", "chemist", "institution"] as const;
+export type PharmacyCustomerType = (typeof PHARMACY_CUSTOMER_TYPES)[number];
+export const DRUG_LICENCE_FORM_TYPES = [
+  "20",
+  "21",
+  "20B",
+  "21B",
+  "20A",
+  "21A",
+  "20F",
+  "20G",
+  "ndps_chemist",
+  "ndps_dealer",
+  "ndps_rmi",
+  "20B_21B",
+  "20_21",
+  "institutional",
+  "other",
+] as const;
 
-export const DRUG_LICENCE_FORM_TYPES = ["20B_21B", "20_21", "institutional", "other"] as const;
-export type DrugLicenceFormType = (typeof DRUG_LICENCE_FORM_TYPES)[number];
+export type BuyerDrugLicenceFormType =
+  | Exclude<DrugLicenceFormCode, "other">
+  | "20B_21B"
+  | "20_21"
+  | "institutional"
+  | "other";
 
-const statePattern = /^(0[1-9]|[12][0-9]|3[0-8])$/;
-const gstPattern = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
-
-export function isB2BCustomerType(value: unknown): value is B2BCustomerType {
-  return typeof value === "string" && (B2B_CUSTOMER_TYPES as readonly string[]).includes(value);
-}
-
-export interface SellerProfileSnapshot {
-  dispensaryMode?: string | null;
-  registration?: string | null;
+export interface WholesaleSellerProfileLike {
+  legalName?: string | null;
   stateCode?: string | null;
-  gstin?: string | null;
+  locationId?: unknown;
+  dispensaryMode?: string | null;
+  medicalPractitionerRegNo?: string | null;
   drugLicenceNumbers?: string[] | null;
   wholesaleDrugLicenceNumbers?: string[] | null;
+  drugLicences?: SellerLicenceInputLike[] | null;
 }
 
-export interface PharmacyCapabilitySnapshot {
-  enabled?: boolean | null;
-  retailEnabled?: boolean | null;
-  wholesaleEnabled?: boolean | null;
-}
-
-export interface BuyerPartySnapshot {
-  archived?: boolean | null;
-  kinds?: string[] | null;
+export interface WholesalePartyLike {
+  name?: string | null;
   customerType?: string | null;
   gstRegistration?: string | null;
   gstin?: string | null;
   stateCode?: string | null;
   shippingStateCode?: string | null;
-  licence?: { number?: string | null; validUntil?: string | null; formType?: string | null } | null;
+  archived?: boolean | null;
+  licence?: {
+    number?: string | null;
+    validUntil?: string | null;
+    formType?: BuyerDrugLicenceFormType | string | null;
+    stateCode?: string | null;
+    retentionPaidAt?: string | null;
+    retentionReceiptRef?: string | null;
+    nextRetentionDue?: string | null;
+    continuationKind?: LicenceContinuationKind | null;
+    continuationRef?: string | null;
+    continuationSubmittedOn?: string | null;
+    status?: LicenceStatus | null;
+  } | null;
 }
 
-/** Validate seller wholesale authorisation under Indian GST and Drugs & Cosmetics Rules (Form 20B/21B). */
+export interface WholesaleEligibilityResult {
+  eligible: boolean;
+  reasons: string[];
+  sellerEligible: boolean;
+  sellerReasons: string[];
+  buyerEligible: boolean;
+  buyerReasons: string[];
+  buyerStateCode?: string;
+  inGracePeriod?: boolean;
+}
+
+function defaultTodayKey(): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+}
+
+const BUYER_FORMS_BY_CUSTOMER_TYPE: Record<B2bCustomerType, string[]> = {
+  distributor: ["20B", "21B", "20B_21B", "20G", "ndps_dealer"],
+  stockist: ["20B", "21B", "20B_21B", "20G", "ndps_dealer"],
+  chemist: ["20", "21", "20_21", "20B", "21B", "20B_21B", "20F", "20G", "ndps_chemist", "ndps_dealer"],
+  institution: ["institutional", "20", "21", "20_21", "20B", "21B", "20B_21B", "20F", "ndps_rmi"],
+};
+
+function requiredBuyerFormsForMedicine(
+  customerType: B2bCustomerType,
+  scheduleType?: string,
+  requiresScheduleC?: boolean,
+): string[] {
+  const schedule = scheduleType || "general";
+  if (schedule === "narcotic") {
+    if (customerType === "distributor" || customerType === "stockist") return ["ndps_dealer"];
+    if (customerType === "chemist") return ["ndps_chemist", "ndps_dealer"];
+    return ["ndps_rmi", "ndps_chemist"];
+  }
+  if (schedule === "schedule_x") {
+    if (customerType === "distributor" || customerType === "stockist") return ["20G"];
+    if (customerType === "chemist") return ["20F", "20G"];
+    return ["20F"];
+  }
+  if (requiresScheduleC) {
+    return ["21", "20_21", "21B", "20B_21B", "institutional"].filter(form =>
+      BUYER_FORMS_BY_CUSTOMER_TYPE[customerType].includes(form),
+    );
+  }
+  return ["20", "20_21", "20B", "20B_21B", "institutional"].filter(form =>
+    BUYER_FORMS_BY_CUSTOMER_TYPE[customerType].includes(form),
+  );
+}
+
 export function validateSellerWholesaleAuthorisation(
-  profile: SellerProfileSnapshot | null | undefined,
-  capability: PharmacyCapabilitySnapshot | null | undefined,
-) {
+  profile: WholesaleSellerProfileLike | null | undefined,
+  capability: { enabled?: boolean; wholesaleEnabled?: boolean } | null | undefined,
+  todayKey = defaultTodayKey(),
+  opts: { scheduleType?: string; requiresScheduleC?: boolean; locationId?: string | null } = {},
+): { eligible: boolean; reasons: string[]; matchedLicence?: SellerLicenceRecord; inGracePeriod?: boolean } {
   const reasons: string[] = [];
-  if (!capability?.enabled) reasons.push("Pharmacy operations must be enabled at this location.");
-  if (!capability?.wholesaleEnabled) reasons.push("Outbound wholesale / B2B billing is not enabled in branch pharmacy settings.");
+
+  if (!capability?.enabled || !capability?.wholesaleEnabled) {
+    reasons.push("Branch wholesale capability is disabled");
+    return { eligible: false, reasons };
+  }
   if (!profile) {
-    reasons.push("Branch issuer and tax profile must be reviewed before wholesale billing.");
+    reasons.push("Pharmacy issuer and drug-licence profile is missing");
     return { eligible: false, reasons };
   }
   if (profile.dispensaryMode === "schedule_k_practitioner") {
-    reasons.push("Schedule K Item 5 clinic practitioner dispensaries are restricted to own-patient supply and cannot issue wholesale B2B supplies.");
+    reasons.push("Schedule K practitioner mode covers own-patient clinical dispensing only; wholesale billing requires licensed wholesale forms");
+    return { eligible: false, reasons };
   }
-  if (profile.registration !== "regular") {
-    reasons.push("Wholesale B2B GST invoicing requires a Regular GST registration (Composition and Unregistered profiles are ineligible).");
+
+  const check = evaluateSellerLicences(profile, todayKey, {
+    channel: "wholesale",
+    scheduleType: opts.scheduleType || "general",
+    requiresScheduleC: opts.requiresScheduleC,
+    locationId: opts.locationId ?? (profile.locationId ? String(profile.locationId) : undefined),
+    stateCode: profile.stateCode,
+  });
+
+  if (!check.eligible) {
+    return { eligible: false, reasons: check.reasons };
   }
-  if (!statePattern.test(profile.stateCode || "") || !gstPattern.test(profile.gstin || "") || profile.gstin!.slice(0, 2) !== profile.stateCode) {
-    reasons.push("Seller GSTIN and 2-digit state code must be valid and consistent.");
-  }
-  if (!Array.isArray(profile.wholesaleDrugLicenceNumbers) || !profile.wholesaleDrugLicenceNumbers.some(v => typeof v === "string" && v.trim().length >= 3)) {
-    reasons.push("Record at least one valid wholesale drug licence number (Form 20B / 21B) in the branch issuer profile.");
-  }
-  return { eligible: reasons.length === 0, reasons };
+  return {
+    eligible: true,
+    reasons: [],
+    matchedLicence: check.matchedLicence,
+    inGracePeriod: check.inGracePeriod,
+  };
 }
 
-/** Validate buyer B2B eligibility under Indian Drugs & Cosmetics Rules (Rule 65) and GST Place of Supply rules. */
 export function validateBuyerWholesaleEligibility(
-  party: BuyerPartySnapshot | null | undefined,
+  party: WholesalePartyLike | null | undefined,
   todayKey: string,
-) {
+  opts: {
+    scheduleType?: string;
+    requiresScheduleC?: boolean;
+    shippingStateCode?: string;
+    supplyNature?: WholesaleSupplyNature;
+    thirdPartyShipTo?: ThirdPartyShipToLike;
+  } = {},
+): { eligible: boolean; reasons: string[]; buyerStateCode?: string; inGracePeriod?: boolean } {
   const reasons: string[] = [];
+
   if (!party) {
-    return { eligible: false, reasons: ["Business customer record not found."], buyerStateCode: null as string | null, shippingStateCode: null as string | null };
+    reasons.push("Buyer party record is missing");
+    return { eligible: false, reasons };
   }
-  if (party.archived) reasons.push("Archived business parties cannot receive wholesale supplies.");
-  if (!Array.isArray(party.kinds) || !party.kinds.includes("customer")) {
-    reasons.push("Party must have the customer role enabled.");
+  if (party.archived) {
+    reasons.push("Buyer party record is archived");
+    return { eligible: false, reasons };
   }
-  if (!isB2BCustomerType(party.customerType)) {
-    reasons.push("Customer type must be distributor, stockist, chemist, or eligible institution.");
+  if (!party.customerType || !B2B_CUSTOMER_TYPES.includes(party.customerType as B2bCustomerType)) {
+    reasons.push("Customer type must be a B2B pharmacy buyer (distributor, stockist, chemist, or institution)");
+    return { eligible: false, reasons };
+  }
+  const customerType = party.customerType as B2bCustomerType;
+  const licenceNumber = party.licence?.number?.trim() || "";
+  if (licenceNumber.length < 3) {
+    reasons.push("Buyer drug licence number is required for wholesale pharmaceutical supply");
+    return { eligible: false, reasons };
   }
 
-  const buyerStateCode = party.stateCode || (party.gstin && gstPattern.test(party.gstin) ? party.gstin.slice(0, 2) : null);
-  if (!buyerStateCode || !statePattern.test(buyerStateCode)) {
-    reasons.push("Buyer 2-digit GST state code is required for Place of Supply.");
+  const formType = String(party.licence?.formType || "").trim();
+  const knownBuyerForms = new Set<string>([
+    ...DRUG_LICENCE_FORM_CODES,
+    "20B_21B",
+    "20_21",
+    "institutional",
+  ]);
+  if (!formType || !knownBuyerForms.has(formType) || formType === "other" || formType === "20A" || formType === "21A") {
+    reasons.push(
+      formType === "20A" || formType === "21A"
+        ? `Buyer restricted retail Form ${formType} cannot purchase wholesale drugs`
+        : "Buyer drug licence must specify an eligible statutory form type (e.g. 20, 21, 20_21, 20B, 21B, 20B_21B, institutional)",
+    );
+    return { eligible: false, reasons };
   }
-  if (party.gstRegistration === "registered") {
-    if (!gstPattern.test(party.gstin || "")) {
-      reasons.push("Registered B2B buyer requires a valid 15-character GSTIN.");
-    } else if (buyerStateCode && party.gstin!.slice(0, 2) !== buyerStateCode) {
-      reasons.push("Buyer GSTIN prefix does not match buyer state code.");
+
+  if (!BUYER_FORMS_BY_CUSTOMER_TYPE[customerType].includes(formType)) {
+    reasons.push(`Buyer licence form '${formType}' is not valid for B2B customer type '${customerType}'`);
+    return { eligible: false, reasons };
+  }
+
+  const dateStatus = evaluateLicenceDateStatus(party.licence, todayKey);
+  if (!dateStatus.valid) {
+    reasons.push(dateStatus.reason || "Buyer drug licence validity / retention evidence is missing or expired");
+    return { eligible: false, reasons };
+  }
+
+  const supplyNature: WholesaleSupplyNature = opts.supplyNature || "ordinary_delivery";
+  const buyerLicenceState = normalizeStateCode(party.licence?.stateCode);
+  let expectedBuyerState: string;
+
+  if (supplyNature === "third_party_bill_to_ship_to") {
+    expectedBuyerState = normalizeStateCode(party.stateCode || party.gstin?.slice(0, 2));
+    if (!expectedBuyerState || buyerLicenceState !== expectedBuyerState) {
+      reasons.push(
+        `Bill-To buyer drug licence premises state (${buyerLicenceState || "unconfigured"}) must match Bill-To billing state (${expectedBuyerState || "unconfigured"})`,
+      );
+      return { eligible: false, reasons };
+    }
+    const consignee = opts.thirdPartyShipTo;
+    const consigneeState = normalizeStateCode(consignee?.stateCode || opts.shippingStateCode);
+    if (!consignee || !consignee.legalName?.trim() || !consignee.address?.trim() || !consignee.directionReference?.trim()) {
+      reasons.push("Third-party Bill-To / Ship-To supply (IGST Sec 10(1)(b)) requires consignee legal name, delivery address, and buyer direction reference");
+      return { eligible: false, reasons };
+    }
+    if (!consigneeState || MERGED_STATE_CODES[consigneeState] || !GST_STATE_CODE_REGEX.test(consigneeState)) {
+      reasons.push("Third-party consignee Ship-To requires a valid 2-digit Indian GST state/territory code");
+      return { eligible: false, reasons };
+    }
+    if (consignee.gstin?.trim()) {
+      const cGstin = consignee.gstin.trim().toUpperCase();
+      if (!GSTIN_REGEX.test(cGstin) || cGstin.slice(0, 2) !== consigneeState) {
+        reasons.push("Third-party consignee GSTIN must be valid and match consignee Ship-To stateCode");
+        return { eligible: false, reasons };
+      }
+    }
+    const cLic = String(consignee.licenceNumber || "").trim();
+    const cForm = String(consignee.licenceFormType || "").trim();
+    if (cLic.length < 3 || !knownBuyerForms.has(cForm) || cForm === "other" || cForm === "20A" || cForm === "21A") {
+      reasons.push("Third-party pharmaceutical consignee must record an eligible drug licence number and statutory form type");
+      return { eligible: false, reasons };
+    }
+  } else if (supplyNature === "counter_pickup") {
+    expectedBuyerState = normalizeStateCode(party.stateCode || party.gstin?.slice(0, 2));
+    if (!expectedBuyerState || buyerLicenceState !== expectedBuyerState) {
+      reasons.push(
+        `Buyer drug licence premises state (${buyerLicenceState || "unconfigured"}) must match buyer state (${expectedBuyerState || "unconfigured"})`,
+      );
+      return { eligible: false, reasons };
+    }
+  } else {
+    expectedBuyerState = normalizeStateCode(opts.shippingStateCode || party.shippingStateCode || party.stateCode);
+    if (!expectedBuyerState || buyerLicenceState !== expectedBuyerState) {
+      reasons.push(
+        `Buyer drug licence premises state (${buyerLicenceState || "unconfigured"}) must match buyer delivery/billing state (${expectedBuyerState || "unconfigured"})`,
+      );
+      return { eligible: false, reasons };
     }
   }
-  if (party.shippingStateCode && !statePattern.test(party.shippingStateCode)) {
-    reasons.push("Shipping state code must be a valid 2-digit Indian state code.");
+
+  if (opts.scheduleType || opts.requiresScheduleC !== undefined) {
+    const allowedForms = requiredBuyerFormsForMedicine(customerType, opts.scheduleType, opts.requiresScheduleC);
+    if (!allowedForms.includes(formType)) {
+      reasons.push(
+        `Buyer licence form '${formType}' does not cover ${opts.requiresScheduleC ? "Schedule C/C1 " : ""}${opts.scheduleType || "general"} wholesale supply (requires: ${allowedForms.join(" / ")})`,
+      );
+      return { eligible: false, reasons };
+    }
   }
 
-  const licenceNumber = party.licence?.number?.trim();
-  const licenceForm = party.licence?.formType;
-  const validUntil = party.licence?.validUntil;
+  return { eligible: true, reasons: [], buyerStateCode: expectedBuyerState, inGracePeriod: dateStatus.inGracePeriod };
+}
 
-  if (!licenceNumber || licenceNumber.length < 3) {
-    reasons.push(
-      party.customerType === "institution"
-        ? "Eligible institutional buyer requires a drug licence or hospital/clinical registration number."
-        : "Buyer drug licence number is required for wholesale drug supply.",
-    );
+export function buildWholesaleControlledContext(
+  party: { licence?: { number?: string | null; formType?: string | null; stateCode?: string | null } | null },
+  sx: unknown,
+) {
+  if (!sx || typeof sx !== "object") return {};
+  const raw = sx as Record<string, unknown>;
+  const verifiedNumber = String(party.licence?.number || "").trim();
+  if (typeof raw.buyerLicenceNumber === "string" && raw.buyerLicenceNumber.trim()) {
+    const submitted = raw.buyerLicenceNumber.trim().toUpperCase().replace(/\s+/g, "");
+    const expected = verifiedNumber.toUpperCase().replace(/\s+/g, "");
+    if (!expected || submitted !== expected) {
+      throw new CommandError(409, "Submitted buyer drug licence number does not match the verified buyer party licence on record");
+    }
   }
-  if (validUntil && validUntil < todayKey) {
-    reasons.push(`Buyer drug licence expired on ${validUntil}.`);
-  }
-  if ((party.customerType === "distributor" || party.customerType === "stockist") && licenceForm && licenceForm !== "20B_21B") {
-    reasons.push("Distributors and stockists require a Form 20B / 21B wholesale drug licence.");
-  }
-  if (party.customerType === "chemist" && licenceForm && !["20_21", "20B_21B"].includes(licenceForm)) {
-    reasons.push("Retail chemists require a Form 20 / 21 or Form 20B / 21B drug licence.");
-  }
-
   return {
-    eligible: reasons.length === 0,
-    reasons,
-    buyerStateCode: buyerStateCode && statePattern.test(buyerStateCode) ? buyerStateCode : null,
-    shippingStateCode: party.shippingStateCode && statePattern.test(party.shippingStateCode) ? party.shippingStateCode : null,
+    vaultCustodyVerified: raw.vaultCustodyVerified === true,
+    ...(typeof raw.signedIndentRef === "string" ? { signedIndentRef: raw.signedIndentRef } : {}),
+    ...(typeof raw.consignmentNoteRef === "string" ? { consignmentNoteRef: raw.consignmentNoteRef } : {}),
+    buyerLicenceNumber: verifiedNumber,
+    ...(party.licence?.formType ? { buyerLicenceForm: String(party.licence.formType) } : {}),
+    ...(party.licence?.stateCode ? { buyerLicenceStateCode: String(party.licence.stateCode) } : {}),
   };
 }
 
 export function evaluateWholesaleEligibility(params: {
-  sellerProfile: SellerProfileSnapshot | null | undefined;
-  capability: PharmacyCapabilitySnapshot | null | undefined;
-  party: BuyerPartySnapshot | null | undefined;
+  sellerProfile: WholesaleSellerProfileLike | null | undefined;
+  capability: { enabled?: boolean; wholesaleEnabled?: boolean } | null | undefined;
+  party: WholesalePartyLike | null | undefined;
   todayKey: string;
-}) {
-  const seller = validateSellerWholesaleAuthorisation(params.sellerProfile, params.capability);
-  const buyer = validateBuyerWholesaleEligibility(params.party, params.todayKey);
-  const effectiveBuyerState = buyer.shippingStateCode || buyer.buyerStateCode;
-  const sellerState = params.sellerProfile?.stateCode;
-  const placeOfSupplyMode =
-    sellerState && effectiveBuyerState && statePattern.test(sellerState) && statePattern.test(effectiveBuyerState)
-      ? sellerState === effectiveBuyerState
-        ? ("intra_state" as const)
-        : ("inter_state" as const)
-      : null;
-
+  scheduleType?: string;
+  requiresScheduleC?: boolean;
+  locationId?: string | null;
+}): WholesaleEligibilityResult {
+  const seller = validateSellerWholesaleAuthorisation(params.sellerProfile, params.capability, params.todayKey, {
+    scheduleType: params.scheduleType,
+    requiresScheduleC: params.requiresScheduleC,
+    locationId: params.locationId,
+  });
+  const buyer = validateBuyerWholesaleEligibility(params.party, params.todayKey, {
+    scheduleType: params.scheduleType,
+    requiresScheduleC: params.requiresScheduleC,
+  });
+  const reasons = [...seller.reasons, ...buyer.reasons];
   return {
-    sellerEligible: seller.eligible,
-    buyerEligible: buyer.eligible,
     eligible: seller.eligible && buyer.eligible,
+    reasons,
+    sellerEligible: seller.eligible,
     sellerReasons: seller.reasons,
+    buyerEligible: buyer.eligible,
     buyerReasons: buyer.reasons,
-    placeOfSupplyMode,
     buyerStateCode: buyer.buyerStateCode,
-    shippingStateCode: buyer.shippingStateCode,
+    inGracePeriod: seller.inGracePeriod || buyer.inGracePeriod,
   };
 }

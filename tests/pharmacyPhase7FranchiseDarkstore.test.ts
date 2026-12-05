@@ -8,6 +8,8 @@ import { Medicine } from "../models/Medicine.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
 import { PharmacyGlobalProduct } from "../models/PharmacyGlobalProduct.ts";
+import { PharmacyProfessionalReview } from "../models/PharmacyProfessionalReview.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
@@ -40,6 +42,7 @@ async function setupOrg(name: string) {
     "PHARMACY_MANAGE_PURCHASES",
     "PHARMACY_VIEW_SALES",
     "PHARMACY_SELL",
+    "PHARMACY_DISPENSE_RESTRICTED",
     "PHARMACY_VIEW_REPORTS",
   ];
   const roleName = `fd_role_${uid()}`;
@@ -55,6 +58,46 @@ async function setupOrg(name: string) {
     role: roleName,
     email: user.email!,
     organization_id: organizationId,
+  });
+
+  await PharmacyTaxProfile.create({
+    organizationId,
+    locationId,
+    revision: 1,
+    registration: "regular",
+    legalName: `${name} Pharmacy`,
+    address: "SG Highway, Ahmedabad",
+    city: "Ahmedabad",
+    pincode: "380015",
+    stateCode: "24",
+    gstin: "24AAACE1234F1Z5",
+    drugLicenceNumbers: ["GJ-20-700", "GJ-21-701"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-700", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-701", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+    ],
+    authorisedSignatory: "Darkstore Signatory",
+    reviewReference: "REV-FD-1",
+    minimumHsnDigits: 4,
+    electronicReportingRequired: false,
+    pricesIncludeTax: true,
+    confirmedAt: new Date(),
+    confirmedBy: user._id,
+  });
+  await PharmacyProfessionalReview.create({
+    organizationId,
+    locationId,
+    userId: user.id,
+    profession: "pharmacist",
+    registrationNumber: "GJ-PHARM-7701",
+    council: "Gujarat Pharmacy Council",
+    address: "Ahmedabad, Gujarat",
+    reviewReference: "REV-PHARM-FD-1",
+    validUntil: new Date("2099-12-31"),
+    active: true,
+    revision: 1,
+    confirmedBy: user.id,
+    confirmedAt: new Date(),
   });
   return { organizationId, locationId, userId: user.id, token: session.accessToken };
 }
@@ -165,6 +208,8 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
       genericName: "Amox",
       category: "tablet",
       scheduleType: "schedule_h",
+      dispensingRevision: 1,
+      dispensingReview: { scheduleType: "schedule_h", confirmedAt: new Date(), confirmedBy: ctx.userId, reviewReference: "DISP-FD-A" },
       binLocation: "B-04",
       price: 100,
       stockQuantity: 10,
@@ -200,6 +245,50 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
     });
     expect(unapprovedWave.statusCode).toBe(409);
 
+    // Client-side boolean alone without an approved prescription must fail closed
+    const missingRxWave = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/courier/wave-pick",
+      headers: auth,
+      payload: {
+        locationId: ctx.locationId,
+        waveCode: "W01-BYPASS",
+        recipientName: "Online Customer",
+        recipientPincode: "380015",
+        pharmacistApproved: true,
+        lines: [
+          { medicineId: medA.id, quantity: 2 },
+          { medicineId: medB.id, quantity: 1 },
+        ],
+      },
+    });
+    expect(missingRxWave.statusCode).toBe(409);
+
+    const extRxRes = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/external-prescriptions",
+      headers: { ...auth, "idempotency-key": `rx-${uid()}` },
+      payload: {
+        locationId: ctx.locationId,
+        reference: `RX-DS-${uid()}`,
+        issuedOn: new Date().toISOString().slice(0, 10),
+        validUntil: "2099-12-31",
+        patientName: "Online Customer",
+        patientAddress: "Navrangpura, Ahmedabad",
+        patientPhone: "9876543210",
+        prescriberName: "Dr. Desai",
+        prescriberAddress: "Ellisbridge Clinic, Ahmedabad",
+        prescriberRegistration: "GMC-44120",
+        prescriberCouncil: "Gujarat Medical Council",
+        prescriberReviewReference: "REV-RMP-DS1",
+        sourceReference: "Scanned signed Rx RX-DS-1",
+        reviewConfirmed: true,
+        lines: [{ medicineId: medA.id, quantity: 5, expectedUnitVersion: 1, expectedDispensingRevision: 1, instructions: "1 tab BD" }],
+      },
+    });
+    expect(extRxRes.statusCode, extRxRes.body).toBe(201);
+    const externalPrescriptionId = extRxRes.json().data.id;
+
     const waveRes = await app.inject({
       method: "POST",
       url: "/api/pharmacy/courier/wave-pick",
@@ -210,13 +299,14 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
         recipientName: "Online Customer",
         recipientPincode: "380015",
         pharmacistApproved: true,
+        externalPrescriptionId,
         lines: [
           { medicineId: medA.id, quantity: 2 },
           { medicineId: medB.id, quantity: 1 },
         ],
       },
     });
-    expect(waveRes.statusCode).toBe(201);
+    expect(waveRes.statusCode, waveRes.body).toBe(201);
     expect(waveRes.json().data.pickLines[0].binLocation).toBe("A-01");
     expect(waveRes.json().data.pickLines[1].binLocation).toBe("B-04");
     const shipmentId = waveRes.json().data._id;

@@ -23,7 +23,14 @@ import { PharmacySaveTimings } from "./PharmacySaveTimings.ts";
 import { prepareWholesaleSale } from "./PharmacyWholesaleQuoteService.ts";
 import { identifier } from "../schemas/pharmacyPurchases.ts";
 import { buildB2bInvoicePdf } from "../utilities/b2bInvoicePdf.ts";
+import { resolveSellerDrugLicenceNumbers, resolveSellerWholesaleLicenceNumbers } from "../utilities/pharmacyLicences.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import {
+  buildWholesaleControlledContext,
+  validateBuyerWholesaleEligibility,
+} from "../utilities/pharmacyWholesaleEligibility.ts";
+import { resolvePharmacyDocumentKind } from "../utilities/pharmacyTax.ts";
 import { allocatePharmacyInvoiceNumber, indiaFinancialYear } from "../utilities/invoiceNumber.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
@@ -86,6 +93,13 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
       !(await pharmacyRequestAllows(req, "overrideCreditPolicy"))
     ) {
       throw new CommandError(403, "Authorised commercial credit override permission is required");
+    }
+    if (
+      input.scheduleXControl?.vaultCustodyVerified === true &&
+      req.user?.role !== "root" &&
+      !(await pharmacyRequestAllows(req, "dispense"))
+    ) {
+      throw new CommandError(403, "Controlled medicine permission (PHARMACY_DISPENSE_RESTRICTED) is required");
     }
     return scope;
   });
@@ -269,9 +283,10 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
           const dispenseId = new mongoose.Types.ObjectId();
           const calculation = prepared.calculation;
           const totals = calculation.totals;
-          const hasTax = prepared.preparedLines.some(l => l.gstRate > 0);
-          const hasExempt = prepared.preparedLines.some(l => l.gstRate === 0);
-          const documentKind = !hasTax ? "bill_of_supply" : hasExempt ? "invoice_cum_bill_of_supply" : "tax_invoice";
+          const documentKind = resolvePharmacyDocumentKind(
+            issuer.registration,
+            prepared.preparedLines.map(l => l.taxTreatment),
+          );
           const compliancePolicy = evaluateCompliancePolicy({
             sellerProfile: issuer,
             buyerGstRegistration: party.gstRegistration,
@@ -292,6 +307,18 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
               "Live B2B invoice issuance is restricted because mandatory GST e-Invoicing / electronic reporting integration is not yet connected for this branch.",
             );
           }
+          const finalShippingStateCode = input.dispatch?.shippingStateCode || prepared.effectiveShippingStateCode;
+          if (input.dispatch?.shippingStateCode) {
+            const dispatchTodayKey = locationDateKey(issuedAt, await getLocationTimezone(scope.locationId));
+            const dispatchBuyerCheck = validateBuyerWholesaleEligibility(party, dispatchTodayKey, {
+              shippingStateCode: input.dispatch.shippingStateCode,
+              supplyNature: input.supplyNature,
+              thirdPartyShipTo: input.thirdPartyShipTo,
+            });
+            if (!dispatchBuyerCheck.eligible) {
+              throw new CommandError(409, dispatchBuyerCheck.reasons[0]);
+            }
+          }
           if (compliancePolicy.eInvoiceApplicable || compliancePolicy.eWayBillApplicable) {
             assertMandatoryRegistrationForCompliance({
               sellerProfile: issuer,
@@ -306,7 +333,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
                 shippingAddress: input.dispatch?.shippingAddress || prepared.effectiveShippingAddress,
                 shippingCity: (input.dispatch?.shippingCity || prepared.effectiveShippingCity) ?? undefined,
                 shippingPinCode: (input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode) ?? undefined,
-                shippingStateCode: input.dispatch?.shippingStateCode || prepared.taxContext.placeOfSupplyStateCode,
+                shippingStateCode: finalShippingStateCode,
               },
               documentNumber: "PRECHECK",
               requireEinvoiceFields: compliancePolicy.eInvoiceApplicable,
@@ -340,14 +367,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
               const calcLine = calculation.lines[i];
               const dispenseLineId = new mongoose.Types.ObjectId();
 
-              const sx = input.scheduleXControl;
-              const sxFields = sx && typeof sx === "object" ? {
-                vaultCustodyVerified: sx.vaultCustodyVerified === true,
-                ...(typeof sx.signedIndentRef === "string" ? { signedIndentRef: sx.signedIndentRef } : {}),
-                buyerLicenceNumber: typeof sx.buyerLicenceNumber === "string" && sx.buyerLicenceNumber.trim()
-                  ? sx.buyerLicenceNumber.trim()
-                  : String(party.licence?.number || ""),
-              } : {};
+              const sxFields = buildWholesaleControlledContext(party, input.scheduleXControl);
               if (prepared.billingOnly) {
                 const reviewed = await prepareRestrictedSupply(line.medicineId, scope.locationId, line.quantity, {
                   organizationId: scope.organizationId,
@@ -356,6 +376,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
                   dispensedBy: scope.actorId,
                   dispensedAt: issuedAt,
                   wholesaleSale: true,
+                  channel: "wholesale",
                   ...sxFields,
                 });
                 await recordRestrictedSupply(
@@ -378,6 +399,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
                     dispensedBy: scope.actorId,
                     dispensedAt: issuedAt,
                     wholesaleSale: true,
+                    channel: "wholesale",
                     notes: supplyNotes,
                     ...sxFields,
                     wholesaleSupply: {
@@ -488,6 +510,17 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
 
           const finishDocuments = timings.start("documents");
           const numbering = await allocatePharmacyInvoiceNumber(scope.locationId, issuedAt);
+          if (input.dispatch?.shippingStateCode) {
+            const dispatchTodayKey = locationDateKey(issuedAt, await getLocationTimezone(scope.locationId));
+            const dispatchBuyerCheck = validateBuyerWholesaleEligibility(party, dispatchTodayKey, {
+              shippingStateCode: input.dispatch.shippingStateCode,
+              supplyNature: input.supplyNature,
+              thirdPartyShipTo: input.thirdPartyShipTo,
+            });
+            if (!dispatchBuyerCheck.eligible) {
+              throw new CommandError(409, dispatchBuyerCheck.reasons[0]);
+            }
+          }
           if (compliancePolicy.eInvoiceApplicable || compliancePolicy.eWayBillApplicable) {
             assertMandatoryRegistrationForCompliance({
               sellerProfile: issuer,
@@ -502,7 +535,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
                 shippingAddress: input.dispatch?.shippingAddress || prepared.effectiveShippingAddress,
                 shippingCity: (input.dispatch?.shippingCity || prepared.effectiveShippingCity) ?? undefined,
                 shippingPinCode: (input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode) ?? undefined,
-                shippingStateCode: input.dispatch?.shippingStateCode || prepared.taxContext.placeOfSupplyStateCode,
+                shippingStateCode: finalShippingStateCode,
               },
               documentNumber: numbering.invoiceNumber,
               requireEinvoiceFields: compliancePolicy.eInvoiceApplicable,
@@ -518,7 +551,10 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
             supplyMode: "wholesale_b2b",
             signatureMode: "manual_on_print",
             supplyType: prepared.taxContext.supplyType,
+            supplyNature: prepared.taxContext.supplyNature,
+            placeOfSupplyRule: prepared.taxContext.placeOfSupplyRule,
             supplyBasis: prepared.taxContext.supplyBasis,
+            ...(input.thirdPartyShipTo ? { thirdPartyShipTo: input.thirdPartyShipTo } : {}),
             ewayBillAdvisory: totals.payablePaise > 5_000_000 || compliancePolicy.eWayBillApplicable,
             issuer: {
               legalName: issuer.legalName,
@@ -528,8 +564,8 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
               stateCode: issuer.stateCode,
               gstin: issuer.gstin,
               registration: issuer.registration,
-              drugLicenceNumbers: [...(issuer.drugLicenceNumbers || [])],
-              wholesaleDrugLicenceNumbers: [...(issuer.wholesaleDrugLicenceNumbers || [])],
+              drugLicenceNumbers: resolveSellerDrugLicenceNumbers(issuer),
+              wholesaleDrugLicenceNumbers: resolveSellerWholesaleLicenceNumbers(issuer),
               authorisedSignatory: issuer.wholesaleAuthorisedSignatory || issuer.authorisedSignatory,
             },
             recipient: {
@@ -545,7 +581,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
               ...(input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode
                 ? { shippingPincode: input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode }
                 : {}),
-              shippingStateCode: input.dispatch?.shippingStateCode || prepared.taxContext.placeOfSupplyStateCode,
+              shippingStateCode: finalShippingStateCode,
               ...(party.gstin ? { gstin: party.gstin } : {}),
               gstRegistration: party.gstRegistration,
               customerType: party.customerType,
@@ -592,7 +628,7 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
             ...(input.dispatch?.shippingCity || prepared.effectiveShippingCity
               ? { shippingCity: input.dispatch?.shippingCity || prepared.effectiveShippingCity }
               : {}),
-            shippingStateCode: input.dispatch?.shippingStateCode || prepared.taxContext.placeOfSupplyStateCode,
+            shippingStateCode: finalShippingStateCode,
             ...(input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode
               ? { shippingPinCode: input.dispatch?.shippingPinCode || prepared.effectiveShippingPinCode }
               : {}),

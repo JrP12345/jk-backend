@@ -29,7 +29,10 @@ import { evaluateCompliancePolicy, assertMandatoryRegistrationForCompliance } fr
 import { loadCustomerLedgerSnapshot } from "../utilities/pharmacyCustomerLedger.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { counterInvoiceDocument } from "../utilities/pharmacyInvoiceDocument.ts";
-import { validateBuyerWholesaleEligibility, validateSellerWholesaleAuthorisation } from "../utilities/pharmacyWholesaleEligibility.ts";
+import { resolvePharmacyDocumentKind, UTGST_STATE_CODES } from "../utilities/pharmacyTax.ts";
+import { buildWholesaleControlledContext, validateBuyerWholesaleEligibility, validateSellerWholesaleAuthorisation } from "../utilities/pharmacyWholesaleEligibility.ts";
+import { resolveSellerDrugLicenceNumbers, resolveSellerWholesaleLicenceNumbers, validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { assertControlledWorkflowAllowed, isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY, type CalculationLine } from "./InvoiceCalculationService.ts";
@@ -172,10 +175,13 @@ function parseChallanIssueInput(raw: unknown) {
     "expectedInventoryMode",
     "movementReason",
     "reasonNotes",
+    "supplyNature",
+    "thirdPartyShipTo",
     "shippingStateCode",
     "shippingAddress",
     "shippingCity",
     "shippingPinCode",
+    "scheduleXControl",
     "dispatch",
     "invoiceDiscountPaise",
     "roundOffPaise",
@@ -194,10 +200,13 @@ function parseChallanIssueInput(raw: unknown) {
     locationId: body.locationId,
     customerId: body.customerId,
     ...(body.expectedInventoryMode !== undefined ? { expectedInventoryMode: body.expectedInventoryMode } : {}),
+    ...(body.supplyNature !== undefined ? { supplyNature: body.supplyNature } : {}),
+    ...(body.thirdPartyShipTo !== undefined ? { thirdPartyShipTo: body.thirdPartyShipTo } : {}),
     ...(body.shippingStateCode !== undefined ? { shippingStateCode: body.shippingStateCode } : {}),
     ...(body.shippingAddress !== undefined ? { shippingAddress: body.shippingAddress } : {}),
     ...(body.shippingCity !== undefined ? { shippingCity: body.shippingCity } : {}),
     ...(body.shippingPinCode !== undefined ? { shippingPinCode: body.shippingPinCode } : {}),
+    ...(body.scheduleXControl !== undefined ? { scheduleXControl: body.scheduleXControl } : {}),
     invoiceDiscountPaise: body.invoiceDiscountPaise ?? 0,
     roundOffPaise: body.roundOffPaise ?? 0,
     lines: body.lines,
@@ -255,7 +264,10 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
           throw new CommandError(409, "Branch tax profile changed or is missing; reload before issuing challan");
         }
 
-        const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location.pharmacyCapability);
+        const issuedAt = new Date();
+        const timezone = await getLocationTimezone(scope.locationId);
+        const todayKey = locationDateKey(issuedAt, timezone);
+        const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location.pharmacyCapability, todayKey, { locationId: scope.locationId });
         if (!sellerAuth.eligible) throw new CommandError(409, sellerAuth.reasons[0]);
 
         const party = await PharmacyParty.findOneAndUpdate(
@@ -272,11 +284,20 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
         );
         if (!party) throw new CommandError(409, "Business consignee changed or is unavailable");
 
-        const issuedAt = new Date();
-        const timezone = await getLocationTimezone(scope.locationId);
-        const todayKey = locationDateKey(issuedAt, timezone);
-        const buyerAuth = validateBuyerWholesaleEligibility(party.toObject(), todayKey);
+        const buyerAuth = validateBuyerWholesaleEligibility(party.toObject(), todayKey, {
+          shippingStateCode: input.quote.shippingStateCode,
+          supplyNature: input.quote.supplyNature,
+          thirdPartyShipTo: input.quote.thirdPartyShipTo,
+        });
         if (!buyerAuth.eligible) throw new CommandError(409, buyerAuth.reasons[0]);
+        if (input.dispatchFields?.shippingStateCode) {
+          const dispBuyerAuth = validateBuyerWholesaleEligibility(party.toObject(), todayKey, {
+            shippingStateCode: input.dispatchFields.shippingStateCode,
+            supplyNature: input.quote.supplyNature,
+            thirdPartyShipTo: input.quote.thirdPartyShipTo,
+          });
+          if (!dispBuyerAuth.eligible) throw new CommandError(409, dispBuyerAuth.reasons[0]);
+        }
 
         if (input.movementReason === "stock_transfer_same_state") {
           if (party.gstin && issuer.gstin && party.gstin.slice(2, 12) !== issuer.gstin.slice(2, 12)) {
@@ -306,6 +327,7 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
         const numberInfo = await allocateDeliveryChallanNumber(scope.locationId, issuedAt);
         const lineDocs: any[] = [];
 
+        const sxFields = buildWholesaleControlledContext(party, input.quote.scheduleXControl);
         for (let i = 0; i < prepared.preparedLines.length; i++) {
           const line = prepared.preparedLines[i];
           const calcLine = prepared.calculation.lines.find(c => c.lineId === line.lineId)!;
@@ -317,7 +339,9 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
               dispensedBy: scope.actorId,
               dispensedAt: issuedAt,
               wholesaleSale: true,
+              channel: "wholesale",
               movementKind: "challan_out",
+              ...sxFields,
             });
             await recordRestrictedSupply(
               reviewed,
@@ -337,7 +361,9 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
                 dispensedBy: scope.actorId,
                 dispensedAt: issuedAt,
                 wholesaleSale: true,
+                channel: "wholesale",
                 movementKind: "challan_out",
+                ...sxFields,
                 notes: mvNotes,
                 wholesaleSupply: {
                   billedQuantity: line.billedQuantity,
@@ -411,9 +437,9 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
           status: "not_dispatched" as const,
           revision: 0,
           shippingAddress: input.dispatchFields?.shippingAddress || prepared.effectiveShippingAddress || party.address,
-          shippingCity: input.dispatchFields?.shippingCity || input.quote.shippingCity || party.shippingCity || party.city,
-          shippingStateCode: input.dispatchFields?.shippingStateCode || prepared.taxContext.placeOfSupplyStateCode,
-          shippingPinCode: input.dispatchFields?.shippingPinCode || input.quote.shippingPinCode || party.shippingPincode || party.pincode,
+          shippingCity: input.dispatchFields?.shippingCity || prepared.effectiveShippingCity || party.shippingCity || party.city,
+          shippingStateCode: input.dispatchFields?.shippingStateCode || prepared.effectiveShippingStateCode,
+          shippingPinCode: input.dispatchFields?.shippingPinCode || prepared.effectiveShippingPinCode || party.shippingPincode || party.pincode,
           ...(input.dispatchFields?.transporterName ? { transporterName: input.dispatchFields.transporterName } : {}),
           ...(input.dispatchFields?.transporterId ? { transporterId: input.dispatchFields.transporterId } : {}),
           ...(input.dispatchFields?.transportMode ? { transportMode: input.dispatchFields.transportMode } : {}),
@@ -451,7 +477,7 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
               pincode: issuer.pincode,
               stateCode: issuer.stateCode,
               gstin: issuer.gstin || "",
-              wholesaleDrugLicenceNumbers: [...(issuer.wholesaleDrugLicenceNumbers || [])],
+              wholesaleDrugLicenceNumbers: resolveSellerWholesaleLicenceNumbers(issuer),
               authorisedSignatory: issuer.wholesaleAuthorisedSignatory || issuer.authorisedSignatory,
               profileRevision: issuer.revision,
             },
@@ -478,7 +504,10 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
             placeOfSupply: prepared.taxContext.placeOfSupplyStateCode,
             taxMode: prepared.taxContext.taxMode,
             isInterstate: prepared.taxContext.taxMode === "igst",
+            supplyNature: prepared.taxContext.supplyNature,
+            placeOfSupplyRule: prepared.taxContext.placeOfSupplyRule,
             supplyBasis: prepared.taxContext.supplyBasis,
+            ...(input.quote.thirdPartyShipTo ? { thirdPartyShipTo: input.quote.thirdPartyShipTo } : {}),
             totals: {
               invoiceDiscountPaise: prepared.calculation.totals.invoiceDiscountPaise ?? 0,
               taxablePaise: prepared.calculation.totals.baseAmountPaise,
@@ -662,7 +691,10 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
         if (!issuer || issuer.revision !== expectedProfileRevision) {
           throw new CommandError(409, "Branch tax profile changed; reload before converting challan");
         }
-        const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location?.pharmacyCapability);
+        const issuedAt = new Date();
+        const timezone = await getLocationTimezone(scope.locationId);
+        const todayKey = locationDateKey(issuedAt, timezone);
+        const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location?.pharmacyCapability, todayKey, { locationId: scope.locationId });
         if (!sellerAuth.eligible) {
           throw new CommandError(409, sellerAuth.reasons[0]);
         }
@@ -681,13 +713,48 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
         );
         if (!party) throw new CommandError(409, "Buyer profile changed or is unavailable");
 
-        const issuedAt = new Date();
-        const timezone = await getLocationTimezone(scope.locationId);
-        const todayKey = locationDateKey(issuedAt, timezone);
-        const buyerAuth = validateBuyerWholesaleEligibility(party.toObject(), todayKey);
+        const challanSupplyNature = ((challan as any).supplyNature || "ordinary_delivery") as "ordinary_delivery" | "third_party_bill_to_ship_to" | "counter_pickup";
+        const challanThirdPartyShipTo = (challan as any).thirdPartyShipTo;
+        const challanShipState = challan.dispatch?.shippingStateCode || challan.buyerSnapshot?.shippingStateCode || challanThirdPartyShipTo?.stateCode || challan.placeOfSupply;
+        const buyerAuth = validateBuyerWholesaleEligibility(party.toObject(), todayKey, {
+          ...(challanShipState ? { shippingStateCode: challanShipState } : {}),
+          supplyNature: challanSupplyNature,
+          ...(challanThirdPartyShipTo ? { thirdPartyShipTo: challanThirdPartyShipTo } : {}),
+        });
         if (!buyerAuth.eligible) throw new CommandError(409, buyerAuth.reasons[0]);
 
         const { slices: convSlices, isFullRemainder } = selectChallanSlices(challan.lines, requestedLines);
+        const convertedMeds = await Medicine.find({
+          _id: { $in: convSlices.map(s => s.line.medicineId) },
+          locationId: scope.locationId,
+        }).select("scheduleType requiresScheduleC").session(session).lean();
+        for (const med of convertedMeds) {
+          validateSellerLicences(issuer.toObject(), todayKey, {
+            channel: "wholesale",
+            scheduleType: med.scheduleType,
+            requiresScheduleC: Boolean((med as any).requiresScheduleC),
+            locationId: scope.locationId,
+            stateCode: issuer.stateCode,
+          });
+          if (isControlledSchedule(med.scheduleType)) {
+            assertControlledWorkflowAllowed({
+              scheduleType: med.scheduleType,
+              channel: "wholesale",
+              capability: location?.pharmacyCapability,
+              profile: issuer.toObject(),
+              todayKey,
+              locationId: scope.locationId,
+            });
+          }
+          const lineBuyer = validateBuyerWholesaleEligibility(party.toObject(), todayKey, {
+            scheduleType: med.scheduleType,
+            requiresScheduleC: Boolean((med as any).requiresScheduleC),
+            ...(challanShipState ? { shippingStateCode: challanShipState } : {}),
+            supplyNature: challanSupplyNature,
+            ...(challanThirdPartyShipTo ? { thirdPartyShipTo: challanThirdPartyShipTo } : {}),
+          });
+          if (!lineBuyer.eligible) throw new CommandError(409, lineBuyer.reasons[0]);
+        }
         const calcLines: CalculationLine[] = convSlices.map(({ line, takeQty, billedQuantity, freeQuantity, lineDiscountPaise }) => {
           const unitPrice = freeQuantity === 0
             ? { numeratorPaise: line.billedRateNumeratorPaise, denominatorUnits: line.billedRateDenominatorUnits }
@@ -843,9 +910,10 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
         });
 
         const numbering = await allocatePharmacyInvoiceNumber(scope.locationId, issuedAt);
-        const hasTax = convSlices.some(s => s.line.gstRate > 0);
-        const hasExempt = convSlices.some(s => s.line.gstRate === 0);
-        const documentKind = !hasTax ? "bill_of_supply" : hasExempt ? "invoice_cum_bill_of_supply" : "tax_invoice";
+        const documentKind = resolvePharmacyDocumentKind(
+          issuer.registration,
+          convSlices.map(s => s.line.taxTreatment),
+        );
         const totalTaxPaise = totals.cgstPaise + totals.sgstPaise + totals.utgstPaise + totals.igstPaise;
 
         const compliancePolicy = evaluateCompliancePolicy({
@@ -878,7 +946,7 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
               shippingAddress: (challan.dispatch?.shippingAddress || challan.buyerSnapshot.shippingAddress) ?? undefined,
               shippingCity: (challan.dispatch?.shippingCity || challan.buyerSnapshot.shippingCity) ?? undefined,
               shippingPinCode: (challan.dispatch?.shippingPinCode || challan.buyerSnapshot.shippingPincode) ?? undefined,
-              shippingStateCode: challan.placeOfSupply,
+              shippingStateCode: challanShipState,
             },
             documentNumber: numbering.invoiceNumber,
             requireEinvoiceFields: compliancePolicy.eInvoiceApplicable,
@@ -905,8 +973,11 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
           pricingPolicy: PHARMACY_CALCULATION_POLICY,
           supplyMode: "wholesale_b2b",
           signatureMode: "manual_on_print",
-          supplyType: challan.taxMode === "igst" ? "inter_state" : challan.taxMode === "utgst" ? "intra_ut" : "intra_state",
+          supplyType: challan.taxMode === "igst" ? "inter_state" : challan.taxMode === "utgst" || UTGST_STATE_CODES.has(issuer.stateCode) ? "intra_ut" : "intra_state",
+          supplyNature: challanSupplyNature,
+          ...(challan.placeOfSupplyRule ? { placeOfSupplyRule: challan.placeOfSupplyRule } : {}),
           supplyBasis: challan.supplyBasis,
+          ...(challanThirdPartyShipTo ? { thirdPartyShipTo: challanThirdPartyShipTo } : {}),
           ewayBillAdvisory: compliancePolicy.eWayBillApplicable || totals.payablePaise > 5_000_000,
           issuer: {
             legalName: issuer.legalName,
@@ -916,8 +987,8 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
             stateCode: issuer.stateCode,
             gstin: issuer.gstin,
             registration: issuer.registration,
-            drugLicenceNumbers: [...(issuer.drugLicenceNumbers || [])],
-            wholesaleDrugLicenceNumbers: [...(issuer.wholesaleDrugLicenceNumbers || [])],
+            drugLicenceNumbers: resolveSellerDrugLicenceNumbers(issuer),
+            wholesaleDrugLicenceNumbers: resolveSellerWholesaleLicenceNumbers(issuer),
             authorisedSignatory: issuer.wholesaleAuthorisedSignatory || issuer.authorisedSignatory,
           },
           recipient: {
@@ -929,7 +1000,7 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
             deliveryAddress: challan.dispatch?.shippingAddress || challan.buyerSnapshot.shippingAddress,
             ...(challan.dispatch?.shippingCity ? { shippingCity: challan.dispatch.shippingCity } : {}),
             ...(challan.dispatch?.shippingPinCode ? { shippingPincode: challan.dispatch.shippingPinCode } : {}),
-            shippingStateCode: challan.placeOfSupply,
+            shippingStateCode: challanShipState,
             ...(party.gstin ? { gstin: party.gstin } : {}),
             gstRegistration: party.gstRegistration,
             customerType: party.customerType,

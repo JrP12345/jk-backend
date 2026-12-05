@@ -154,17 +154,23 @@ export function buildB2bInvoicePdf(invoice: any): Buffer {
   const disp = invoice.dispatch;
   const complianceLines: Array<{ text: string; bold?: boolean }> = [];
   if (eInv?.applicable) {
-    if (eInv.status === "irn_generated" && eInv.irn) {
+    if (eInv.status === "irn_generated" && eInv.irn && eInv.verificationStatus === "verified") {
       complianceLines.push({ text: `IRN: ${eInv.irn}`, bold: true });
       const ackDtStr = eInv.ackDt || "";
+      const verifyLabel = eInv.verificationMethod === "nic_qr_signature" ? "Signed QR Verified" : "IRP Reconciled";
       complianceLines.push({
-        text: `Ack No: ${eInv.ackNo || "-"} | Ack Dt: ${ackDtStr || "-"} | QR Verified: ${eInv.signedQrCode ? `${String(eInv.signedQrCode).slice(0, 48)}...` : "Pending"}`,
+        text: `Ack No: ${eInv.ackNo || "-"} | Ack Dt: ${ackDtStr || "-"} | Status: ${verifyLabel}`,
+      });
+    } else if (eInv.status === "reconciliation_required") {
+      complianceLines.push({
+        text: "RECONCILIATION REQUIRED: E-INVOICE IRP OUTCOME UNCERTAIN - VERIFY BEFORE DISPATCH OR ITC",
+        bold: true,
       });
     } else if (eInv.status === "cancelled") {
       complianceLines.push({ text: `E-INVOICE IRN CANCELLED (Reason ${eInv.cancelReasonCode || "-"})`, bold: true });
     } else {
       complianceLines.push({
-        text: "COMPLIANCE PENDING: MANDATORY GST E-INVOICE IRN NOT YET GENERATED - NOT VALID FOR ITC OR DISPATCH",
+        text: "COMPLIANCE PENDING: MANDATORY GST E-INVOICE IRN NOT YET VERIFIED - NOT VALID FOR ITC OR DISPATCH",
         bold: true,
       });
     }

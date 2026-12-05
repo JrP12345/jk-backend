@@ -79,6 +79,12 @@ async function setupOrg(name = "Phase 4 Pharmacy Org", gstin = "24AABCU9603R1ZM"
     pincode: "380001",
     drugLicenceNumbers: ["GJ-AMD-20B-001"],
     wholesaleDrugLicenceNumbers: ["GJ-AMD-20B-002"],
+    drugLicences: [
+      { formType: "20", number: "GJ-AMD-20-001", validUntil: "2099-12-31", stateCode: gstin.slice(0, 2), status: "active" },
+      { formType: "21", number: "GJ-AMD-21-001", validUntil: "2099-12-31", stateCode: gstin.slice(0, 2), status: "active" },
+      { formType: "20B", number: "GJ-AMD-20B-002", validUntil: "2099-12-31", stateCode: gstin.slice(0, 2), status: "active" },
+      { formType: "21B", number: "GJ-AMD-21B-002", validUntil: "2099-12-31", stateCode: gstin.slice(0, 2), status: "active" },
+    ],
     authorisedSignatory: "Phase 4 Signatory",
     reviewReference: "REV-P4-1",
     minimumHsnDigits: 6,

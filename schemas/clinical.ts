@@ -104,6 +104,14 @@ export const dispensePrescriptionSchema = {
       doctorId: { type: "string", pattern: objectIdPattern },
       encounterId: { type: "string", pattern: objectIdPattern },
       appointmentId: { type: "string", pattern: objectIdPattern },
+      vaultCustodyVerified: { type: "boolean" },
+      scheduleXControl: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          vaultCustodyVerified: { type: "boolean" },
+        },
+      },
       prescriptionIds: {
         type: "array",
         maxItems: 200,

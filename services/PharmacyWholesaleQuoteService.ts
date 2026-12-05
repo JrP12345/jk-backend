@@ -16,10 +16,12 @@ import { normalizeUnitDefinition, toBaseUnits } from "../utilities/medicineCatal
 import { createCapturedLotValidator, lotExpiry } from "../utilities/pharmacyLot.ts";
 import { normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
 import { assertSaleAllowed } from "../utilities/pharmacySaleControl.ts";
-import { toPaise, inclusiveTax, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { toPaise, inclusiveTax, validatePharmacyProfile, resolveEffectiveMedicineTax, resolvePharmacyDocumentKind } from "../utilities/pharmacyTax.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { B2B_CUSTOMER_TYPES, validateBuyerWholesaleEligibility, validateSellerWholesaleAuthorisation } from "../utilities/pharmacyWholesaleEligibility.ts";
+import { evaluateSellerLicences, resolveSellerWholesaleLicenceNumbers, validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { assertControlledWorkflowAllowed, isControlledSchedule, isControlledWorkflowEnvEnabled } from "../utilities/pharmacyControlledPolicy.ts";
 import { resolveWholesaleTaxContext } from "../utilities/pharmacyWholesaleGst.ts";
 import { assertMandatoryRegistrationForCompliance, evaluateCompliancePolicy } from "../utilities/pharmacyCompliance.ts";
 import { identifier, object, text } from "../schemas/pharmacyPurchases.ts";
@@ -79,7 +81,7 @@ function resolveBatchWholesaleRate(
   return medPricing?.defaultRatePaise ?? lot?.ptrPaise ?? medPricing?.ptrPaise ?? lot?.ptsPaise ?? medPricing?.ptsPaise ?? null;
 }
 
-function resolveWholesaleEligibleMedicine(medicine: any, minimumHsnDigits: number, allowScheduleX = false) {
+function resolveWholesaleEligibleMedicine(medicine: any, minimumHsnDigits: number, allowScheduleX = false, todayKey?: string) {
   assertSaleAllowed(medicine);
   if (!medicine?.unitDefinition) {
     throw new CommandError(409, `Configure base and pack units for ${medicine?.name || "product"} before wholesale quoting`);
@@ -90,17 +92,16 @@ function resolveWholesaleEligibleMedicine(medicine: any, minimumHsnDigits: numbe
   if (!allowedSchedules.includes(medicine.scheduleType || "") || !medicine.dispensingReview?.confirmedAt || (medicine.dispensingRevision || 0) < 1) {
     throw new CommandError(409, `${medicine.name} requires a reviewed dispensing classification (general, Schedule H, or Schedule H1; Schedule X requires vault custody & signed indent) for wholesale quoting`);
   }
-  const reviewed = medicine.taxClassification;
-  if (!reviewed?.confirmedAt || !reviewed.confirmedBy || !reviewed.reviewReference ||
-      reviewed.hsnCode !== medicine.hsnCode || reviewed.gstRate !== medicine.gstRate ||
-      !/^\d{4}(\d{2})?(\d{2})?$/.test(reviewed.hsnCode) || reviewed.hsnCode.length < minimumHsnDigits ||
-      !/^[A-Z]{3}$/.test(reviewed.unitCode || "") ||
-      !["taxable", "exempt", "nil_rated"].includes(reviewed.treatment) ||
-      (reviewed.treatment === "taxable" ? reviewed.gstRate <= 0 : reviewed.gstRate !== 0)) {
+  const effective = resolveEffectiveMedicineTax(medicine, todayKey);
+  if (!/^\d{4}(\d{2})?(\d{2})?$/.test(effective.hsnCode) || effective.hsnCode.length < minimumHsnDigits ||
+      (effective.treatment === "taxable" && effective.gstRate <= 0)) {
     throw new CommandError(409, `Review HSN and GST classification for ${medicine.name} before wholesale quoting`);
   }
-  inclusiveTax(0, reviewed.gstRate);
-  return reviewed;
+  inclusiveTax(0, effective.gstRate);
+  return {
+    ...effective,
+    reviewReference: medicine.taxClassification.reviewReference as string,
+  };
 }
 
 export async function searchWholesaleProducts(req: FastifyRequest) {
@@ -112,22 +113,26 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
   const customerId = query.customerId ? identifier(query.customerId) : undefined;
   const canViewCost = await pharmacyRequestAllows(req, "viewCost");
 
-  const rows = await Medicine.find({
-    locationId: scope.locationId,
-    deletedAt: null,
-    ...(barcode ? { barcodes: barcode } : medicineSearchFilter(search)),
-    ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}),
-  })
-    .select(`name genericName strength manufacturer rackLocation barcodes unitDefinition stockQuantity stockRevision price hsnCode gstRate taxClassification scheduleType dispensingRevision dispensingReview saleControl wholesalePricing billingSupply specialtyProfile${canViewCost ? " costPrice" : ""}`)
-    .sort({ _id: 1 })
-    .limit(26)
-    .maxTimeMS(3000)
-    .lean();
+  const [rows, location, taxProfile] = await Promise.all([
+    Medicine.find({
+      locationId: scope.locationId,
+      deletedAt: null,
+      ...(barcode ? { barcodes: barcode } : medicineSearchFilter(search)),
+      ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}),
+    })
+      .select(`name genericName strength manufacturer rackLocation barcodes unitDefinition stockQuantity stockRevision price hsnCode gstRate taxClassification scheduleType requiresScheduleC dispensingRevision dispensingReview saleControl wholesalePricing billingSupply specialtyProfile${canViewCost ? " costPrice" : ""}`)
+      .sort({ _id: 1 })
+      .limit(26)
+      .maxTimeMS(3000)
+      .lean(),
+    Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
+    PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).select("dispensaryMode stateCode locationId drugLicences").lean(),
+  ]);
 
   const page = rows.slice(0, 25);
   const medIds = page.map(row => row._id);
   const now = new Date();
-  const todayKey = customerId ? locationDateKey(now, await getLocationTimezone(scope.locationId)) : "";
+  const todayKey = locationDateKey(now, await getLocationTimezone(scope.locationId));
   const contractMap = customerId
     ? await resolveActiveContractMap({
         organizationId: scope.organizationId,
@@ -200,10 +205,24 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
     const mrpPaise = firstBatch?.mrpPaise ?? row.billingSupply?.mrpPaise;
     const contract = contractMap.get(String(row._id));
     const hasWholesaleRate = [defaultRatePaise, ptrPaise, ptsPaise, contract?.unitRatePaise].some(v => Number.isSafeInteger(v)) || Boolean(contract);
+    const controlled = isControlledSchedule(row.scheduleType);
+    const controlledAllowed =
+      !controlled ||
+      (isControlledWorkflowEnvEnabled() &&
+        Boolean(row.scheduleType === "schedule_x" ? location?.pharmacyCapability?.scheduleXEnabled : location?.pharmacyCapability?.ndpsEnabled) &&
+        Boolean(location?.pharmacyCapability?.controlledQualification?.reviewReference) &&
+        evaluateSellerLicences(taxProfile, todayKey, {
+          channel: "wholesale",
+          scheduleType: row.scheduleType,
+          requiresScheduleC: Boolean((row as any).requiresScheduleC),
+          locationId: scope.locationId,
+          stateCode: taxProfile?.stateCode,
+        }).eligible);
     const eligible = Boolean(
       !row.saleControl?.blocked &&
       row.unitDefinition &&
       ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(row.scheduleType || "") &&
+      controlledAllowed &&
       row.dispensingReview?.confirmedAt &&
       (row.dispensingRevision || 0) >= 1 &&
       row.taxClassification?.confirmedAt,
@@ -233,6 +252,7 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
       gstRate: row.taxClassification?.gstRate ?? row.gstRate ?? 0,
       taxTreatment: row.taxClassification?.treatment || "taxable",
       scheduleType: row.scheduleType || "general",
+      requiresScheduleC: Boolean((row as any).requiresScheduleC),
       ...(row.specialtyProfile ? { specialtyProfile: row.specialtyProfile } : {}),
       retailPricePaise,
       ...(mrpPaise !== undefined ? { mrpPaise } : {}),
@@ -386,21 +406,27 @@ export async function prepareWholesaleSale(params: {
   }
   const billingOnly = branchMode === "billing_only";
 
+  const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
   validatePharmacyProfile(issuer, false);
-  const sellerAuth = validateSellerWholesaleAuthorisation(issuer, location.pharmacyCapability);
+  const sellerAuth = validateSellerWholesaleAuthorisation(issuer, location.pharmacyCapability, todayKey, { locationId: scope.locationId });
   if (!sellerAuth.eligible) throw new CommandError(409, sellerAuth.reasons[0]);
 
-  const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
-  const buyerEligibility = validateBuyerWholesaleEligibility(party, todayKey);
+  const buyerEligibility = validateBuyerWholesaleEligibility(party, todayKey, {
+    shippingStateCode: input.shippingStateCode,
+    supplyNature: input.supplyNature,
+    thirdPartyShipTo: input.thirdPartyShipTo,
+  });
   if (!buyerEligibility.eligible) {
     throw new CommandError(409, buyerEligibility.reasons[0]);
   }
 
   const taxContext = resolveWholesaleTaxContext({
     sellerStateCode: issuer.stateCode,
-    buyerBillingStateCode: buyerEligibility.buyerStateCode!,
-    buyerShippingStateCode: party.shippingStateCode,
-    overrideShippingStateCode: input.shippingStateCode,
+    sellerRegistration: issuer.registration,
+    buyerBillingStateCode: party.stateCode || buyerEligibility.buyerStateCode!,
+    buyerShippingStateCode: input.supplyNature === "third_party_bill_to_ship_to" ? input.thirdPartyShipTo?.stateCode : party.shippingStateCode,
+    overrideShippingStateCode: input.supplyNature === "counter_pickup" ? undefined : input.shippingStateCode,
+    supplyNature: input.supplyNature,
   });
 
   const medicines = await Medicine.find({
@@ -436,14 +462,41 @@ export async function prepareWholesaleSale(params: {
   const calcLines: CalculationLine[] = [];
   const preparedLines: PreparedWholesaleLine[] = [];
 
-  const allowScheduleX = !retainStock && Boolean(input.scheduleXControl);
   for (const line of input.lines) {
     const medicine = byId.get(line.medicineId);
     if (!medicine) throw new CommandError(404, "Selected wholesale product was not found at this branch");
-    if (retainStock && ["schedule_x", "narcotic"].includes(medicine.scheduleType || "")) {
-      throw new CommandError(409, "Schedule X / narcotic wholesale supply is disabled pending regulatory validation");
+    const controlled = isControlledSchedule(medicine.scheduleType);
+    if (controlled) {
+      assertControlledWorkflowAllowed({
+        scheduleType: medicine.scheduleType as "schedule_x" | "narcotic",
+        channel: "wholesale",
+        capability: location.pharmacyCapability,
+        profile: issuer,
+        todayKey,
+        locationId: scope.locationId,
+      });
+      if (retainStock && input.scheduleXControl?.vaultCustodyVerified !== true) {
+        throw new CommandError(409, `Verified vault custody and signed buyer indent are required for ${medicine.name}`);
+      }
     }
-    const taxClass = resolveWholesaleEligibleMedicine(medicine, issuer.minimumHsnDigits, allowScheduleX);
+    validateSellerLicences(issuer, todayKey, {
+      channel: "wholesale",
+      scheduleType: medicine.scheduleType,
+      requiresScheduleC: Boolean((medicine as any).requiresScheduleC),
+      locationId: scope.locationId,
+      stateCode: issuer.stateCode,
+    });
+    const buyerLineCheck = validateBuyerWholesaleEligibility(party, todayKey, {
+      scheduleType: medicine.scheduleType,
+      requiresScheduleC: Boolean((medicine as any).requiresScheduleC),
+      shippingStateCode: input.shippingStateCode,
+      supplyNature: input.supplyNature,
+      thirdPartyShipTo: input.thirdPartyShipTo,
+    });
+    if (!buyerLineCheck.eligible) {
+      throw new CommandError(409, buyerLineCheck.reasons[0]);
+    }
+    const taxClass = resolveWholesaleEligibleMedicine(medicine, issuer.minimumHsnDigits, controlled, todayKey);
     const unit = normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition!.version);
     if (unit.version !== line.expectedUnitVersion) {
       throw new CommandError(409, `Unit definition changed for ${medicine.name}; refresh products before quoting`);
@@ -575,7 +628,8 @@ export async function prepareWholesaleSale(params: {
       throw new CommandError(400, `Total supplied quantity exceeds supported bounds for ${medicine.name}`);
     }
 
-    const gstRateBps = Math.round(taxClass.gstRate * 100);
+    const appliedGstRate = issuer.registration === "regular" ? taxClass.gstRate : 0;
+    const gstRateBps = Math.round(appliedGstRate * 100);
     let billedRateNumeratorPaise: number;
     let billedRateDenominatorUnits: number;
     let numeratorPaise: number;
@@ -699,7 +753,7 @@ export async function prepareWholesaleSale(params: {
       }
 
       for (const { batch, quantity } of selected) {
-        if (batch.hsnCode !== taxClass.hsnCode || batch.gstRate !== taxClass.gstRate) {
+        if (batch.hsnCode !== taxClass.hsnCode || typeof batch.gstRate !== "number" || !Number.isFinite(batch.gstRate) || !taxClass.allowedBatchGstRates.has(batch.gstRate)) {
           throw new CommandError(409, `Batch ${batch.batchNumber} tax classification differs from ${medicine.name}; reconcile before quoting`);
         }
         const lotMrp = batch.mrpPaise ?? (typeof batch.mrp === "number" ? toPaise(batch.mrp) : undefined);
@@ -829,7 +883,7 @@ export async function prepareWholesaleSale(params: {
       description: medicine.name,
       ...(medicine.manufacturer ? { manufacturer: medicine.manufacturer } : {}),
       hsnCode: taxClass.hsnCode,
-      gstRate: taxClass.gstRate,
+      gstRate: appliedGstRate,
       gstRateBps,
       taxTreatment: taxClass.treatment,
       unitCode: taxClass.unitCode,
@@ -874,9 +928,18 @@ export async function prepareWholesaleSale(params: {
     roundOffPaise: input.roundOffPaise,
   });
 
-  const effectiveShippingAddress = input.shippingAddress || party.shippingAddress || party.address;
-  const effectiveShippingCity = input.shippingCity || party.shippingCity || party.city;
-  const effectiveShippingPinCode = input.shippingPinCode || party.shippingPincode || party.pincode;
+  const effectiveShippingAddress = input.supplyNature === "counter_pickup"
+    ? issuer.address
+    : (input.shippingAddress || input.thirdPartyShipTo?.address || party.shippingAddress || party.address);
+  const effectiveShippingCity = input.supplyNature === "counter_pickup"
+    ? issuer.city
+    : (input.shippingCity || input.thirdPartyShipTo?.city || party.shippingCity || party.city);
+  const effectiveShippingPinCode = input.supplyNature === "counter_pickup"
+    ? issuer.pincode
+    : (input.shippingPinCode || input.thirdPartyShipTo?.pincode || party.shippingPincode || party.pincode);
+  const effectiveShippingStateCode = input.supplyNature === "counter_pickup"
+    ? issuer.stateCode
+    : (taxContext.shippingStateCode || taxContext.placeOfSupplyStateCode);
   const quoteHash = commandHash({
     channel: "wholesale",
     locationId: scope.locationId,
@@ -885,9 +948,11 @@ export async function prepareWholesaleSale(params: {
     customerId: String(party._id),
     customerRevision: party.revision,
     taxContext,
+    ...(input.thirdPartyShipTo ? { thirdPartyShipTo: input.thirdPartyShipTo } : {}),
     effectiveShippingAddress,
     ...(effectiveShippingCity ? { effectiveShippingCity } : {}),
     ...(effectiveShippingPinCode ? { effectiveShippingPinCode } : {}),
+    effectiveShippingStateCode,
     calculation,
     lines: preparedLines.map(l => ({
       lineId: l.lineId,
@@ -926,6 +991,7 @@ export async function prepareWholesaleSale(params: {
     effectiveShippingAddress,
     ...(effectiveShippingCity ? { effectiveShippingCity } : {}),
     ...(effectiveShippingPinCode ? { effectiveShippingPinCode } : {}),
+    effectiveShippingStateCode,
     calculation,
     preparedLines,
     quoteHash,
@@ -1026,9 +1092,10 @@ export async function quoteWholesaleSale(req: FastifyRequest) {
       session,
     });
 
-    const hasTax = prepared.preparedLines.some(l => l.gstRate > 0);
-    const hasExempt = prepared.preparedLines.some(l => l.gstRate === 0);
-    const documentKind = !hasTax ? "bill_of_supply" : hasExempt ? "invoice_cum_bill_of_supply" : "tax_invoice";
+    const documentKind = resolvePharmacyDocumentKind(
+      issuer.registration,
+      prepared.preparedLines.map(l => l.taxTreatment),
+    );
     const compliancePreview = evaluateCompliancePolicy({
       sellerProfile: issuer,
       buyerGstRegistration: party.gstRegistration,
@@ -1062,7 +1129,7 @@ export async function quoteWholesaleSale(req: FastifyRequest) {
             shippingAddress: prepared.effectiveShippingAddress,
             shippingCity: prepared.effectiveShippingCity ?? undefined,
             shippingPinCode: prepared.effectiveShippingPinCode ?? undefined,
-            shippingStateCode: prepared.taxContext.placeOfSupplyStateCode,
+            shippingStateCode: prepared.effectiveShippingStateCode,
           },
           documentNumber: "QUOTE-CHECK",
           requireEinvoiceFields: compliancePreview.eInvoiceApplicable,
@@ -1084,11 +1151,12 @@ export async function quoteWholesaleSale(req: FastifyRequest) {
       compliancePreview,
       seller: {
         legalName: issuer.legalName,
-        gstin: issuer.gstin!,
+        ...(issuer.gstin ? { gstin: issuer.gstin } : {}),
+        registration: issuer.registration,
         stateCode: issuer.stateCode,
         ...(issuer.city ? { city: issuer.city } : {}),
         ...(issuer.pincode ? { pincode: issuer.pincode } : {}),
-        wholesaleDrugLicenceNumbers: [...(issuer.wholesaleDrugLicenceNumbers || [])],
+        wholesaleDrugLicenceNumbers: resolveSellerWholesaleLicenceNumbers(issuer),
         authorisedSignatory: issuer.wholesaleAuthorisedSignatory || issuer.authorisedSignatory,
         ...(issuer.complianceConfig ? { complianceConfig: issuer.complianceConfig } : {}),
         revision: issuer.revision,
@@ -1106,7 +1174,8 @@ export async function quoteWholesaleSale(req: FastifyRequest) {
         shippingAddress: prepared.effectiveShippingAddress,
         ...(prepared.effectiveShippingCity ? { shippingCity: prepared.effectiveShippingCity } : {}),
         ...(prepared.effectiveShippingPinCode ? { shippingPincode: prepared.effectiveShippingPinCode } : {}),
-        ...(prepared.taxContext.shippingStateCode ? { shippingStateCode: prepared.taxContext.shippingStateCode } : {}),
+        shippingStateCode: prepared.effectiveShippingStateCode,
+        ...(input.thirdPartyShipTo ? { thirdPartyShipTo: input.thirdPartyShipTo } : {}),
         licence: party.licence,
         creditPolicy: party.creditPolicy || null,
         creditSummary: ledger.creditSummary,

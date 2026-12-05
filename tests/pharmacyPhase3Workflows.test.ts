@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import mongoose from "mongoose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { app } from "../index.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { Location } from "../models/Location.ts";
@@ -18,14 +18,21 @@ import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
+import { setIrpQrVerificationPublicKeysForTesting } from "../utilities/pharmacyCompliance.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { buildDeliveryChallanTallyXml, pharmacyTallyXml } from "../utilities/pharmacyAccountingExport.ts";
+import { createTestIrpKeypair, signTestNicIrnEvidence } from "./helpers/eInvoiceTestSigner.ts";
 
 const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+const testTransferKeypair = createTestIrpKeypair();
 
 beforeAll(async () => {
   await app.ready();
   await Promise.all(Object.values(mongoose.models).map(m => m.init()));
+});
+
+afterEach(() => {
+  setIrpQrVerificationPublicKeysForTesting(null);
 });
 
 async function setupMultiBranchOrg(opts: { dstStateCode?: string; dstGstin?: string } = {}) {
@@ -81,6 +88,12 @@ async function setupMultiBranchOrg(opts: { dstStateCode?: string; dstGstin?: str
     gstin: "24AAACE1234F1Z5",
     drugLicenceNumbers: ["GJ-20-300"],
     wholesaleDrugLicenceNumbers: ["GJ-20B-301"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "20B", number: "GJ-20B-301", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21B", number: "GJ-21B-301", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+    ],
     authorisedSignatory: "Jay Signatory",
     reviewReference: "REV-P3-1",
     pricesIncludeTax: true,
@@ -103,6 +116,12 @@ async function setupMultiBranchOrg(opts: { dstStateCode?: string; dstGstin?: str
     gstin: opts.dstGstin || "24AAACE1234F1Z5",
     drugLicenceNumbers: ["DL-302"],
     wholesaleDrugLicenceNumbers: ["DL-20B-302"],
+    drugLicences: [
+      { formType: "20", number: "DL-302", validUntil: "2099-12-31", stateCode: opts.dstStateCode || "24", status: "active" },
+      { formType: "21", number: "DL-21-302", validUntil: "2099-12-31", stateCode: opts.dstStateCode || "24", status: "active" },
+      { formType: "20B", number: "DL-20B-302", validUntil: "2099-12-31", stateCode: opts.dstStateCode || "24", status: "active" },
+      { formType: "21B", number: "DL-21B-302", validUntil: "2099-12-31", stateCode: opts.dstStateCode || "24", status: "active" },
+    ],
     authorisedSignatory: "Jay Signatory",
     reviewReference: "REV-P3-2",
     pricesIncludeTax: true,
@@ -198,10 +217,22 @@ describe("Pharmacy Phase 3 Enterprise & Compliance Workflows", () => {
       expect((await compliance("dispatch", { ...transport, status: "dispatched", expectedDispatchRevision: 1 })).statusCode).toBe(409);
       const ewbJson = await get("ewb_json"); expect(ewbJson.statusCode, ewbJson.body).toBe(200);
       if (distinct) {
+        setIrpQrVerificationPublicKeysForTesting([testTransferKeypair.publicKeyPem]);
         const json = await get("einvoice_json"); expect(json.statusCode, json.body).toBe(200);
         expect(json.json().data.payload.ItemList[0]).toMatchObject({ Qty: 3, AssAmt: 60 });
         expect((await compliance("irn_manual", { irn: "bad", ackNo: "12345", ackDt: new Date().toISOString(), signedQrCode: "TEST-QR-placeholder-content" })).statusCode).toBe(400);
-        const irnInput = { irn: "a".repeat(64), ackNo: "123456789012345", ackDt: new Date().toISOString(), signedQrCode: "eyJhbGciOiJSUzI1NiJ9.eyJkb2MiOiJjbGVhcmFuY2UifQ.signature" };
+        const transferInv = await Invoice.findOne({ transferId: id }).lean();
+        const irnInput = signTestNicIrnEvidence({
+          privateKeyPem: testTransferKeypair.privateKeyPem,
+          sellerGstin: String(transferInv!.supplierGstin || transferInv!.taxDocument?.issuer?.gstin),
+          buyerGstin: String(transferInv!.customerGstin || transferInv!.taxDocument?.recipient?.gstin),
+          docType: "INV",
+          docNo: transferInv!.invoiceNumber,
+          issuedAt: transferInv!.issuedAt!,
+          totalValuePaise: Number(transferInv!.calculation?.totals?.payablePaise ?? Math.round((transferInv!.totalAmount || 0) * 100)),
+          ackNo: "123456789012345",
+          ackDt: new Date().toISOString(),
+        });
         const irnKey = uid(); expect((await compliance("irn_manual", irnInput, irnKey)).statusCode).toBe(200);
         expect((await compliance("irn_manual", irnInput, irnKey)).json().data.replayed).toBe(true);
       }
@@ -430,6 +461,10 @@ describe("Pharmacy Phase 3 Enterprise & Compliance Workflows", () => {
         stateCode: "24",
         gstin: "24AAACE1234F1Z5",
         drugLicenceNumbers: ["GJ-20-300"],
+        drugLicences: [
+          { formType: "20", number: "GJ-20-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+          { formType: "21", number: "GJ-21-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        ],
         authorisedSignatory: "Jay Signatory",
         reviewReference: "Switch to composition",
         pricesIncludeTax: true,
@@ -460,7 +495,12 @@ describe("Pharmacy Phase 3 Enterprise & Compliance Workflows", () => {
     expect(cmp08.statusCode, cmp08.body).toBe(200);
     expect(cmp08.json().data.rows[0]).toMatchObject({ invoiceCount: 1, turnoverPaise: 9200, cgstPaise: 46, sgstPaise: 46, totalTaxPaise: 92 });
     const regular = await app.inject({ method: "PUT", url: `/api/pharmacy/locations/${fx.srcLocationId}/tax-profile`, headers: fx.headers, payload: {
-      expectedRevision: 2, registration: "regular", legalName: "Phase 3 Pharmacy Chain", address: "SG Highway, Ahmedabad", stateCode: "24", gstin: "24AAACE1234F1Z5", drugLicenceNumbers: ["GJ-20-300"], authorisedSignatory: "Jay Signatory", reviewReference: "Reviewed ITC-01 transition", pricesIncludeTax: true, electronicReportingRequired: false, minimumHsnDigits: 4,
+      expectedRevision: 2, registration: "regular", legalName: "Phase 3 Pharmacy Chain", address: "SG Highway, Ahmedabad", stateCode: "24", gstin: "24AAACE1234F1Z5", drugLicenceNumbers: ["GJ-20-300"],
+      drugLicences: [
+        { formType: "20", number: "GJ-20-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        { formType: "21", number: "GJ-21-300", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      ],
+      authorisedSignatory: "Jay Signatory", reviewReference: "Reviewed ITC-01 transition", pricesIncludeTax: true, electronicReportingRequired: false, minimumHsnDigits: 4,
       effectiveFrom: "2026-11-29", itc01ClaimReference: "ITC01-REVIEW-001", openingStockValuePaise: 10000,
     } });
     expect(regular.statusCode, regular.body).toBe(200);

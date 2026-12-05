@@ -40,13 +40,16 @@ const id = (value: unknown): value is string => typeof value === "string" && /^[
 const whole = (value: unknown, min = 0): value is number => Number.isSafeInteger(value) && Number(value) >= min;
 const detail = (value: unknown, max = 500): value is string => typeof value === "string" && Boolean(value.trim()) && value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value);
 
+const UTGST_STATE_CODES = new Set(["04", "26", "31", "35", "38", "97"]);
+const STATE_CODE_REGEX = /^(0[1-9]|[12][0-9]|3[0-8]|97)$/;
+
 /** Pure captured-source builder, shared verbatim by the browser and importer.
  * Signing, operator authority and current stock ownership are separate boundaries.
  */
 export function buildOfflinePharmacyDocument(input: OfflineDocumentInput) {
   const issuer = input?.issuer, at = input?.issuedAt;
   if (!input || !id(input.actorId) || typeof at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(at) || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at ||
-      !issuer || ![issuer.legalName, issuer.address, issuer.authorisedSignatory].every(value => detail(value)) || !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(issuer.stateCode) ||
+      !issuer || ![issuer.legalName, issuer.address, issuer.authorisedSignatory].every(value => detail(value)) || !STATE_CODE_REGEX.test(issuer.stateCode) ||
       !["regular", "composition", "unregistered"].includes(issuer.registration) || !Array.isArray(issuer.drugLicenceNumbers) || !issuer.drugLicenceNumbers.length || issuer.drugLicenceNumbers.length > 10 || issuer.drugLicenceNumbers.some(value => !detail(value)) ||
       (issuer.registration === "unregistered" ? Boolean(issuer.gstin) : !/^[0-9A-Z]{15}$/.test(issuer.gstin || "")) || !whole(input.issuerRevision, 1) || !detail(input.issuerReviewReference) ||
       !Array.isArray(input.lines) || !input.lines.length || input.lines.length > 100) return reject();
@@ -59,7 +62,8 @@ export function buildOfflinePharmacyDocument(input: OfflineDocumentInput) {
         !unit || !whole(unit.version, 1) || !detail(unit.baseUnit, 40) || !detail(unit.packUnit, 40) || !whole(unit.unitsPerPack, 1) || unit.unitsPerPack > 1000000 ||
         (unit.outerPackUnit !== undefined || unit.packsPerOuter !== undefined) && (!detail(unit.outerPackUnit, 40) || unit.outerPackUnit === unit.packUnit || unit.outerPackUnit === unit.baseUnit || !whole(unit.packsPerOuter, 2) || unit.packsPerOuter * unit.unitsPerPack > 1000000) ||
         !/^\d{4}(\d{2})?(\d{2})?$/.test(product.hsnSacCode) || !/^[A-Z]{3}$/.test(product.unitCode) || !whole(product.gstRateBps) || product.gstRateBps > 10000 ||
-        issuer.registration !== "regular" && product.gstRateBps !== 0 || !["taxable", "exempt", "nil_rated"].includes(product.taxTreatment) ||
+        issuer.registration !== "regular" && product.gstRateBps !== 0 || !["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(product.taxTreatment) ||
+        (["exempt", "nil_rated", "zero_rated", "non_gst"].includes(product.taxTreatment) && product.gstRateBps !== 0) ||
         !Array.isArray(line.allocations) || !line.allocations.length || line.allocations.length > 100 || !whole(line.discountPaise)) return reject();
     ids.add(line.lineId); products.add(product.id);
     let quantity = BigInt(0), gross = BigInt(0);
@@ -75,25 +79,29 @@ export function buildOfflinePharmacyDocument(input: OfflineDocumentInput) {
     if (quantity > BigInt(Number.MAX_SAFE_INTEGER) || gross > BigInt(Number.MAX_SAFE_INTEGER)) return reject();
     return { line, product, quantity: Number(quantity), gross: Number(gross), batches };
   });
-  const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode: issuer.registration === "regular" ? "sgst" : "none",
+  const taxMode = issuer.registration !== "regular" ? "none" : UTGST_STATE_CODES.has(issuer.stateCode) ? "utgst" : "sgst";
+  const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode,
     invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise,
     lines: captured.map(row => ({ lineId: row.line.lineId, quantity: row.quantity, unitPrice: { numeratorPaise: row.gross, denominatorUnits: row.quantity }, gstRateBps: row.product.gstRateBps, lineDiscountPaise: row.line.discountPaise })) });
   const total = calculation.totals;
   if (total.payablePaise <= 0 || total.payablePaise >= 5_000_000) return reject();
-  const hasTax = captured.some(row => row.product.gstRateBps > 0), hasExempt = captured.some(row => row.product.gstRateBps === 0);
+  const hasTax = captured.some(row => row.product.taxTreatment === "taxable" || row.product.taxTreatment === "zero_rated" || row.product.gstRateBps > 0);
+  const hasExempt = captured.some(row => ["exempt", "nil_rated", "non_gst"].includes(row.product.taxTreatment) || (row.product.taxTreatment === "taxable" && row.product.gstRateBps === 0));
   const kind = issuer.registration === "unregistered" ? "ordinary_bill" as const : issuer.registration === "composition" || !hasTax ? "bill_of_supply" as const : hasExempt ? "invoice_cum_bill_of_supply" as const : "tax_invoice" as const;
+  const totalTaxPaise = total.cgstPaise + total.sgstPaise + total.utgstPaise + total.igstPaise;
   return {
     kind: "pharmacy" as const, createdBy: input.actorId, customerSnapshot: { anonymous: true }, documentVersion: 2 as const, currency: "INR", issuedAt: at, financialYear: input.financialYear,
-    status: "paid", subtotal: total.baseAmountPaise / 100, tax: (total.cgstPaise + total.sgstPaise) / 100, totalAmount: total.payablePaise / 100,
-    cgstTotal: total.cgstPaise / 100, sgstTotal: total.sgstPaise / 100, amountPaid: total.payablePaise / 100, balanceDue: 0, calculation,
+    status: "paid", subtotal: total.baseAmountPaise / 100, tax: totalTaxPaise / 100, totalAmount: total.payablePaise / 100,
+    cgstTotal: total.cgstPaise / 100, sgstTotal: total.sgstPaise / 100, utgstTotal: total.utgstPaise / 100, igstTotal: total.igstPaise / 100, amountPaid: total.payablePaise / 100, balanceDue: 0, calculation,
     taxDocument: { version: 2 as const, kind, pricingPolicy: PHARMACY_CALCULATION_POLICY, supplyMode: "counter_pickup", signatureMode: "manual_on_print" as const,
+      supplyType: UTGST_STATE_CODES.has(issuer.stateCode) ? "intra_ut" as const : "intra_state" as const,
       issuer: { ...issuer, drugLicenceNumbers: [...issuer.drugLicenceNumbers] }, recipient: { name: "Walk-in customer", address: "", stateCode: issuer.stateCode, deliveryAddress: issuer.address },
       placeOfSupply: issuer.stateCode, reverseCharge: false, profileRevision: input.issuerRevision, reviewReference: input.issuerReviewReference, issuedBy: input.actorId, issuedAt: at,
       notice: issuer.registration === "composition" ? "Composition taxable person, not eligible to collect tax on supplies." : issuer.registration === "unregistered" ? "Unregistered supplier. GST is not collected." : "" },
     items: captured.map((row, index) => {
       const priced = calculation.lines[index];
       return { description: row.product.name, quantity: row.quantity, amount: priced.baseAmountPaise / row.quantity / 100, hsnSacCode: row.product.hsnSacCode, unitCode: row.product.unitCode,
-        gstRate: row.product.gstRateBps / 100, baseAmountPaise: priced.baseAmountPaise, cgstPaise: priced.cgstPaise, sgstPaise: priced.sgstPaise, grossAmountPaise: priced.grossAmountPaise,
+        gstRate: row.product.gstRateBps / 100, taxTreatment: row.product.taxTreatment, baseAmountPaise: priced.baseAmountPaise, cgstPaise: priced.cgstPaise, sgstPaise: priced.sgstPaise, utgstPaise: priced.utgstPaise, igstPaise: priced.igstPaise, grossAmountPaise: priced.grossAmountPaise,
         unitSnapshot: { ...row.product.unitDefinition }, batches: row.batches };
     }),
   };

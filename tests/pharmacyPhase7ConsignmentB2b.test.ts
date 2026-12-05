@@ -8,6 +8,7 @@ import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
@@ -55,6 +56,34 @@ async function setupOrg() {
     role: roleName,
     email: user.email!,
     organization_id: organizationId,
+  });
+  await PharmacyTaxProfile.create({
+    organizationId,
+    locationId,
+    revision: 1,
+    registration: "regular",
+    legalName: "C&F Consignment Pharmacy",
+    address: "C&F Park, Ahmedabad",
+    city: "Ahmedabad",
+    pincode: "380015",
+    stateCode: "24",
+    gstin: "24AAACE1234F1Z5",
+    drugLicenceNumbers: ["GJ-20B-910", "GJ-21B-911"],
+    wholesaleDrugLicenceNumbers: ["GJ-20B-910", "GJ-21B-911"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-909", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-909", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "20B", number: "GJ-20B-910", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21B", number: "GJ-21B-911", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+    ],
+    authorisedSignatory: "C&F Signatory",
+    wholesaleAuthorisedSignatory: "C&F Signatory",
+    reviewReference: "REV-CF-1",
+    minimumHsnDigits: 4,
+    electronicReportingRequired: false,
+    pricesIncludeTax: true,
+    confirmedAt: new Date(),
+    confirmedBy: user._id,
   });
   return { organizationId, locationId, userId: user.id, token: session.accessToken };
 }

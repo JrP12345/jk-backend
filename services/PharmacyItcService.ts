@@ -1,10 +1,12 @@
 import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { PharmacyItcEntry } from "../models/PharmacyItcEntry.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
+import { UTGST_STATE_CODES } from "../utilities/pharmacyTax.ts";
 import { object, identifier, text } from "../schemas/pharmacyPurchases.ts";
 
 const normInv = (value?: string) => (value || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -22,11 +24,13 @@ export async function recordPurchaseItcInTransaction(
     taxablePaise: number;
     cgstPaise: number;
     sgstPaise: number;
+    utgstPaise?: number;
     igstPaise: number;
   },
   session: mongoose.ClientSession,
 ) {
-  const totalTaxPaise = params.cgstPaise + params.sgstPaise + params.igstPaise;
+  const utgstPaise = Math.max(0, Math.round(params.utgstPaise ?? 0));
+  const totalTaxPaise = params.cgstPaise + params.sgstPaise + utgstPaise + params.igstPaise;
   if (totalTaxPaise <= 0 || !params.supplierGstin) return null;
   return createWithSession(
     PharmacyItcEntry,
@@ -44,6 +48,7 @@ export async function recordPurchaseItcInTransaction(
       taxablePaise: Math.max(0, Math.round(params.taxablePaise)),
       cgstPaise: Math.max(0, Math.round(params.cgstPaise)),
       sgstPaise: Math.max(0, Math.round(params.sgstPaise)),
+      utgstPaise,
       igstPaise: Math.max(0, Math.round(params.igstPaise)),
       totalTaxPaise,
       sectionRef: "Sec 16",
@@ -67,11 +72,17 @@ export async function recordWriteOffItcReversalInTransaction(
   },
   session: mongoose.ClientSession,
 ) {
+  const profile = await PharmacyTaxProfile.findOne({ organizationId: params.organizationId as mongoose.Types.ObjectId, locationId: params.locationId as mongoose.Types.ObjectId })
+    .select("registration stateCode")
+    .session(session)
+    .lean();
+  if (profile && profile.registration !== "regular") return null;
   const taxablePaise = Math.max(0, Math.round(params.costPaise));
   const totalTaxPaise = Math.round((taxablePaise * Math.max(0, params.gstRatePercent)) / 100);
   if (totalTaxPaise <= 0) return null;
+  const isUt = Boolean(profile?.stateCode && UTGST_STATE_CODES.has(profile.stateCode));
   const cgstPaise = Math.floor(totalTaxPaise / 2);
-  const sgstPaise = totalTaxPaise - cgstPaise;
+  const secondHalf = totalTaxPaise - cgstPaise;
   return createWithSession(
     PharmacyItcEntry,
     {
@@ -83,7 +94,8 @@ export async function recordWriteOffItcReversalInTransaction(
       sourceId: params.movementId,
       taxablePaise,
       cgstPaise,
-      sgstPaise,
+      sgstPaise: isUt ? 0 : secondHalf,
+      utgstPaise: isUt ? secondHalf : 0,
       igstPaise: 0,
       totalTaxPaise,
       sectionRef: "Sec 17(5)(h)",
@@ -107,12 +119,19 @@ export async function recordSupplierReturnItcReversalInTransaction(
     taxablePaise: number;
     cgstPaise: number;
     sgstPaise: number;
+    utgstPaise?: number;
     igstPaise: number;
     reason: string;
   },
   session: mongoose.ClientSession,
 ) {
-  const totalTaxPaise = params.cgstPaise + params.sgstPaise + params.igstPaise;
+  const profile = await PharmacyTaxProfile.findOne({ organizationId: params.organizationId as mongoose.Types.ObjectId, locationId: params.locationId as mongoose.Types.ObjectId })
+    .select("registration")
+    .session(session)
+    .lean();
+  if (profile && profile.registration !== "regular") return null;
+  const utgstPaise = Math.max(0, Math.round(params.utgstPaise ?? 0));
+  const totalTaxPaise = params.cgstPaise + params.sgstPaise + utgstPaise + params.igstPaise;
   if (totalTaxPaise <= 0) return null;
   return createWithSession(
     PharmacyItcEntry,
@@ -129,6 +148,7 @@ export async function recordSupplierReturnItcReversalInTransaction(
       taxablePaise: Math.max(0, Math.round(params.taxablePaise)),
       cgstPaise: Math.max(0, Math.round(params.cgstPaise)),
       sgstPaise: Math.max(0, Math.round(params.sgstPaise)),
+      utgstPaise,
       igstPaise: Math.max(0, Math.round(params.igstPaise)),
       totalTaxPaise,
       sectionRef: "Sec 17(5)(h) / CN",
@@ -146,6 +166,7 @@ export async function recordSampleItcReversal(req: FastifyRequest) {
     "taxablePaise",
     "cgstPaise",
     "sgstPaise",
+    "utgstPaise",
     "igstPaise",
     "reason",
     "invoiceNumber",
@@ -156,8 +177,9 @@ export async function recordSampleItcReversal(req: FastifyRequest) {
   const taxablePaise = Math.max(0, Math.round(Number(input.taxablePaise || 0)));
   const cgstPaise = Math.max(0, Math.round(Number(input.cgstPaise || 0)));
   const sgstPaise = Math.max(0, Math.round(Number(input.sgstPaise || 0)));
+  const utgstPaise = Math.max(0, Math.round(Number(input.utgstPaise || 0)));
   const igstPaise = Math.max(0, Math.round(Number(input.igstPaise || 0)));
-  const totalTaxPaise = cgstPaise + sgstPaise + igstPaise;
+  const totalTaxPaise = cgstPaise + sgstPaise + utgstPaise + igstPaise;
   if (totalTaxPaise <= 0) throw new CommandError(400, "ITC reversal tax amount must be greater than zero");
   const reason = text(input.reason, "reversal reason", 3, 240);
   const invoiceNumber =
@@ -177,6 +199,7 @@ export async function recordSampleItcReversal(req: FastifyRequest) {
         taxablePaise,
         cgstPaise,
         sgstPaise,
+        utgstPaise,
         igstPaise,
         totalTaxPaise,
         sectionRef: "Sec 17(5)(h)",
@@ -257,6 +280,7 @@ export async function listItcEntries(req: FastifyRequest) {
       taxablePaise: row.taxablePaise,
       cgstPaise: row.cgstPaise,
       sgstPaise: row.sgstPaise,
+      utgstPaise: row.utgstPaise ?? 0,
       igstPaise: row.igstPaise,
       totalTaxPaise: row.totalTaxPaise,
       sectionRef: row.sectionRef,

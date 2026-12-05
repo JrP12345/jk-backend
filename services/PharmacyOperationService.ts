@@ -17,6 +17,8 @@ export interface PharmacyDispenseInput {
   prescriptionAllocations?: PrescriptionAllocation[];
   encounterId?: string;
   appointmentId?: string;
+  vaultCustodyVerified?: boolean;
+  scheduleXControl?: { vaultCustodyVerified?: boolean };
 }
 export interface PharmacyDispenseAuthority { organizationId: string; locationId: string; actorId: string }
 export interface PharmacyDispenseAllocation {
@@ -40,11 +42,13 @@ function dispenseScope(authority: PharmacyDispenseAuthority) {
   return `pharmacy-dispense:${authority.organizationId}:${authority.locationId}`;
 }
 export function normalizeDispenseInput(input: PharmacyDispenseInput): PharmacyDispenseInput {
+  const vaultCustodyVerified = input.vaultCustodyVerified === true || input.scheduleXControl?.vaultCustodyVerified === true;
   return {
     patientId: input.patientId.toLowerCase(), locationId: input.locationId.toLowerCase(),
     ...(input.doctorId ? { doctorId: input.doctorId.toLowerCase() } : {}),
     ...(input.encounterId ? { encounterId: input.encounterId.toLowerCase() } : {}),
     ...(input.appointmentId ? { appointmentId: input.appointmentId.toLowerCase() } : {}),
+    ...(vaultCustodyVerified ? { vaultCustodyVerified: true } : {}),
     items: input.items.map(item => ({ medicineId: item.medicineId.toLowerCase(), quantity: item.quantity }))
       .sort((left, right) => left.medicineId.localeCompare(right.medicineId)),
     prescriptionIds: (input.prescriptionIds || []).map(id => id.toLowerCase()).sort(),

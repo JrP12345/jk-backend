@@ -3,9 +3,11 @@ import { AuditLog } from "../models/AuditLog.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { PharmacyDeliveryChallan } from "../models/PharmacyDeliveryChallan.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { calendarDate, identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { buildDispatchPackingPdf } from "../utilities/b2bInvoicePdf.ts";
+import { normalizeStateCode } from "../utilities/pharmacyLicences.ts";
 import {
   DISPATCH_STATUSES,
   normalizePinCode,
@@ -206,6 +208,23 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
 
     const nextStatus = (fields.status || currentDisp.status || "not_dispatched") as DispatchStatus;
     if (record.transferId && ["dispatched", "in_transit", "delivered"].includes(nextStatus)) throw new CommandError(409, "Use the transfer custody stage to dispatch transfer stock");
+    if (fields.shippingStateCode) {
+      const partyId = targetKind === "invoice" ? record.customerSnapshot?.partyId : record.buyerSnapshot?.partyId;
+      if (partyId) {
+        const buyer = await PharmacyParty.findOne({ _id: partyId, organizationId: scope.organizationId })
+          .select("licence.stateCode")
+          .session(session)
+          .lean();
+        const dispatchState = normalizeStateCode(fields.shippingStateCode);
+        const licenceState = normalizeStateCode(buyer?.licence?.stateCode);
+        if (!licenceState || dispatchState !== licenceState) {
+          throw new CommandError(
+            409,
+            `Dispatch delivery state (${dispatchState}) must match the buyer drug licence premises state (${licenceState || "unconfigured"})`,
+          );
+        }
+      }
+    }
     const merged = {
       mode: fields.mode || currentDisp.mode || "delivery",
       status: nextStatus,
@@ -235,7 +254,19 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
       const profile = await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).session(session).lean();
       if (targetKind === "invoice" && record.eInvoice?.applicable) {
         const enforceIrn = profile?.complianceConfig?.enforceIrnBeforeDispatch ?? true;
-        if (enforceIrn && record.eInvoice.status !== "irn_generated") {
+        if (enforceIrn && (record.eInvoice.status !== "irn_generated" || !record.eInvoice.irn || record.eInvoice.verificationStatus !== "verified")) {
+          if (record.eInvoice.status === "reconciliation_required") {
+            throw new CommandError(
+              409,
+              "Dispatch blocked: IRP e-Invoice submission outcome is uncertain; reconcile with IRP before dispatching.",
+            );
+          }
+          if (record.eInvoice.status === "irn_generated") {
+            throw new CommandError(
+              409,
+              "Dispatch blocked: GST e-Invoice IRN must be cryptographically verified or IRP-reconciled before dispatching.",
+            );
+          }
           throw new CommandError(
             409,
             "Dispatch blocked: mandatory GST e-Invoice IRN has not been generated or recorded for this B2B invoice.",

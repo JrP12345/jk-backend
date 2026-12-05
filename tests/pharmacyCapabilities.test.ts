@@ -245,6 +245,7 @@ describe("Location pharmacy capability and granular authority", () => {
   });
   it("keeps the capability pin inside an explicitly supplied inventory transaction", async () => {
     const f = await fixture();
+    await pharmacyTaxFixture(f.locationId, [f.medicine.id], f.admin.user.id);
     const before = (await Location.findById(f.locationId))!.__v;
     const session = await mongoose.startSession();
     try {

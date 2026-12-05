@@ -13,7 +13,11 @@ import { Location } from "../models/Location.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyFinancialNote } from "../models/PharmacyFinancialNote.ts";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
+import { PharmacyCreditNoteCompliance } from "../models/PharmacyCreditNoteCompliance.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { identifier } from "../schemas/pharmacyPurchases.ts";
+import { evaluateCompliancePolicy, GSTIN_REGEX } from "../utilities/pharmacyCompliance.ts";
+import { enqueueEinvoiceOutboxJob } from "./PharmacyComplianceService.ts";
 import { pharmacyReturnInput, unlinkedExpiryReturnInput } from "../schemas/pharmacyReturns.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { allocateSourceCredit, cumulativeSourceCredit } from "./InvoiceCalculationService.ts";
@@ -76,10 +80,10 @@ async function returnSource(scope: Scope, invoiceId: string, session: mongoose.C
       }), invoice.calculation!.totals!.payablePaise!)
     : allocateSourceCredit(source.lines.map(line => {
         const item = invoice.items.find((item: any) => String(item.pharmacyDispenseLineId) === String(line._id));
-        if (!item || !line.unitSnapshot?.version || !line.pricingAllocations.length || line.quantity !== item.quantity || ["baseAmountPaise", "cgstPaise", "sgstPaise", "grossAmountPaise"].some(field => (line as any)[field] !== (item as any)[field])) throw new CommandError(409, "Original invoice/source amounts need review");
-        return { lineId: String(line._id), quantity: line.quantity, baseAmountPaise: line.baseAmountPaise!, cgstPaise: line.cgstPaise!, sgstPaise: line.sgstPaise!,
+        if (!item || !line.unitSnapshot?.version || !line.pricingAllocations.length || line.quantity !== item.quantity || ["baseAmountPaise", "cgstPaise", "sgstPaise", "utgstPaise", "igstPaise", "grossAmountPaise"].some(field => ((line as any)[field] ?? 0) !== ((item as any)[field] ?? 0))) throw new CommandError(409, "Original invoice/source amounts need review");
+        return { lineId: String(line._id), quantity: line.quantity, baseAmountPaise: line.baseAmountPaise!, cgstPaise: line.cgstPaise!, sgstPaise: line.sgstPaise!, utgstPaise: (line as any).utgstPaise ?? 0, igstPaise: (line as any).igstPaise ?? 0,
           lots: line.pricingAllocations.map(lot => { if (!billingOnly && !lot.batchId || billingOnly && (lot.batchId || line.pricingAllocations.length !== 1)) throw new CommandError(409, "Original lot identity missing"); return { batchId: String(billingOnly ? line._id : lot.batchId), quantity: lot.quantity, unitPricePaise: toPaise(lot.unitPrice) }; }) };
-      }), invoice.calculation!.totals!.payablePaise!).map(row => ({ ...row, billedQuantity: row.quantity, freeQuantity: 0, utgstPaise: 0, igstPaise: 0 }));
+      }), invoice.calculation!.totals!.payablePaise!).map(row => ({ ...row, billedQuantity: row.quantity, freeQuantity: 0 }));
   if (basis.length > 1000) throw new CommandError(409, "Source lot count exceeds the return review bound");
   const balances = invoiceBalancePaise(invoice, true);
   const now = new Date();
@@ -240,7 +244,7 @@ async function preparedReturn(scope: Scope, invoiceId: string, input: ReturnInpu
         throw new CommandError(400, "Free scheme return splits apply only to wholesale invoices");
       }
       const rawRetail = cumulativeSourceCredit(sold, sold.returnedQuantity, requested.quantity);
-      const credit = commercialCreditAmounts({ ...rawRetail, utgstPaise: 0, igstPaise: 0 }, commercialZeroTax);
+      const credit = commercialCreditAmounts(rawRetail, commercialZeroTax);
       return { sourceLineId: requested.sourceLineId, sourceBatchId: requested.sourceBatchId, medicineId: sold.medicineId, description: sold.description, batchNumber: sold.batchNumber, quantity: requested.quantity, ...credit, condition: requested.condition, disposition };
     }
     let billedQuantity: number;
@@ -416,6 +420,69 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
     const revision = invoice.returnRevision + 1, creditNoteNumber = await allocateCreditNoteNumber(scope.locationId, issuedAt);
     await createWithSession(PharmacyReturn, { _id: returnId, inventoryMode: prepared.source.inventoryMode, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, invoiceNumber: invoice.invoiceNumber, creditNoteId, actorId: scope.actorId, approvedBy: scope.actorId, operationKey: key, revision, reason: input.reason, reviewReference: input.reviewReference, createdAt: issuedAt, disposition: prepared.disposition, lines }, session);
     const note = await createWithSession<InstanceType<typeof InvoiceCreditNote>>(InvoiceCreditNote, { _id: creditNoteId, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, returnId, creditNoteNumber, noteKind: prepared.noteKind, sourceInvoiceNumber: invoice.invoiceNumber, sourceIssuedAt: invoice.issuedAt, issuedAt, currency: "INR", policy: "source-credit-paise-v1", taxAdjustment: prepared.taxAdjustment, issuerSnapshot: invoice.taxDocument!.toObject(), actorId: scope.actorId, reason: input.reason, reviewReference: input.reviewReference, ...prepared.totals }, session);
+    if (prepared.noteKind === "gst_credit_note") {
+      const sellerProfile = await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).session(session).lean();
+      const buyerGstin = String(invoice.customerGstin || invoice.taxDocument?.recipient?.gstin || "").trim().toUpperCase();
+      const buyerReg = (invoice.taxDocument?.recipient as any)?.gstRegistration || (GSTIN_REGEX.test(buyerGstin) ? "registered" : "unregistered");
+      const crnPolicy = sellerProfile
+        ? evaluateCompliancePolicy({
+            sellerProfile,
+            documentKind: "credit_note",
+            invoiceType: invoice.invoiceType || "B2B",
+            buyerGstRegistration: buyerReg,
+            buyerGstin: buyerGstin || undefined,
+            isInterstate: Boolean(invoice.isInterstate),
+            lines: prepared.lines.map(rl => ({
+              taxTreatment: rl.cgstPaise + rl.sgstPaise + rl.utgstPaise + rl.igstPaise > 0 ? "taxable" : "exempt",
+              grossAmountPaise: rl.grossAmountPaise,
+            })),
+            roundOffPaise: prepared.totals.roundOffPaise,
+          })
+        : null;
+      const crnApplicable = Boolean(crnPolicy?.eInvoiceApplicable);
+      const crnMode = crnPolicy?.eInvoiceMode === "gsp_api" ? "gsp_api" : "manual_portal";
+      await createWithSession(
+        PharmacyCreditNoteCompliance,
+        {
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          creditNoteId,
+          invoiceId: invoice._id,
+          creditNoteNumber,
+          applicable: crnApplicable,
+          status: !crnApplicable ? "not_applicable" : crnMode === "gsp_api" ? "pending_irp" : "pending_manual",
+          ...(crnApplicable ? { providerMode: crnMode } : {}),
+          updatedBy: scope.actorId,
+        },
+        session,
+      );
+      if (crnApplicable && crnMode === "gsp_api") {
+        await enqueueEinvoiceOutboxJob({
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          targetKind: "credit_note",
+          targetId: String(creditNoteId),
+          actorId: scope.actorId,
+          requestKey: key,
+          session,
+        });
+      }
+    } else {
+      await createWithSession(
+        PharmacyCreditNoteCompliance,
+        {
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          creditNoteId,
+          invoiceId: invoice._id,
+          creditNoteNumber,
+          applicable: false,
+          status: "not_applicable",
+          updatedBy: scope.actorId,
+        },
+        session,
+      );
+    }
     invoice.creditedPaise += prepared.totals.payablePaise; invoice.returnRevision = revision; invoice.paymentRevision++;
     const due = Math.max(0, prepared.source.balances.totalPaise - prepared.source.balances.paidPaise - invoice.creditedPaise - (invoice.creditAdjustedInPaise ?? 0));
     invoice.balanceDue = due / 100; invoice.status = due === 0 ? "paid" : invoice.amountPaid > 0 ? "partially_paid" : "unpaid";

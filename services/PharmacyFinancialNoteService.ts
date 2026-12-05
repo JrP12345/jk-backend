@@ -15,10 +15,13 @@ import {
   type FinancialNoteTaxTreatment,
 } from "../models/PharmacyFinancialNote.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyFinancialNoteCompliance } from "../models/PharmacyFinancialNoteCompliance.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { calendarDate, identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { allocateFinancialNoteNumber, indiaFinancialYear, sec34CreditNoteDeadline } from "../utilities/invoiceNumber.ts";
+import { assertMandatoryRegistrationForCompliance, evaluateCompliancePolicy } from "../utilities/pharmacyCompliance.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { resolveWholesaleTaxContext } from "../utilities/pharmacyWholesaleGst.ts";
@@ -26,6 +29,7 @@ import { createWithSession, withTransaction } from "../utilities/transaction.ts"
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
 import { invoiceBalancePaise } from "./InvoicePaymentService.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { enqueueEinvoiceOutboxJob } from "./PharmacyComplianceService.ts";
 import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { supplierPurchaseBalance } from "./PharmacySettlementService.ts";
@@ -34,7 +38,7 @@ type Scope = Awaited<ReturnType<typeof purchaseScope>>;
 const commandScope = (scope: Scope) => `pharmacy-financial-note:${scope.organizationId}:${scope.locationId}`;
 const SUPPORTED_GST_RATES = new Set([0, 5, 12, 18, 28]);
 
-function serializeFinancialNote(doc: any) {
+function serializeFinancialNote(doc: any, compliance?: any) {
   return {
     id: String(doc._id),
     locationId: String(doc.locationId),
@@ -66,6 +70,26 @@ function serializeFinancialNote(doc: any) {
     reason: doc.reason,
     ...(doc.referenceNumber ? { referenceNumber: doc.referenceNumber } : {}),
     reviewReference: doc.reviewReference,
+    ...(compliance
+      ? {
+          eInvoice: {
+            applicable: Boolean(compliance.applicable),
+            status: compliance.status,
+            providerMode: compliance.providerMode,
+            docType: compliance.docType,
+            irn: compliance.irn,
+            ackNo: compliance.ackNo,
+            ackDt: compliance.ackDt,
+            signedQrCode: compliance.signedQrCode,
+            verificationStatus: compliance.verificationStatus,
+            verificationMethod: compliance.verificationMethod,
+            verifiedAt: compliance.verifiedAt,
+            outcomeUncertain: Boolean(compliance.outcomeUncertain),
+            errorMessage: compliance.errorMessage,
+            cancelledAt: compliance.cancelledAt,
+          },
+        }
+      : {}),
   };
 }
 
@@ -101,9 +125,19 @@ export async function listFinancialNotes(req: FastifyRequest) {
     .limit(100)
     .lean();
 
+  const noteIds = rows.map(r => r._id);
+  const complianceRows = noteIds.length
+    ? await PharmacyFinancialNoteCompliance.find({
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        financialNoteId: { $in: noteIds },
+      }).lean()
+    : [];
+  const complianceByNoteId = new Map(complianceRows.map(c => [String(c.financialNoteId), c]));
+
   return {
     locationId: scope.locationId,
-    items: rows.map(serializeFinancialNote),
+    items: rows.map(r => serializeFinancialNote(r, complianceByNoteId.get(String(r._id)))),
   };
 }
 
@@ -249,11 +283,47 @@ export async function issueFinancialNote(req: FastifyRequest) {
         }
 
         const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId, false, false);
-        const partyState = party.stateCode || issuer.stateCode || "27";
-        const defaultTaxMode =
-          issuer.stateCode && partyState
-            ? resolveWholesaleTaxContext({ sellerStateCode: issuer.stateCode, buyerBillingStateCode: partyState }).taxMode
-            : "sgst";
+        let preloadedSourceInvoice: any = null;
+        if (partyRole === "customer" && sourceInvoiceId) {
+          preloadedSourceInvoice = await Invoice.findOne({
+            _id: sourceInvoiceId,
+            kind: "pharmacy",
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            "customerSnapshot.partyId": party._id,
+            documentVersion: { $in: [2, 4, 5] },
+            deletedAt: null,
+          }).session(session);
+          if (!preloadedSourceInvoice || preloadedSourceInvoice.currency !== "INR" || preloadedSourceInvoice.status === "cancelled") {
+            throw new CommandError(404, "Linked customer invoice was not found or is cancelled");
+          }
+          if (expectedSourceRevision !== undefined && (preloadedSourceInvoice.paymentRevision ?? 0) !== expectedSourceRevision) {
+            throw new CommandError(409, `Invoice ${preloadedSourceInvoice.invoiceNumber} changed; refresh customer ledger before issuing note`);
+          }
+        }
+        if (taxTreatment === "gst_adjusted" && issuer.registration !== "regular") {
+          throw new CommandError(409, `${issuer.registration === "composition" ? "Composition" : "Unregistered"} suppliers cannot issue GST-adjusted credit/debit notes; select Commercial (Non-GST)`);
+        }
+        if (taxTreatment === "gst_adjusted" && preloadedSourceInvoice?.taxDocument?.kind &&
+            !["tax_invoice", "invoice_cum_bill_of_supply"].includes(preloadedSourceInvoice.taxDocument.kind)) {
+          throw new CommandError(409, `Cannot issue a GST-adjusted note against non-tax document ${preloadedSourceInvoice.invoiceNumber} (${preloadedSourceInvoice.taxDocument.kind})`);
+        }
+        const partyState = preloadedSourceInvoice?.placeOfSupply || party.stateCode || issuer.stateCode || "27";
+        const sourceCalcMode = preloadedSourceInvoice?.calculation?.taxMode;
+        const authoritativeDefaultMode =
+          sourceCalcMode === "igst"
+            ? "igst"
+            : sourceCalcMode === "utgst"
+              ? "utgst"
+              : sourceCalcMode === "sgst"
+                ? "sgst"
+                : issuer.stateCode && partyState
+                  ? resolveWholesaleTaxContext({
+                      sellerStateCode: issuer.stateCode,
+                      sellerRegistration: issuer.registration,
+                      buyerBillingStateCode: partyState,
+                    }).taxMode
+                  : "sgst";
         const requestedTaxMode = typeof body.taxMode === "string" ? body.taxMode : "";
         let taxMode: "cgst_sgst" | "cgst_utgst" | "igst" | "exempt" = "exempt";
         let gstRate = 0;
@@ -264,10 +334,14 @@ export async function issueFinancialNote(req: FastifyRequest) {
 
         if (taxTreatment === "gst_adjusted") {
           gstRate = gstRateRaw;
+          const authoritativeNoteMode = authoritativeDefaultMode === "igst" ? "igst" : authoritativeDefaultMode === "utgst" ? "cgst_utgst" : "cgst_sgst";
+          if (preloadedSourceInvoice && requestedTaxMode && ["igst", "cgst_utgst", "cgst_sgst"].includes(requestedTaxMode) && requestedTaxMode !== authoritativeNoteMode) {
+            throw new CommandError(409, `GST tax mode (${requestedTaxMode}) does not match linked invoice ${preloadedSourceInvoice.invoiceNumber} (${authoritativeNoteMode})`);
+          }
           if (requestedTaxMode === "igst" || requestedTaxMode === "cgst_utgst" || requestedTaxMode === "cgst_sgst") {
             taxMode = requestedTaxMode;
           } else {
-            taxMode = defaultTaxMode === "igst" ? "igst" : defaultTaxMode === "utgst" ? "cgst_utgst" : "cgst_sgst";
+            taxMode = authoritativeNoteMode;
           }
           const rateBps = Math.round(gstRate * 100);
           if (taxMode === "igst") {
@@ -291,23 +365,8 @@ export async function issueFinancialNote(req: FastifyRequest) {
         let unallocatedPaise = totalPaise;
 
         if (partyRole === "customer") {
-          let sourceInvoice: any = null;
-          if (sourceInvoiceId) {
-            sourceInvoice = await Invoice.findOne({
-              _id: sourceInvoiceId,
-              kind: "pharmacy",
-              organizationId: scope.organizationId,
-              locationId: scope.locationId,
-              "customerSnapshot.partyId": party._id,
-              documentVersion: { $in: [2, 4, 5] },
-              deletedAt: null,
-            }).session(session);
-            if (!sourceInvoice || sourceInvoice.currency !== "INR" || sourceInvoice.status === "cancelled") {
-              throw new CommandError(404, "Linked customer invoice was not found or is cancelled");
-            }
-            if (expectedSourceRevision !== undefined && (sourceInvoice.paymentRevision ?? 0) !== expectedSourceRevision) {
-              throw new CommandError(409, `Invoice ${sourceInvoice.invoiceNumber} changed; refresh customer ledger before issuing note`);
-            }
+          const sourceInvoice: any = preloadedSourceInvoice;
+          if (sourceInvoice) {
             if (noteKind === "credit_note" && taxTreatment === "gst_adjusted") {
               const sec34 = sec34CreditNoteDeadline(sourceInvoice.issuedAt);
               if (sec34.expired) {
@@ -417,7 +476,7 @@ export async function issueFinancialNote(req: FastifyRequest) {
                 status: "unpaid",
                 supplierGstin: issuer.gstin,
                 customerGstin: party.gstin,
-                placeOfSupply: party.stateCode || issuer.stateCode,
+                placeOfSupply: sourceInvoice?.placeOfSupply || party.stateCode || issuer.stateCode,
                 isInterstate: taxMode === "igst",
                 notes: `Financial debit note (${reasonCategory}): ${reason}`,
               },
@@ -530,6 +589,75 @@ export async function issueFinancialNote(req: FastifyRequest) {
           session,
         );
 
+        if (partyRole === "customer" && taxTreatment === "gst_adjusted") {
+          const sellerProfile = await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId })
+            .session(session)
+            .lean();
+          const fnCompliancePolicy = sellerProfile
+            ? evaluateCompliancePolicy({
+                sellerProfile,
+                documentKind: noteKind,
+                invoiceType: preloadedSourceInvoice?.invoiceType || "B2B",
+                buyerGstRegistration: party.gstRegistration,
+                buyerGstin: party.gstin || undefined,
+                isInterstate: taxMode === "igst",
+                isCommercialNote: false,
+                lines: [{ gstRate, taxTreatment: "taxable", grossAmountPaise: totalPaise }],
+              })
+            : null;
+          if (fnCompliancePolicy?.eInvoiceApplicable && fnCompliancePolicy.eInvoiceMode === "blocked") {
+            throw new CommandError(
+              409,
+              "GST-adjusted financial credit/debit note issuance is blocked because mandatory e-Invoicing is enabled without a connected GSP gateway or manual portal mode.",
+            );
+          }
+          const fnApplicable = Boolean(fnCompliancePolicy?.eInvoiceApplicable);
+          if (fnApplicable && sellerProfile) {
+            assertMandatoryRegistrationForCompliance({
+              sellerProfile,
+              buyerSnapshot: {
+                name: party.name,
+                address: preloadedSourceInvoice?.taxDocument?.recipient?.address || party.address,
+                pincode: preloadedSourceInvoice?.taxDocument?.recipient?.pincode || party.pincode || undefined,
+                stateCode: preloadedSourceInvoice?.taxDocument?.recipient?.stateCode || party.stateCode || undefined,
+                gstin: preloadedSourceInvoice?.customerGstin || party.gstin || undefined,
+              },
+              documentNumber: numbering.noteNumber,
+              invoiceType: preloadedSourceInvoice?.invoiceType || "B2B",
+              requireEinvoiceFields: true,
+              requireEwbPinFields: false,
+            });
+          }
+          const fnMode = fnCompliancePolicy?.eInvoiceMode === "gsp_api" ? "gsp_api" : "manual_portal";
+          await createWithSession(
+            PharmacyFinancialNoteCompliance,
+            {
+              organizationId: scope.organizationId,
+              locationId: scope.locationId,
+              financialNoteId: noteId,
+              ...(sourceInvoiceId ? { sourceInvoiceId } : {}),
+              noteNumber: numbering.noteNumber,
+              docType: noteKind === "debit_note" ? "DBN" : "CRN",
+              applicable: fnApplicable,
+              status: !fnApplicable ? "not_applicable" : fnMode === "gsp_api" ? "pending_irp" : "pending_manual",
+              ...(fnApplicable ? { providerMode: fnMode } : {}),
+              updatedBy: scope.actorId,
+            },
+            session,
+          );
+          if (fnApplicable && fnMode === "gsp_api") {
+            await enqueueEinvoiceOutboxJob({
+              organizationId: scope.organizationId,
+              locationId: scope.locationId,
+              targetKind: "financial_note",
+              targetId: String(noteId),
+              actorId: scope.actorId,
+              requestKey: key,
+              session,
+            });
+          }
+        }
+
         await createWithSession(
           AuditLog,
           {
@@ -562,13 +690,20 @@ export async function issueFinancialNote(req: FastifyRequest) {
     { writeConcern: { w: "majority" } },
   );
 
-  const saved = await PharmacyFinancialNote.findOne({
-    _id: command.resultId,
-    organizationId: scope.organizationId,
-    locationId: scope.locationId,
-  }).lean();
+  const [saved, savedCompliance] = await Promise.all([
+    PharmacyFinancialNote.findOne({
+      _id: command.resultId,
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+    }).lean(),
+    PharmacyFinancialNoteCompliance.findOne({
+      financialNoteId: command.resultId,
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+    }).lean(),
+  ]);
   if (!saved) {
     throw new CommandError(409, "Committed financial note is not visible; refresh before retrying");
   }
-  return { ...serializeFinancialNote(saved), replayed: command.replayed };
+  return { ...serializeFinancialNote(saved, savedCompliance), replayed: command.replayed };
 }

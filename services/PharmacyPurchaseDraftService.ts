@@ -40,9 +40,20 @@ function requestKey(req: FastifyRequest) {
   return key;
 }
 export async function savePharmacyParty(req: FastifyRequest, id?: string, retail?: { createSeparateConfirmed: boolean }) {
-  const input = partyInput(req.body, Boolean(id)), scope = await purchaseScope(req, input.locationId);
-  const { locationId, expectedRevision, ...fields } = input;
+  const rawBody = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : null;
+  const scope = await purchaseScope(req, rawBody?.locationId);
   const canManageSuppliers = await pharmacyRequestAllows(req, "managePurchases");
+  if (!canManageSuppliers && Array.isArray(rawBody?.kinds) && rawBody.kinds.includes("supplier")) {
+    throw new CommandError(403, "Pharmacy purchase permission is required to create or assign the supplier role");
+  }
+  if (id && !canManageSuppliers) {
+    const existing = (await scopedParty(req, id, rawBody?.locationId)).party;
+    if (existing.kinds.includes("supplier")) {
+      throw new CommandError(403, "Pharmacy purchase permission is required to modify supplier records");
+    }
+  }
+  const input = partyInput(req.body, Boolean(id));
+  const { locationId, expectedRevision, ...fields } = input;
   if (!canManageSuppliers && fields.kinds.includes("supplier")) {
     throw new CommandError(403, "Pharmacy purchase permission is required to create or assign the supplier role");
   }

@@ -138,7 +138,12 @@ describe("Independent verified pharmacy business setup", () => {
     const { organization, locationId } = completed.json().data.onboarding, active = await enroll(cookies(completed));
     const request = (method: "GET" | "POST" | "PUT" | "PATCH", url: string, payload?: object) => app.inject({ method, url: `/api${url}`, headers: { cookie: active.cookie, "idempotency-key": crypto.randomUUID() }, ...(payload ? { payload } : {}) });
     const issuer = await request("PUT", `/pharmacy/locations/${locationId}/tax-profile`, { expectedRevision: 0, registration: "unregistered", legalName: f.input.businessName,
-      address: f.input.address, stateCode: "27", drugLicenceNumbers: ["SYNTHETIC-TEST-LICENCE"], authorisedSignatory: f.input.ownerName,
+      address: f.input.address, stateCode: "27", drugLicenceNumbers: ["SYNTHETIC-TEST-LICENCE"],
+      drugLicences: [
+        { formType: "20", number: "SYNTHETIC-20", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+        { formType: "21", number: "SYNTHETIC-21", validUntil: "2099-12-31", stateCode: "27", status: "active" },
+      ],
+      authorisedSignatory: f.input.ownerName,
       reviewReference: "Synthetic first-sale review, no professional approval", pricesIncludeTax: true, minimumHsnDigits: 4, electronicReportingRequired: false });
     expect(issuer.statusCode, issuer.body).toBe(200);
     const enabled = await request("PATCH", `/pharmacy/locations/${locationId}/settings`, { enabled: true, expectedRevision: 0, reviewReference: "Synthetic activation review" }); expect(enabled.statusCode, enabled.body).toBe(200);

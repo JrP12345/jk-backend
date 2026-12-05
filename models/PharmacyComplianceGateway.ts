@@ -14,6 +14,10 @@ const schema = new Schema({
   enabled: { type: Boolean, default: false, required: true },
   revision: { type: Number, default: 1, min: 1, required: true, validate: Number.isSafeInteger },
   confirmedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  lastVerifiedAt: { type: Date },
+  lastAuthError: { type: String, maxlength: 500 },
+  lastAuthFailedAt: { type: Date },
+  authFailureCount: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
 }, { timestamps: true });
 
 schema.index({ organizationId: 1, locationId: 1 }, { unique: true });

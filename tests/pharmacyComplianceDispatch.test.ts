@@ -22,9 +22,12 @@ import {
   type IrpGspAdapter,
 } from "../services/providers/IrpGspProvider.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
+import { setIrpQrVerificationPublicKeysForTesting } from "../utilities/pharmacyCompliance.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
+import { createTestIrpKeypair, signTestNicIrnEvidence } from "./helpers/eInvoiceTestSigner.ts";
 
 const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+const testIrpKeypair = createTestIrpKeypair();
 
 beforeAll(async () => {
   await app.ready();
@@ -33,6 +36,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   setIrpGspAdapterForTesting(null);
+  setIrpQrVerificationPublicKeysForTesting(null);
 });
 
 async function createActor(organizationId: string, locationId: string, permissions: string[]) {
@@ -88,6 +92,12 @@ async function setupComplianceFixture(opts: {
     gstin: "24AAACE1234F1Z5",
     drugLicenceNumbers: ["GJ-20-100"],
     wholesaleDrugLicenceNumbers: ["GJ-20B-101", "GJ-21B-102"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-100", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-101", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "20B", number: "GJ-20B-101", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21B", number: "GJ-21B-102", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+    ],
     authorisedSignatory: "Jay Signatory",
     wholesaleAuthorisedSignatory: "Jay Wholesale",
     reviewReference: "REV-COMP-1",
@@ -173,7 +183,7 @@ async function setupComplianceFixture(opts: {
     shippingStateCode: "27",
     gstRegistration: "registered",
     gstin: "27AABCD1234F1Z5",
-    licence: { number: "MH-20B-900", formType: "20B_21B", validUntil: "2099-12-31" },
+    licence: { number: "MH-20B-900", formType: "20B_21B", validUntil: "2099-12-31", stateCode: "27" },
     creditPolicy: { limitPaise: 1_000_000_000, termsDays: 30, blockOverdue: false },
     createdBy: owner.user.id,
     updatedBy: owner.user.id,
@@ -193,7 +203,7 @@ async function setupComplianceFixture(opts: {
     stateCode: "24",
     gstRegistration: "registered",
     gstin: "24AAACE1234F2Z4",
-    licence: { number: "GJ-20B-777", formType: "20B_21B", validUntil: "2099-12-31" },
+    licence: { number: "GJ-20B-777", formType: "20B_21B", validUntil: "2099-12-31", stateCode: "24" },
     createdBy: owner.user.id,
     updatedBy: owner.user.id,
     revision: 0,
@@ -320,22 +330,33 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
     });
     expect(fakeIrnRes.statusCode).toBe(400);
 
-    // Record valid NIC Portal IRN + SignedQRCode
-    const validIrn = "b".repeat(64);
+    // Record verified NIC Portal IRN + RS256 SignedQRCode
+    setIrpQrVerificationPublicKeysForTesting([testIrpKeypair.publicKeyPem]);
+    const invDoc = await Invoice.findById(inv.invoiceId).lean();
+    const signedPortalProof = signTestNicIrnEvidence({
+      privateKeyPem: testIrpKeypair.privateKeyPem,
+      sellerGstin: "24AAACE1234F1Z5",
+      buyerGstin: String(invDoc!.customerGstin || invDoc!.taxDocument?.recipient?.gstin),
+      docType: "INV",
+      docNo: invDoc!.invoiceNumber,
+      issuedAt: invDoc!.issuedAt!,
+      totalValuePaise: Number(invDoc!.calculation?.totals?.payablePaise ?? Math.round((invDoc!.totalAmount || 0) * 100)),
+      ackNo: "112600987654",
+      ackDt: "2026-11-29 10:05:00",
+    });
     const validIrnRes = await app.inject({
       method: "POST",
       url: `/api/pharmacy/wholesale/invoices/${inv.invoiceId}/e-invoice/manual`,
       headers: { ...fx.owner.headers, "idempotency-key": `mirn_${uid()}` },
       payload: {
         locationId: fx.locationId,
-        irn: validIrn,
-        ackNo: "112600987654",
-        ackDt: "2026-11-29 10:05:00",
-        signedQrCode: "eyJhbGciOiJSUzI1NiJ9.eyJJcm4iOiJiYmJiIn0.genuineSignatureToken",
+        ...signedPortalProof,
       },
     });
     expect(validIrnRes.statusCode, validIrnRes.body).toBe(200);
     expect(validIrnRes.json().data.eInvoice.status).toBe("irn_generated");
+    expect(validIrnRes.json().data.eInvoice.verificationStatus).toBe("verified");
+    expect(validIrnRes.json().data.eInvoice.verificationMethod).toBe("nic_qr_signature");
 
     // Dispatch MUST STILL be blocked because E-Way Bill Part A is missing
     const dispBlockedEwb = await app.inject({
@@ -424,7 +445,7 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
         expectedRevision: 0,
         providerType: "generic_gsp_rest",
         environment: "sandbox",
-        baseUrl: "https://sandbox-gsp.example.test",
+        baseUrl: "https://gstsandbox.charteredinfo.com",
         gstin: "24AAACE1234F1Z5",
         clientId: "cid-test",
         username: "erp-user",
@@ -436,32 +457,45 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
     });
     expect(gwRes.statusCode, gwRes.body).toBe(200);
 
+    setIrpQrVerificationPublicKeysForTesting([testIrpKeypair.publicKeyPem]);
     let irnCalls = 0;
     let cancelCalls = 0;
-    const irnGeneratedHex = "c".repeat(64);
+    let irnGeneratedHex = "";
+    let generatedEvidence: ReturnType<typeof signTestNicIrnEvidence> | null = null;
+    const signFromNicPayload = (payload: any) => {
+      const [dd, mm, yyyy] = String(payload.DocDtls.Dt).split("/");
+      const issuedDate = new Date(`${yyyy}-${mm}-${dd}T12:00:00Z`);
+      return signTestNicIrnEvidence({
+        privateKeyPem: testIrpKeypair.privateKeyPem,
+        sellerGstin: String(payload.SellerDtls.Gstin),
+        buyerGstin: String(payload.BuyerDtls.Gstin),
+        docType: payload.DocDtls.Typ,
+        docNo: String(payload.DocDtls.No),
+        issuedAt: issuedDate,
+        totalValuePaise: Math.round(Number(payload.ValDtls.TotInvVal) * 100),
+        ackNo: "112600555444",
+        ackDt: new Date().toISOString(),
+      });
+    };
     const mockAdapter: IrpGspAdapter = {
-      async generateIrn() {
+      async generateIrn(_creds, payload) {
         irnCalls++;
         if (irnCalls === 1) {
-          throw new IrpUpstreamError("NIC IRP 503 Gateway Timeout", { retryable: true, statusCode: 503 });
+          throw new IrpUpstreamError("NIC IRP 503 Gateway Timeout", { retryable: true, ambiguityDetected: true, statusCode: 503 });
         }
+        generatedEvidence = signFromNicPayload(payload);
+        irnGeneratedHex = generatedEvidence.irn;
         return {
-          irn: irnGeneratedHex,
-          ackNo: "112600555444",
-          ackDt: new Date().toISOString(),
-          signedQrCode: "eyJhbGciOiJSUzI1NiJ9.eyJpcnAiOiJva2F5In0.validSignedPayloadToken",
+          ...generatedEvidence,
           ewbNo: "181001234567",
           ewbDate: "29/11/2026 10:30:00",
           validUntil: "01/12/2026 23:59:00",
         };
       },
       async getIrnByDoc() {
-        if (irnCalls <= 1) return null;
+        if (irnCalls <= 1 || !generatedEvidence) return null;
         return {
-          irn: irnGeneratedHex,
-          ackNo: "112600555444",
-          ackDt: new Date().toISOString(),
-          signedQrCode: "eyJhbGciOiJSUzI1NiJ9.eyJpcnAiOiJva2F5In0.validSignedPayloadToken",
+          ...generatedEvidence,
           ewbNo: "181001234567",
           ewbDate: "29/11/2026 10:30:00",
           validUntil: "01/12/2026 23:59:00",
@@ -516,17 +550,19 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
     expect(issueRes.json().data.eInvoice.status).toBe("pending_irp");
 
     const worker = new DomainEventDeliveryWorker();
-    // 1st outbox attempt hits 503 -> invoice records failed status & retries later
+    // 1st outbox attempt hits ambiguous 503 -> invoice records reconciliation_required + outcomeUncertain & retries safely via getIrnByDoc
     await worker.processOne();
     const afterFirstFail = await Invoice.findById(invId).lean();
-    expect(afterFirstFail?.eInvoice?.status).toBe("failed");
+    expect(afterFirstFail?.eInvoice?.status).toBe("reconciliation_required");
+    expect(afterFirstFail?.eInvoice?.outcomeUncertain).toBe(true);
     expect(afterFirstFail?.eInvoice?.retryCount).toBe(1);
 
-    // Trigger retry immediately via worker -> succeeds and attaches IRN + IRP EWB!
+    // Trigger retry immediately via worker -> checks getIrnByDoc, then generates verified IRN + IRP EWB!
     await DomainEventOutbox.updateMany({}, { $set: { nextAttemptAt: new Date(Date.now() - 1000) } });
     await worker.processOne();
     const afterRetry = await Invoice.findById(invId).lean();
     expect(afterRetry?.eInvoice?.status).toBe("irn_generated");
+    expect(afterRetry?.eInvoice?.verificationStatus).toBe("verified");
     expect(afterRetry?.eInvoice?.irn).toBe(irnGeneratedHex);
     expect(afterRetry?.eWayBill?.ewbNo).toBe("181001234567");
 

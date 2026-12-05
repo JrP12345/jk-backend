@@ -288,10 +288,8 @@ export async function dispenseMedicineFEFO(
       throw new PharmacyInventoryError(`Insufficient stock. Required: ${dispenseQuantity}, Available: ${medicine.stockQuantity}`, 409);
     }
     const revisionFilter = stockRevisionFilter(medicine.stockRevision ?? 0);
-    // Prepared counter evidence is fresh, single-use and tied to this transaction.
-    // Ordinary products need no second classification read; restricted products
-    // still pass through the complete professional/prescription authority checks.
-    const restricted = prepared?.medicine.scheduleType === "general" ? null : await prepareRestrictedSupply(medicineId, locationId, dispenseQuantity, auditContext);
+    // Every dispense passes through seller-licence, premises, channel, and restricted-supply verification.
+    const restricted = await prepareRestrictedSupply(medicineId, locationId, dispenseQuantity, auditContext);
 
     const now = new Date();
     const batches = prepared ? prepared.batches.filter(batch => !saleBlocked(batch) && (batch as any).stockOwnership !== "consignment" && batch.status === "active" && batch.expiryDate > now && batch.quantity > 0) : await MedicineBatch.find({

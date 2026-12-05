@@ -154,7 +154,8 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
     );
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_PURCHASE_RETURN", category: "BILLING", targetModel: "PharmacyPurchaseReturn", targetId: returnId, details: { purchaseId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, circularDocumentNumber, settlementRevision: purchase.settlementRevision, supplierCreditConfirmed: false } }, session);
     const calcTotals = (purchase.posting as any)?.calculation?.totals;
-    if (prepared.expectedCreditPaise > 0 && calcTotals && calcTotals.payablePaise > 0) {
+    if (prepared.expectedCreditPaise > 0 && calcTotals && calcTotals.payablePaise > 0 &&
+        purchase.supplierSnapshot?.gstRegistration === "registered") {
       const ratio = prepared.expectedCreditPaise / calcTotals.payablePaise;
       await recordSupplierReturnItcReversalInTransaction({
         organizationId: scope.organizationId,
@@ -164,9 +165,10 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
         supplierId: purchase.supplierId,
         supplierGstin: purchase.supplierSnapshot?.gstin || undefined,
         invoiceNumber: purchase.supplierInvoiceNumber,
-        taxablePaise: Math.round((calcTotals.taxablePaise || 0) * ratio),
+        taxablePaise: Math.round((calcTotals.baseAmountPaise ?? calcTotals.taxablePaise ?? 0) * ratio),
         cgstPaise: Math.round((calcTotals.cgstPaise || 0) * ratio),
         sgstPaise: Math.round((calcTotals.sgstPaise || 0) * ratio),
+        utgstPaise: Math.round((calcTotals.utgstPaise || 0) * ratio),
         igstPaise: Math.round((calcTotals.igstPaise || 0) * ratio),
         reason: input.reason,
       }, session);

@@ -1,8 +1,25 @@
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { parseDispatchFields, type DispatchFieldsInput } from "../services/PharmacyDispatchService.ts";
 import { normalizePinCode } from "../utilities/pharmacyCompliance.ts";
+import { GSTIN_REGEX, GST_STATE_CODE_REGEX, MERGED_STATE_CODES } from "../utilities/pharmacyTax.ts";
+import { DRUG_LICENCE_FORM_TYPES } from "../utilities/pharmacyWholesaleEligibility.ts";
+import type { WholesaleSupplyNature } from "../utilities/pharmacyWholesaleGst.ts";
 import { pharmacyCollectionInput } from "./pharmacyCollections.ts";
 import { calendarDate, identifier, object, text, whole } from "./pharmacyPurchases.ts";
+
+export const WHOLESALE_SUPPLY_NATURES: WholesaleSupplyNature[] = ["ordinary_delivery", "third_party_bill_to_ship_to", "counter_pickup"];
+
+export interface ThirdPartyShipToInput {
+  legalName: string;
+  gstin?: string;
+  address: string;
+  city?: string;
+  pincode?: string;
+  stateCode: string;
+  licenceNumber: string;
+  licenceFormType: string;
+  directionReference: string;
+}
 
 export const WHOLESALE_PRICE_BASES = ["ptr", "pts", "wholesale_default", "manual", "contract"] as const;
 export type WholesalePriceBasis = (typeof WHOLESALE_PRICE_BASES)[number];
@@ -52,6 +69,7 @@ export interface WholesaleQuoteLineInput {
 export interface WholesaleScheduleXControlInput {
   vaultCustodyVerified?: boolean;
   signedIndentRef?: string;
+  consignmentNoteRef?: string;
   buyerLicenceNumber?: string;
 }
 
@@ -59,6 +77,8 @@ export interface WholesaleQuoteInput {
   locationId: string;
   customerId: string;
   expectedInventoryMode?: "tracked" | "billing_only";
+  supplyNature?: WholesaleSupplyNature;
+  thirdPartyShipTo?: ThirdPartyShipToInput;
   shippingStateCode?: string;
   shippingAddress?: string;
   shippingCity?: string;
@@ -263,34 +283,93 @@ function parseWholesaleLines(rawLines: unknown, forIssue: boolean): WholesaleQuo
   });
 }
 
+function parseThirdPartyShipTo(raw: unknown): ThirdPartyShipToInput | undefined {
+  if (raw === undefined) return undefined;
+  const row = object(raw, ["legalName", "gstin", "address", "city", "pincode", "stateCode", "licenceNumber", "licenceFormType", "directionReference"]);
+  const legalName = text(row.legalName, "consignee legal name", 2, 200);
+  const address = text(row.address, "consignee shipping address", 3, 500);
+  const city = typeof row.city === "string" && row.city.trim() ? text(row.city, "consignee shipping city", 2, 100) : undefined;
+  const pincode = typeof row.pincode === "string" && row.pincode.trim() ? normalizePinCode(row.pincode) : undefined;
+  const stateCode = text(row.stateCode, "consignee shipping state code", 2, 2);
+  if (MERGED_STATE_CODES[stateCode]) {
+    throw new CommandError(400, "Consignee shipping state code 25 merged into 26 (DNH & DD); select state code 26");
+  }
+  if (!GST_STATE_CODE_REGEX.test(stateCode)) {
+    throw new CommandError(400, "Consignee shipping state code must be a valid 2-digit Indian GST state/territory code (01–38 or 97)");
+  }
+  const gstin = typeof row.gstin === "string" && row.gstin.trim() ? text(row.gstin, "consignee GSTIN", 15, 15).toUpperCase() : undefined;
+  if (gstin && (!GSTIN_REGEX.test(gstin) || gstin.slice(0, 2) !== stateCode)) {
+    throw new CommandError(400, "Consignee GSTIN must be valid and match consignee shipping state code");
+  }
+  const licenceNumber = text(row.licenceNumber, "consignee drug licence number", 3, 80);
+  const licenceFormType = String(row.licenceFormType || "").trim();
+  if (!(DRUG_LICENCE_FORM_TYPES as readonly string[]).includes(licenceFormType) || licenceFormType === "other") {
+    throw new CommandError(400, "Select a valid consignee drug licence form type");
+  }
+  const directionReference = text(row.directionReference, "buyer Bill-To / Ship-To direction reference", 3, 200);
+  return {
+    legalName,
+    ...(gstin ? { gstin } : {}),
+    address,
+    ...(city ? { city } : {}),
+    ...(pincode ? { pincode } : {}),
+    stateCode,
+    licenceNumber,
+    licenceFormType,
+    directionReference,
+  };
+}
+
 function parseShippingAndTotals(body: Record<string, any>) {
   if (body.expectedInventoryMode !== undefined && !["tracked", "billing_only"].includes(String(body.expectedInventoryMode))) {
     throw new CommandError(400, "Invalid inventory mode");
   }
-  const shippingStateCode =
+  const supplyNature = body.supplyNature === undefined ? undefined : String(body.supplyNature);
+  if (supplyNature !== undefined && !(WHOLESALE_SUPPLY_NATURES as readonly string[]).includes(supplyNature)) {
+    throw new CommandError(400, "Invalid wholesale supply nature (expected ordinary_delivery, third_party_bill_to_ship_to, or counter_pickup)");
+  }
+  const thirdPartyShipTo = parseThirdPartyShipTo(body.thirdPartyShipTo);
+  if (supplyNature === "third_party_bill_to_ship_to" && !thirdPartyShipTo) {
+    throw new CommandError(400, "Third-party Bill-To / Ship-To (IGST Sec 10(1)(b)) requires consignee thirdPartyShipTo details");
+  }
+  if (supplyNature !== "third_party_bill_to_ship_to" && thirdPartyShipTo) {
+    throw new CommandError(400, "Consignee thirdPartyShipTo details require supplyNature = third_party_bill_to_ship_to");
+  }
+  let shippingStateCode =
     typeof body.shippingStateCode === "string" && body.shippingStateCode.trim()
       ? text(body.shippingStateCode, "shipping state code", 2, 2)
       : undefined;
-  if (shippingStateCode && !/^(0[1-9]|[12][0-9]|3[0-8])$/.test(shippingStateCode)) {
-    throw new CommandError(400, "Shipping state code must be a valid 2-digit Indian GST state code (01–38)");
+  if (shippingStateCode && MERGED_STATE_CODES[shippingStateCode]) {
+    throw new CommandError(400, "Shipping state code 25 merged into 26 (DNH & DD); select state code 26");
+  }
+  if (shippingStateCode && !GST_STATE_CODE_REGEX.test(shippingStateCode)) {
+    throw new CommandError(400, "Shipping state code must be a valid 2-digit Indian GST state/territory code (01–38 or 97)");
+  }
+  if (thirdPartyShipTo) {
+    if (shippingStateCode && shippingStateCode !== thirdPartyShipTo.stateCode) {
+      throw new CommandError(400, "Shipping state code must match consignee thirdPartyShipTo.stateCode");
+    }
+    shippingStateCode = thirdPartyShipTo.stateCode;
   }
   const shippingAddress =
     typeof body.shippingAddress === "string" && body.shippingAddress.trim()
       ? text(body.shippingAddress, "shipping address", 3, 500)
-      : undefined;
+      : thirdPartyShipTo?.address;
   const shippingCity =
     typeof body.shippingCity === "string" && body.shippingCity.trim()
       ? text(body.shippingCity, "shipping city", 2, 100)
-      : undefined;
+      : thirdPartyShipTo?.city;
   const shippingPinCode =
     typeof body.shippingPinCode === "string" && body.shippingPinCode.trim()
       ? normalizePinCode(body.shippingPinCode)
-      : undefined;
+      : thirdPartyShipTo?.pincode;
   const roundOffPaise = body.roundOffPaise === undefined ? 0 : body.roundOffPaise;
   if (!Number.isSafeInteger(roundOffPaise) || Math.abs(roundOffPaise) > 99) {
     throw new CommandError(400, "Round-off must be a whole integer between -99 and 99 paise");
   }
   return {
+    ...(supplyNature ? { supplyNature: supplyNature as WholesaleSupplyNature } : {}),
+    ...(thirdPartyShipTo ? { thirdPartyShipTo } : {}),
     shippingStateCode,
     shippingAddress,
     shippingCity,
@@ -302,14 +381,17 @@ function parseShippingAndTotals(body: Record<string, any>) {
 
 function parseWholesaleScheduleXControl(raw: unknown): WholesaleScheduleXControlInput | undefined {
   if (raw === undefined) return undefined;
-  const sx = object(raw, ["vaultCustodyVerified", "signedIndentRef", "buyerLicenceNumber"]);
+  const sx = object(raw, ["vaultCustodyVerified", "signedIndentRef", "consignmentNoteRef", "buyerLicenceNumber"]);
   return {
     vaultCustodyVerified: sx.vaultCustodyVerified === true,
     ...(typeof sx.signedIndentRef === "string" && sx.signedIndentRef.trim()
       ? { signedIndentRef: text(sx.signedIndentRef, "signed Schedule X indent reference", 2, 120) }
       : {}),
+    ...(typeof sx.consignmentNoteRef === "string" && sx.consignmentNoteRef.trim()
+      ? { consignmentNoteRef: text(sx.consignmentNoteRef, "NDPS Rule 52D consignment note reference", 2, 120) }
+      : {}),
     ...(typeof sx.buyerLicenceNumber === "string" && sx.buyerLicenceNumber.trim()
-      ? { buyerLicenceNumber: text(sx.buyerLicenceNumber, "buyer Form 20F/20G licence", 2, 100) }
+      ? { buyerLicenceNumber: text(sx.buyerLicenceNumber, "buyer licence number", 2, 100) }
       : {}),
   };
 }
@@ -319,6 +401,8 @@ export function wholesaleQuoteInput(raw: unknown): WholesaleQuoteInput {
     "locationId",
     "customerId",
     "expectedInventoryMode",
+    "supplyNature",
+    "thirdPartyShipTo",
     "shippingStateCode",
     "shippingAddress",
     "shippingCity",
@@ -336,6 +420,8 @@ export function wholesaleQuoteInput(raw: unknown): WholesaleQuoteInput {
     locationId: identifier(body.locationId),
     customerId: identifier(body.customerId),
     ...(body.expectedInventoryMode !== undefined ? { expectedInventoryMode: body.expectedInventoryMode as "tracked" | "billing_only" } : {}),
+    ...(common.supplyNature ? { supplyNature: common.supplyNature } : {}),
+    ...(common.thirdPartyShipTo ? { thirdPartyShipTo: common.thirdPartyShipTo } : {}),
     ...(common.shippingStateCode ? { shippingStateCode: common.shippingStateCode } : {}),
     ...(common.shippingAddress ? { shippingAddress: common.shippingAddress } : {}),
     ...(common.shippingCity ? { shippingCity: common.shippingCity } : {}),
@@ -364,6 +450,8 @@ export function wholesaleIssueInput(raw: unknown): WholesaleIssueInput {
     "postDatedCheque",
     "payment",
     "dispatch",
+    "supplyNature",
+    "thirdPartyShipTo",
     "shippingStateCode",
     "shippingAddress",
     "shippingCity",
@@ -421,6 +509,12 @@ export function wholesaleIssueInput(raw: unknown): WholesaleIssueInput {
 
   const payment = body.payment === undefined ? undefined : pharmacyCollectionInput(body.payment);
   const dispatch = body.dispatch === undefined ? undefined : parseDispatchFields(body.dispatch, false);
+  if (common.supplyNature === "counter_pickup" && dispatch?.mode === "delivery") {
+    throw new CommandError(400, "Counter pickup supply (IGST Sec 10(1)(c)) cannot be combined with delivery dispatch mode");
+  }
+  if (common.thirdPartyShipTo && dispatch?.shippingStateCode && dispatch.shippingStateCode !== common.thirdPartyShipTo.stateCode) {
+    throw new CommandError(400, "Dispatch shippingStateCode must match thirdPartyShipTo.stateCode");
+  }
   const collected = payment?.entries.reduce((sum, entry) => sum + entry.amountPaise, 0);
   if (payment && (payment.locationId !== body.locationId || payment.expectedPaymentRevision !== 0 || payment.expectedBalancePaise !== expectedTotalPaise ||
       !Number.isSafeInteger(collected) || collected! > expectedTotalPaise)) {
@@ -453,6 +547,8 @@ export function wholesaleIssueInput(raw: unknown): WholesaleIssueInput {
     ...(payment ? { payment } : {}),
     ...(dispatch ? { dispatch } : {}),
     ...(scheduleXControl ? { scheduleXControl } : {}),
+    ...(common.supplyNature ? { supplyNature: common.supplyNature } : {}),
+    ...(common.thirdPartyShipTo ? { thirdPartyShipTo: common.thirdPartyShipTo } : {}),
     ...(common.shippingStateCode ? { shippingStateCode: common.shippingStateCode } : {}),
     ...(common.shippingAddress ? { shippingAddress: common.shippingAddress } : {}),
     ...(common.shippingCity ? { shippingCity: common.shippingCity } : {}),

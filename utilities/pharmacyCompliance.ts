@@ -1,4 +1,6 @@
+import { createHash, createVerify } from "node:crypto";
 import { CommandError } from "../services/CommandReceiptService.ts";
+import { indiaFinancialYear } from "./indiaFinancialYear.ts";
 import { locationDateKey } from "./locationTime.ts";
 import { normalizeGstr1Uqc } from "./pharmacyGstr1.ts";
 
@@ -83,6 +85,136 @@ export function documentAgeCalendarDays(issuedAt: Date | string, now = new Date(
   return Math.floor((b - a) / 86400000);
 }
 
+const DEFAULT_NIC_IRP_PUBLIC_KEY_SPKI =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArxd93uLDs8HTPqcSPpxZ" +
+  "rf0Dc29r3iPp0a8filjAyeX4RAH6lWm9qFt26CcE8ESYtmo1sVtswvs7VH4Bjg/F" +
+  "DlRpd+MnAlXuxChij8/vjyAwE71ucMrmZhxM8rOSfPML8fniZ8trr3I4R2o4xWh6" +
+  "no/xTUtZ02/yUEXbphw3DEuefzHEQnEF+quGji9pvGnPO6Krmnri9H4WPY0ysPQQ" +
+  "Qd82bUZCk9XdhSZcW/am8wBulYokITRMVHlbRXqu1pOFmQMO5oSpyZU3pXbsx+Ox" +
+  "IOc4EDX0WMa9aH4+snt18WAXVGwF2B4fmBk7AtmkFzrTmbpmyVqA3KO2IjzMZPw0" +
+  "hQIDAQAB";
+
+function spkiToPem(spkiOrPem: string): string {
+  const trimmed = spkiOrPem.trim();
+  if (trimmed.includes("BEGIN PUBLIC KEY")) return trimmed;
+  const wrapped = trimmed.match(/.{1,64}/g)?.join("\n") || trimmed;
+  return `-----BEGIN PUBLIC KEY-----\n${wrapped}\n-----END PUBLIC KEY-----`;
+}
+
+export const DEFAULT_NIC_IRP_PUBLIC_KEY_PEM = spkiToPem(DEFAULT_NIC_IRP_PUBLIC_KEY_SPKI);
+
+let testIrpQrVerificationPublicKeys: string[] | null = null;
+
+export function setIrpQrVerificationPublicKeysForTesting(keys: string[] | null) {
+  if (process.env.NODE_ENV === "production" && keys !== null) {
+    throw new Error("Testing IRP public key overrides are not permitted in production");
+  }
+  testIrpQrVerificationPublicKeys = keys ? keys.map(spkiToPem) : null;
+}
+
+export function getTrustedIrpVerificationPublicKeys(): string[] {
+  return testIrpQrVerificationPublicKeys
+    ? [...testIrpQrVerificationPublicKeys, DEFAULT_NIC_IRP_PUBLIC_KEY_PEM]
+    : [DEFAULT_NIC_IRP_PUBLIC_KEY_PEM];
+}
+
+export function computeNicExpectedIrn(params: {
+  sellerGstin: string;
+  issuedAt: Date | string;
+  docType: "INV" | "CRN" | "DBN";
+  docNo: string;
+  timezone?: string;
+}): string {
+  const tz = params.timezone || "Asia/Kolkata";
+  const dateKey = locationDateKey(params.issuedAt instanceof Date ? params.issuedAt : new Date(params.issuedAt), tz);
+  const fy = indiaFinancialYear(new Date(`${dateKey}T12:00:00Z`)).label;
+  const canonical = `${String(params.sellerGstin || "").trim().toUpperCase()}${fy}${params.docType}${String(params.docNo || "").trim()}`;
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+function decodeBase64UrlJson(segment: string, label: string): any {
+  try {
+    const raw = Buffer.from(segment, "base64url").toString("utf8");
+    return JSON.parse(raw);
+  } catch {
+    throw new CommandError(422, `Invalid ${label} JWS encoding`);
+  }
+}
+
+function parseSlashDateNoonUtc(slashDate: string): Date | null {
+  const match = /^([0-9]{2})\/([0-9]{2})\/([0-9]{4})$/.exec(slashDate.trim());
+  if (!match) return null;
+  const iso = `${match[3]}-${match[2]}-${match[1]}T12:00:00Z`;
+  const parsed = new Date(iso);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+}
+
+function parseNicJwsToken(
+  token: string,
+  label: string,
+  requireSignature: boolean
+): { header: any; payload: any; data: any; signatureVerified: boolean } {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || parts.some(part => !part.length)) {
+    throw new CommandError(422, `${label} must be a valid RS256 signed JWS token (header.payload.signature)`);
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson(headerB64, `${label} header`);
+  if (!header || typeof header !== "object" || header.alg !== "RS256") {
+    throw new CommandError(422, `${label} must declare alg=RS256`);
+  }
+
+  let sigBytes: Buffer;
+  try {
+    sigBytes = Buffer.from(signatureB64, "base64url");
+  } catch {
+    throw new CommandError(422, `Invalid ${label} JWS signature encoding`);
+  }
+  if (!sigBytes.length) {
+    throw new CommandError(422, `${label} signature is empty`);
+  }
+
+  const signingInput = `${headerB64}.${payloadB64}`;
+  let signatureVerified = false;
+  for (const pem of getTrustedIrpVerificationPublicKeys()) {
+    try {
+      const verifier = createVerify("RSA-SHA256");
+      verifier.update(signingInput, "utf8");
+      verifier.end();
+      if (verifier.verify(pem, sigBytes)) {
+        signatureVerified = true;
+        break;
+      }
+    } catch {
+      // Try next trusted IRP key.
+    }
+  }
+
+  if (requireSignature && !signatureVerified) {
+    throw new CommandError(
+      422,
+      `${label} cryptographic signature could not be verified against trusted NIC IRP public keys`
+    );
+  }
+
+  const payload = decodeBase64UrlJson(payloadB64, `${label} payload`);
+  if (!payload || typeof payload !== "object") {
+    throw new CommandError(422, `${label} payload is invalid`);
+  }
+  let data: any = payload;
+  if (typeof payload.data === "string") {
+    try {
+      data = JSON.parse(payload.data);
+    } catch {
+      throw new CommandError(422, `${label} embedded data payload is not valid JSON`);
+    }
+  } else if (payload.data && typeof payload.data === "object") {
+    data = payload.data;
+  }
+
+  return { header, payload, data, signatureVerified };
+}
+
 /** Assert genuine IRP response fields; rejects synthetic or placeholder values. */
 export function validateGenuineIrnBundle(raw: {
   irn?: unknown;
@@ -99,14 +231,165 @@ export function validateGenuineIrnBundle(raw: {
     throw new CommandError(400, "Authentic IRP acknowledgement number (AckNo) is required");
   }
   const ackDt = typeof raw.ackDt === "string" ? raw.ackDt.trim() : "";
-  if (!ackDt || ackDt.length < 8 || ackDt.length > 40) {
+  if (!ackDt || ackDt.length < 8 || ackDt.length > 40 || !Number.isFinite(Date.parse(ackDt.replace(" ", "T")))) {
     throw new CommandError(400, "Authentic IRP acknowledgement timestamp (AckDt) is required");
   }
   const signedQrCode = typeof raw.signedQrCode === "string" ? raw.signedQrCode.trim() : "";
-  if (signedQrCode.length < 20 || /^FAKE|^SYNTHETIC|^TEST-QR/i.test(signedQrCode)) {
+  if (signedQrCode.length < 20 || /^FAKE|^SYNTHETIC|^TEST-QR|^SIGNED-NIC-QR/i.test(signedQrCode)) {
     throw new CommandError(400, "Authentic government-signed QR payload (SignedQRCode) is required from NIC/IRP");
   }
   return { irn, ackNo, ackDt, signedQrCode };
+}
+
+export interface VerifyIrnEvidenceResult {
+  irn: string;
+  ackNo: string;
+  ackDt: string;
+  signedQrCode: string;
+  signedInvoice?: string;
+  verificationMethod: "nic_qr_signature" | "provider_reconciliation";
+  qrClaims: {
+    sellerGstin: string;
+    buyerGstin: string;
+    docType: string;
+    docNo: string;
+    docDt: string;
+    totInvValPaise: number;
+  };
+}
+
+/** Verify cryptographic IRN proof + bind GSTIN, FY, DocTyp, DocNo, DocDt, and TotInvVal to the target document. */
+export function verifyAndBindIrnEvidence(params: {
+  irn: unknown;
+  ackNo: unknown;
+  ackDt: unknown;
+  signedQrCode: unknown;
+  signedInvoice?: unknown;
+  expected: {
+    sellerGstin: string;
+    buyerGstin: string;
+    docType: "INV" | "CRN" | "DBN";
+    docNo: string;
+    issuedAt: Date | string;
+    timezone?: string;
+    totalValuePaise: number;
+    invoiceType?: string;
+  };
+  verificationMode: "qr_signature" | "provider_api";
+}): VerifyIrnEvidenceResult {
+  const valid = validateGenuineIrnBundle({
+    irn: params.irn,
+    ackNo: params.ackNo,
+    ackDt: params.ackDt,
+    signedQrCode: params.signedQrCode,
+  });
+
+  const tz = params.expected.timezone || "Asia/Kolkata";
+  const expectedSellerGstin = String(params.expected.sellerGstin || "").trim().toUpperCase();
+  const expectedBuyerGstin = String(params.expected.buyerGstin || "").trim().toUpperCase();
+  const expectedDocNo = String(params.expected.docNo || "").trim();
+  const expectedDocDt = formatSlashDate(params.expected.issuedAt, tz);
+  const expectedFy = indiaFinancialYear(
+    new Date(`${locationDateKey(params.expected.issuedAt instanceof Date ? params.expected.issuedAt : new Date(params.expected.issuedAt), tz)}T12:00:00Z`)
+  ).label;
+
+  const expectedIrn = computeNicExpectedIrn({
+    sellerGstin: expectedSellerGstin,
+    issuedAt: params.expected.issuedAt,
+    docType: params.expected.docType,
+    docNo: expectedDocNo,
+    timezone: tz,
+  });
+  if (valid.irn !== expectedIrn) {
+    throw new CommandError(
+      422,
+      `IRN does not match canonical NIC SHA-256 digest for ${expectedSellerGstin}, FY ${expectedFy}, ${params.expected.docType} ${expectedDocNo}`
+    );
+  }
+
+  const parsedQr = parseNicJwsToken(valid.signedQrCode, "SignedQRCode", params.verificationMode === "qr_signature");
+  const qrData = parsedQr.data || {};
+  const qrIrn = String(qrData.Irn || "").trim().toLowerCase();
+  const qrSeller = String(qrData.SellerGstin || "").trim().toUpperCase();
+  const qrBuyer = String(qrData.BuyerGstin || "").trim().toUpperCase();
+  const qrDocTyp = String(qrData.DocTyp || "").trim().toUpperCase();
+  const qrDocNo = String(qrData.DocNo || "").trim();
+  const qrDocDt = String(qrData.DocDt || "").trim();
+  const qrTotInvNum = Number(qrData.TotInvVal);
+
+  if (qrIrn !== expectedIrn) {
+    throw new CommandError(422, "SignedQRCode IRN claim does not match the submitted IRN");
+  }
+  if (qrSeller !== expectedSellerGstin) {
+    throw new CommandError(422, `SignedQRCode SellerGstin (${qrSeller || "missing"}) does not match seller GSTIN ${expectedSellerGstin}`);
+  }
+  const allowExportUrp = params.expected.invoiceType === "EXPORT" && (!expectedBuyerGstin || expectedBuyerGstin === "URP") && qrBuyer === "URP";
+  if (!allowExportUrp && qrBuyer !== expectedBuyerGstin) {
+    throw new CommandError(422, `SignedQRCode BuyerGstin (${qrBuyer || "missing"}) does not match buyer GSTIN ${expectedBuyerGstin || "URP"}`);
+  }
+  if (qrDocTyp !== params.expected.docType) {
+    throw new CommandError(422, `SignedQRCode DocTyp (${qrDocTyp || "missing"}) does not match expected ${params.expected.docType}`);
+  }
+  if (qrDocNo !== expectedDocNo) {
+    throw new CommandError(422, `SignedQRCode DocNo (${qrDocNo || "missing"}) does not match document number ${expectedDocNo}`);
+  }
+  const qrDtParsed = parseSlashDateNoonUtc(qrDocDt);
+  if (!qrDtParsed || qrDocDt !== expectedDocDt || indiaFinancialYear(qrDtParsed).label !== expectedFy) {
+    throw new CommandError(
+      422,
+      `SignedQRCode DocDt (${qrDocDt || "missing"}) does not match document date ${expectedDocDt} in FY ${expectedFy}`
+    );
+  }
+  if (!Number.isFinite(qrTotInvNum) || Math.abs(Math.round(qrTotInvNum * 100) - Math.round(params.expected.totalValuePaise)) > 1) {
+    throw new CommandError(
+      422,
+      `SignedQRCode TotInvVal (${qrData.TotInvVal ?? "missing"}) does not match document total ${paiseToInrNumber(params.expected.totalValuePaise)}`
+    );
+  }
+
+  let verifiedSignedInvoice: string | undefined;
+  const rawSignedInv = typeof params.signedInvoice === "string" ? params.signedInvoice.trim() : "";
+  if (rawSignedInv) {
+    const parsedInv = parseNicJwsToken(rawSignedInv, "SignedInvoice", params.verificationMode === "qr_signature");
+    const invData = parsedInv.data || {};
+    const invIrn = String(invData.Irn || "").trim().toLowerCase();
+    const invSeller = String(invData.SellerDtls?.Gstin || "").trim().toUpperCase();
+    const invBuyer = String(invData.BuyerDtls?.Gstin || "").trim().toUpperCase();
+    const invTyp = String(invData.DocDtls?.Typ || "").trim().toUpperCase();
+    const invNo = String(invData.DocDtls?.No || "").trim();
+    const invDt = String(invData.DocDtls?.Dt || "").trim();
+    const invTotVal = Number(invData.ValDtls?.TotInvVal);
+    if (
+      invIrn !== expectedIrn ||
+      invSeller !== expectedSellerGstin ||
+      (!allowExportUrp && invBuyer !== expectedBuyerGstin) ||
+      invTyp !== params.expected.docType ||
+      invNo !== expectedDocNo ||
+      invDt !== expectedDocDt ||
+      !Number.isFinite(invTotVal) ||
+      Math.abs(Math.round(invTotVal * 100) - Math.round(params.expected.totalValuePaise)) > 1
+    ) {
+      throw new CommandError(422, "SignedInvoice payload claims do not match the target document");
+    }
+    verifiedSignedInvoice = rawSignedInv;
+  }
+
+  return {
+    irn: valid.irn,
+    ackNo: valid.ackNo,
+    ackDt: valid.ackDt,
+    signedQrCode: valid.signedQrCode,
+    signedInvoice: verifiedSignedInvoice,
+    verificationMethod: parsedQr.signatureVerified ? "nic_qr_signature" : "provider_reconciliation",
+    qrClaims: {
+      sellerGstin: qrSeller,
+      buyerGstin: qrBuyer,
+      docType: qrDocTyp,
+      docNo: qrDocNo,
+      docDt: qrDocDt,
+      totInvValPaise: Math.round(qrTotInvNum * 100),
+    },
+  };
 }
 
 export function validateGenuineEwbBundle(raw: {
@@ -126,11 +409,12 @@ export function validateGenuineEwbBundle(raw: {
   return { ewbNo, ewbDate, ...(validUntil ? { validUntil } : {}) };
 }
 
-/** Calculate taxable + tax consignment value excluding standalone exempt lines (Rule 138 Explanation 2). */
+/** Calculate taxable + zero-rated consignment value excluding exempt, nil-rated, and non-GST lines (Rule 138 Explanation 2). */
 export function ewayConsignmentValuePaise(lines: Array<{ gstRate?: number; taxTreatment?: string; grossAmountPaise?: number; totalAmountPaise?: number }>, roundOffPaise = 0): number {
   let taxableGross = 0n;
   for (const line of lines) {
-    if (line.taxTreatment === "exempt" || (line.gstRate ?? 0) === 0) continue;
+    const t = line.taxTreatment;
+    if (t === "exempt" || t === "nil_rated" || t === "non_gst" || (t !== "zero_rated" && (line.gstRate ?? 0) === 0)) continue;
     taxableGross += BigInt(line.grossAmountPaise ?? line.totalAmountPaise ?? 0);
   }
   if (taxableGross === 0n) return 0;
@@ -139,12 +423,13 @@ export function ewayConsignmentValuePaise(lines: Array<{ gstRate?: number; taxTr
 
 export function evaluateCompliancePolicy(params: {
   sellerProfile: any;
-  documentKind: "tax_invoice" | "bill_of_supply" | "invoice_cum_bill_of_supply" | "delivery_challan" | "credit_note";
+  documentKind: "tax_invoice" | "bill_of_supply" | "invoice_cum_bill_of_supply" | "ordinary_bill" | "delivery_challan" | "credit_note" | "debit_note";
   invoiceType?: string;
   buyerGstRegistration?: string;
   buyerGstin?: string;
   isInterstate: boolean;
   movementReason?: string;
+  isCommercialNote?: boolean;
   lines: Array<{ gstRate?: number; taxTreatment?: string; grossAmountPaise?: number; totalAmountPaise?: number }>;
   roundOffPaise?: number;
 }) {
@@ -154,14 +439,24 @@ export function evaluateCompliancePolicy(params: {
   const turnoverTier: "under_5cr" | "5cr_to_10cr" | "10cr_and_above" = cfg.turnoverTier || "under_5cr";
   const enforceIrnBeforeDispatch = cfg.enforceIrnBeforeDispatch ?? true;
 
-  const isRegisteredBuyer = params.buyerGstRegistration === "registered" && GSTIN_REGEX.test(String(params.buyerGstin || "").toUpperCase());
-  const isTaxableDocument = params.documentKind !== "bill_of_supply" && params.documentKind !== "delivery_challan";
+  const hasValidBuyerGstin = GSTIN_REGEX.test(String(params.buyerGstin || "").trim().toUpperCase());
+  const isRegisteredOrCompositionBuyer =
+    ["registered", "composition"].includes(String(params.buyerGstRegistration || "")) && hasValidBuyerGstin;
+  const isTaxableDocument =
+    params.documentKind !== "bill_of_supply" &&
+    params.documentKind !== "ordinary_bill" &&
+    params.documentKind !== "delivery_challan" &&
+    !params.isCommercialNote;
+  const hasTaxableLine =
+    params.lines.length === 0 ||
+    params.lines.some(line => line.taxTreatment !== "exempt" && line.taxTreatment !== "nil_rated" && line.taxTreatment !== "non_gst");
   const eInvoiceMandatedByTurnover = Boolean(params.sellerProfile?.electronicReportingRequired) || turnoverTier !== "under_5cr";
   const eInvoiceApplicable =
     params.sellerProfile?.registration === "regular" &&
     eInvoiceMandatedByTurnover &&
     isTaxableDocument &&
-    (isRegisteredBuyer || ["SEZ", "EXPORT"].includes(params.invoiceType || ""));
+    hasTaxableLine &&
+    (isRegisteredOrCompositionBuyer || ["SEZ", "EXPORT", "DE"].includes(params.invoiceType || ""));
 
   const eWayBillEnabled = Boolean(cfg.eWayBillEnabled);
   const eWayBillMode: "none" | "irp_integrated" | "gsp_api" | "manual_portal" = cfg.eWayBillMode || "none";
@@ -176,6 +471,7 @@ export function evaluateCompliancePolicy(params: {
   const eWayBillApplicable =
     eWayBillEnabled &&
     params.documentKind !== "credit_note" &&
+    params.documentKind !== "debit_note" &&
     (interstateJobWork || ewbValuePaise > thresholdPaise);
 
   const eWayBillReason = interstateJobWork
@@ -189,6 +485,7 @@ export function evaluateCompliancePolicy(params: {
     turnoverTier,
     enforceIrnBeforeDispatch,
     eInvoiceApplicable,
+    eInvoiceReportingWindowDays: turnoverTier === "10cr_and_above" ? EINVOICE_30_DAY_LIMIT_DAYS : null,
     eWayBillEnabled,
     eWayBillMode,
     eWayBillApplicable,
@@ -233,6 +530,7 @@ export function assertMandatoryRegistrationForCompliance(params: {
   sellerProfile: any;
   buyerSnapshot: { name?: string; address?: string; pincode?: string; city?: string; stateCode?: string; gstin?: string; gstRegistration?: string; shippingAddress?: string; shippingPinCode?: string; shippingCity?: string; shippingStateCode?: string };
   documentNumber: string;
+  invoiceType?: string;
   requireEinvoiceFields: boolean;
   requireEwbPinFields: boolean;
 }) {
@@ -242,16 +540,17 @@ export function assertMandatoryRegistrationForCompliance(params: {
   if (params.requireEinvoiceFields) {
     const sellerGstin = String(params.sellerProfile?.gstin || "").trim().toUpperCase();
     const buyerGstin = String(params.buyerSnapshot?.gstin || "").trim().toUpperCase();
-    if (!GSTIN_REGEX.test(sellerGstin) || !GSTIN_REGEX.test(buyerGstin)) {
+    const isExport = params.invoiceType === "EXPORT";
+    if (!GSTIN_REGEX.test(sellerGstin) || (!isExport && !GSTIN_REGEX.test(buyerGstin))) {
       throw new CommandError(409, "Mandatory GST e-Invoicing requires valid 15-character seller and buyer GSTINs");
     }
-    if (!STATE_CODE_REGEX.test(String(params.sellerProfile?.stateCode || "")) || !STATE_CODE_REGEX.test(String(params.buyerSnapshot?.stateCode || ""))) {
+    if (!STATE_CODE_REGEX.test(String(params.sellerProfile?.stateCode || "")) || (!isExport && !STATE_CODE_REGEX.test(String(params.buyerSnapshot?.stateCode || "")))) {
       throw new CommandError(409, "Valid 2-digit seller and buyer state codes are required for NIC e-Invoice");
     }
     if (!PIN_CODE_REGEX.test(String(params.sellerProfile?.pincode || ""))) {
       throw new CommandError(409, "Configure seller 6-digit PIN code in Pharmacy Tax Settings before issuing e-Invoices");
     }
-    if (!PIN_CODE_REGEX.test(String(params.buyerSnapshot?.pincode || ""))) {
+    if (!isExport && !PIN_CODE_REGEX.test(String(params.buyerSnapshot?.pincode || ""))) {
       throw new CommandError(409, "Buyer 6-digit billing PIN code is required for NIC e-Invoice");
     }
   }
@@ -266,9 +565,9 @@ export function assertMandatoryRegistrationForCompliance(params: {
   }
 }
 
-/** Build official NIC GST e-Invoice JSON Schema v1.1/v1.03 for Invoice (INV) or Credit Note (CRN). */
+/** Build official NIC GST e-Invoice JSON Schema v1.1/v1.03 for Invoice (INV), Credit Note (CRN), or Debit Note (DBN). */
 export function buildNicEinvoiceJson(params: {
-  docType: "INV" | "CRN";
+  docType: "INV" | "CRN" | "DBN";
   docNo: string;
   issuedAt: Date | string;
   timezone?: string;
@@ -292,6 +591,7 @@ export function buildNicEinvoiceJson(params: {
     stateCode: string;
   };
   shipTo?: {
+    gstin?: string;
     legalName: string;
     address: string;
     city?: string;
@@ -336,6 +636,11 @@ export function buildNicEinvoiceJson(params: {
     vehicleNo?: string;
     vehicleType?: "regular" | "over_dimensional";
   };
+  precedingDocs?: Array<{
+    invNo: string;
+    invDt: Date | string;
+    otherRef?: string;
+  }>;
 }) {
   const tz = params.timezone || "Asia/Kolkata";
   const supTyp =
@@ -343,7 +648,18 @@ export function buildNicEinvoiceJson(params: {
       ? (params.totals.igstValPaise + params.totals.cgstValPaise > 0 ? "SEZWP" : "SEZWOP")
       : params.invoiceType === "EXPORT"
         ? (params.totals.igstValPaise > 0 ? "EXPWP" : "EXPWOP")
-        : "B2B";
+        : params.invoiceType === "DE"
+          ? "DEXP"
+          : "B2B";
+
+  const buyerGstin = params.invoiceType === "EXPORT" && !params.buyer.gstin ? "URP" : params.buyer.gstin;
+  const buyerPos = params.invoiceType === "EXPORT" && (!params.buyer.pos || params.buyer.pos === params.seller.stateCode) ? "96" : params.buyer.pos;
+  const buyerState = params.invoiceType === "EXPORT" && !params.buyer.stateCode ? "96" : params.buyer.stateCode;
+  const buyerPin = params.invoiceType === "EXPORT" && !PIN_CODE_REGEX.test(String(params.buyer.pincode || "")) ? 999999 : Number(params.buyer.pincode);
+  const shipGstin =
+    params.shipTo?.gstin && params.shipTo.gstin.trim().toUpperCase() !== buyerGstin.trim().toUpperCase()
+      ? params.shipTo.gstin.trim().toUpperCase()
+      : undefined;
 
   return {
     Version: "1.1",
@@ -366,17 +682,18 @@ export function buildNicEinvoiceJson(params: {
       Stcd: params.seller.stateCode,
     },
     BuyerDtls: {
-      Gstin: params.buyer.gstin,
+      Gstin: buyerGstin,
       LglNm: params.buyer.legalName.slice(0, 100),
-      Pos: params.buyer.pos,
+      Pos: buyerPos,
       Addr1: params.buyer.address.slice(0, 100),
       Loc: (params.buyer.city || params.buyer.address).slice(0, 50),
-      Pin: Number(params.buyer.pincode),
-      Stcd: params.buyer.stateCode,
+      Pin: buyerPin,
+      Stcd: buyerState,
     },
     ...(params.shipTo
       ? {
           ShipDtls: {
+            ...(shipGstin ? { Gstin: shipGstin } : {}),
             LglNm: params.shipTo.legalName.slice(0, 100),
             Addr1: params.shipTo.address.slice(0, 100),
             Loc: (params.shipTo.city || params.shipTo.address).slice(0, 50),
@@ -421,7 +738,7 @@ export function buildNicEinvoiceJson(params: {
       RndOffAmt: paiseToInrNumber(params.totals.roundOffPaise),
       TotInvVal: paiseToInrNumber(params.totals.totInvValPaise),
     },
-    ...(params.ewbDetails && (params.ewbDetails.transporterId || params.ewbDetails.vehicleNo)
+      ...(params.ewbDetails && (params.ewbDetails.transporterId || params.ewbDetails.vehicleNo)
       ? {
           EwbDtls: {
             ...(params.ewbDetails.transporterId ? { TransId: params.ewbDetails.transporterId } : {}),
@@ -432,6 +749,17 @@ export function buildNicEinvoiceJson(params: {
             ...(params.ewbDetails.transDocDate ? { TransDocDt: params.ewbDetails.transDocDate } : {}),
             ...(params.ewbDetails.vehicleNo ? { VehNo: params.ewbDetails.vehicleNo } : {}),
             ...(params.ewbDetails.vehicleType ? { VehType: params.ewbDetails.vehicleType === "over_dimensional" ? "O" : "R" } : {}),
+          },
+        }
+      : {}),
+    ...(params.precedingDocs && params.precedingDocs.length > 0
+      ? {
+          RefDtls: {
+            PrecDocDtls: params.precedingDocs.map(doc => ({
+              InvNo: doc.invNo.slice(0, 16),
+              InvDt: formatSlashDate(doc.invDt, tz),
+              ...(doc.otherRef ? { OthRefNo: doc.otherRef.slice(0, 20) } : {}),
+            })),
           },
         }
       : {}),
@@ -446,6 +774,7 @@ export function buildNicEwbJson(params: {
   docNo: string;
   docDate: Date | string;
   timezone?: string;
+  transactionType?: 1 | 2 | 3 | 4;
   seller: {
     gstin: string;
     legalName: string;
@@ -462,6 +791,14 @@ export function buildNicEwbJson(params: {
     pincode: string;
     stateCode: string;
     pos: string;
+    shipTo?: {
+      gstin?: string;
+      legalName: string;
+      address: string;
+      city?: string;
+      pincode: string;
+      stateCode: string;
+    };
   };
   totals: {
     totalValuePaise: number;
@@ -495,6 +832,9 @@ export function buildNicEwbJson(params: {
   const consignDateSlash = params.dispatch.consignmentDate
     ? `${params.dispatch.consignmentDate.slice(8, 10)}/${params.dispatch.consignmentDate.slice(5, 7)}/${params.dispatch.consignmentDate.slice(0, 4)}`
     : undefined;
+  const ship = params.buyer.shipTo;
+  const actToStateCode = Number(ship?.stateCode || (params.buyer.pos !== params.buyer.stateCode ? params.buyer.pos : params.buyer.stateCode));
+  const transactionType = params.transactionType ?? (ship || params.buyer.pos !== params.buyer.stateCode ? 2 : 1);
   return {
     supplyType: "O",
     subSupplyType: params.subSupplyType,
@@ -510,12 +850,13 @@ export function buildNicEwbJson(params: {
     fromStateCode: Number(params.seller.stateCode),
     toGstin: params.buyer.gstin || "URP",
     toTrdName: params.buyer.legalName.slice(0, 100),
-    toAddr1: params.buyer.address.slice(0, 100),
-    toPlace: (params.buyer.city || params.buyer.address).slice(0, 50),
-    toPincode: Number(params.buyer.pincode),
-    actToStateCode: Number(params.buyer.pos),
+    toAddr1: (ship?.address || params.buyer.address).slice(0, 100),
+    toPlace: (ship?.city || ship?.address || params.buyer.city || params.buyer.address).slice(0, 50),
+    toPincode: Number(ship?.pincode || params.buyer.pincode),
+    actToStateCode,
     toStateCode: Number(params.buyer.stateCode),
-    transactionType: params.buyer.pos !== params.buyer.stateCode ? 2 : 1,
+    transactionType,
+    ...(ship ? { shipToGSTIN: ship.gstin || "URP", shipToTradeName: ship.legalName.slice(0, 100) } : {}),
     totalValue: paiseToInrNumber(params.totals.totalValuePaise),
     cgstValue: paiseToInrNumber(params.totals.cgstPaise),
     sgstValue: paiseToInrNumber(params.totals.sgstPaise),

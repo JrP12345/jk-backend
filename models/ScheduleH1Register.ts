@@ -26,7 +26,10 @@ export interface IScheduleH1Register {
   medicineId: mongoose.Types.ObjectId;
   medicineName: string;
   genericName?: string;
-  scheduleType: "schedule_h" | "schedule_h1" | "schedule_x" | "narcotic";
+  scheduleType: "schedule_h" | "schedule_h1";
+  sellerLicenceForm?: string;
+  sellerLicenceNumber?: string;
+  retentionUntil?: Date;
   batchNumber: string;
   expiryDate?: Date;
   quantityDispensed: number;
@@ -63,7 +66,7 @@ const ScheduleH1RegisterSchema = new Schema<IScheduleH1Register>(
     genericName: { type: String, trim: true },
     scheduleType: {
       type: String,
-      enum: ["schedule_h", "schedule_h1", "schedule_x", "narcotic"],
+      enum: ["schedule_h", "schedule_h1"],
       required: true,
       index: true,
     },
@@ -83,6 +86,9 @@ const ScheduleH1RegisterSchema = new Schema<IScheduleH1Register>(
     dispensedBy: { type: Schema.Types.ObjectId, ref: "User" },
     dispensedByName: { type: String, trim: true },
     dispensedAt: { type: Date, default: Date.now, index: true },
+    sellerLicenceForm: { type: String, trim: true, maxlength: 40 },
+    sellerLicenceNumber: { type: String, trim: true, maxlength: 80 },
+    retentionUntil: { type: Date },
   },
   { timestamps: true }
 );
@@ -100,6 +106,20 @@ ScheduleH1RegisterSchema.pre("validate", function () {
       !this.dispenseId || !this.invoiceId || !this.dispensedBy || !this.expiryDate || !this.batchKey ||
       ![this.doctorReviewRevision, this.pharmacistReviewRevision].every(value => Number.isSafeInteger(value) && value! > 0) ||
       this.signatureMode !== "reviewed_electronic_record" || fields.some(value => !genuineDetail(value))) throw new Error("Complete captured restricted-supply evidence is required");
+  const dispensedAt = this.dispensedAt instanceof Date ? this.dispensedAt : new Date();
+  if (this.scheduleType === "schedule_h1") {
+    const minRetain = new Date(dispensedAt.getTime());
+    minRetain.setUTCFullYear(minRetain.getUTCFullYear() + 3);
+    if (!this.retentionUntil) {
+      this.retentionUntil = minRetain;
+    } else if (this.retentionUntil.getTime() < minRetain.getTime()) {
+      throw new Error("Schedule H1 register entries require at least 3 years retention (Rule 65)");
+    }
+  } else if (!this.retentionUntil) {
+    const minRetain = new Date(dispensedAt.getTime());
+    minRetain.setUTCFullYear(minRetain.getUTCFullYear() + 2);
+    this.retentionUntil = minRetain;
+  }
 });
 ScheduleH1RegisterSchema.pre("save", function () { if (!this.isNew) throw new Error("Register entries are append-only"); });
 for (const operation of ["updateOne", "updateMany", "findOneAndUpdate", "replaceOne", "findOneAndReplace", "deleteOne", "deleteMany", "findOneAndDelete"] as const) {

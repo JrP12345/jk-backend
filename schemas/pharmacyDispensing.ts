@@ -8,5 +8,5 @@ export const pharmacyProfessionalReviewSchema = { body: {
 } };
 export const pharmacyDispensingReviewSchema = { body: {
   type: "object", additionalProperties: false, required: ["expectedRevision", "scheduleType", "reviewReference"],
-  properties: { expectedRevision, scheduleType: { type: "string", enum: ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] }, reviewReference: text },
+  properties: { expectedRevision, scheduleType: { type: "string", enum: ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] }, requiresScheduleC: { type: "boolean" }, reviewReference: text },
 } };

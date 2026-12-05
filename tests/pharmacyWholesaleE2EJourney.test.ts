@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { app } from "../index.ts";
 import { Invoice } from "../models/Invoice.ts";
+import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
 import { Location } from "../models/Location.ts";
 import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
@@ -16,10 +17,13 @@ import { User } from "../models/User.ts";
 import { setIrpGspAdapterForTesting } from "../services/providers/IrpGspProvider.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
 import { locationDateKey } from "../utilities/locationTime.ts";
+import { setIrpQrVerificationPublicKeysForTesting } from "../utilities/pharmacyCompliance.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { PHARMACY_ROLE_PRESETS } from "../utilities/pharmacyPermissions.ts";
+import { createTestIrpKeypair, signTestNicIrnEvidence } from "./helpers/eInvoiceTestSigner.ts";
 
 const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+const testE2eKeypair = createTestIrpKeypair();
 
 beforeAll(async () => {
   await app.ready();
@@ -28,6 +32,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   setIrpGspAdapterForTesting(null);
+  setIrpQrVerificationPublicKeysForTesting(null);
 });
 
 async function createActor(organizationId: string, locationId: string, permissions: readonly string[]) {
@@ -189,6 +194,12 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
       gstin: "24AAACE1234F1Z5",
       drugLicenceNumbers: ["GJ-20-100"],
       wholesaleDrugLicenceNumbers: ["GJ-20B-200", "GJ-21B-201"],
+      drugLicences: [
+        { formType: "20", number: "GJ-20-100", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        { formType: "21", number: "GJ-21-101", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        { formType: "20B", number: "GJ-20B-200", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        { formType: "21B", number: "GJ-21B-201", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      ],
       authorisedSignatory: "Jay Signatory",
       wholesaleAuthorisedSignatory: "Jay Wholesale",
       reviewReference: "REV-E2E-1",
@@ -285,7 +296,7 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
         phone: "9876543210",
         gstRegistration: "registered",
         gstin: "36AABCD4321E1Z7",
-        licence: { number: "TS-20B-4455", formType: "20B_21B", validUntil: "2099-12-31" },
+        licence: { number: "TS-20B-4455", formType: "20B_21B", validUntil: "2099-12-31", stateCode: "36" },
       },
     });
     expect(buyerCreateRes.statusCode, buyerCreateRes.body).toBe(201);
@@ -482,14 +493,25 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
       Math.round((nicPayload.ValDtls.AssVal + nicPayload.ValDtls.IgstVal + nicPayload.ValDtls.RndOffAmt) * 100),
     ).toBe(q.calculation.totals.payablePaise);
 
-    // Record manual IRN & verify PDFs
-    const fakeValidQr = "SIGNED-NIC-QR-PAYLOAD-E2E-1234567890-VALID";
-    const irn1 = crypto.createHash("sha256").update(`irn:${inv1.invoiceNumber}`).digest("hex");
+    // Record verified manual IRN & verify PDFs
+    setIrpQrVerificationPublicKeysForTesting([testE2eKeypair.publicKeyPem]);
+    const inv1Doc = await Invoice.findById(inv1.invoiceId).lean();
+    const signedInv1 = signTestNicIrnEvidence({
+      privateKeyPem: testE2eKeypair.privateKeyPem,
+      sellerGstin: String(inv1Doc!.supplierGstin || inv1Doc!.taxDocument?.issuer?.gstin),
+      buyerGstin: String(inv1Doc!.customerGstin || inv1Doc!.taxDocument?.recipient?.gstin),
+      docType: "INV",
+      docNo: inv1Doc!.invoiceNumber,
+      issuedAt: inv1Doc!.issuedAt!,
+      totalValuePaise: Number(inv1Doc!.calculation?.totals?.payablePaise ?? Math.round((inv1Doc!.totalAmount || 0) * 100)),
+      ackNo: "112233445566",
+      ackDt: "2026-11-29 10:30:00",
+    });
     const manualIrnRes = await app.inject({
       method: "POST",
       url: `/api/pharmacy/wholesale/invoices/${inv1.invoiceId}/e-invoice/manual`,
       headers: { ...operator.headers, "idempotency-key": `mirn_${uid()}` },
-      payload: { locationId, irn: irn1, ackNo: "112233445566", ackDt: "2026-11-29 10:30:00", signedQrCode: fakeValidQr },
+      payload: { locationId, ...signedInv1 },
     });
     expect(manualIrnRes.statusCode, manualIrnRes.body).toBe(200);
     expect(manualIrnRes.json().data.eInvoice.status).toBe("irn_generated");
@@ -644,12 +666,23 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
     expect(crnPayload.ItemList[0]).toMatchObject({ HsnCd: "3004", Qty: 5, FreeQty: 1, GstRt: 12 });
     expect(crnPayload.ItemList[1]).toMatchObject({ HsnCd: "2106", Qty: 2, GstRt: 18 });
 
-    const crnIrn = crypto.createHash("sha256").update(`crn:${retData.creditNoteNumber}`).digest("hex");
+    const crnDoc = await InvoiceCreditNote.findById(retData.creditNoteId).lean();
+    const signedCrn = signTestNicIrnEvidence({
+      privateKeyPem: testE2eKeypair.privateKeyPem,
+      sellerGstin: String(inv1Doc!.supplierGstin || inv1Doc!.taxDocument?.issuer?.gstin),
+      buyerGstin: String(inv1Doc!.customerGstin || inv1Doc!.taxDocument?.recipient?.gstin),
+      docType: "CRN",
+      docNo: crnDoc!.creditNoteNumber,
+      issuedAt: crnDoc!.issuedAt,
+      totalValuePaise: crnDoc!.payablePaise,
+      ackNo: "7788990011",
+      ackDt: "2026-11-29 11:00:00",
+    });
     const crnManualRes = await app.inject({
       method: "POST",
       url: `/api/pharmacy/returns/credit-notes/${retData.creditNoteId}/e-invoice/manual`,
       headers: { ...owner.headers, "idempotency-key": `cmirn_${uid()}` },
-      payload: { locationId, irn: crnIrn, ackNo: "7788990011", ackDt: "2026-11-29 11:00:00", signedQrCode: fakeValidQr },
+      payload: { locationId, ...signedCrn },
     });
     expect(crnManualRes.statusCode, crnManualRes.body).toBe(200);
 
@@ -682,12 +715,23 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
     });
     expect(inv3Issue.statusCode, inv3Issue.body).toBe(201);
     const inv3 = inv3Issue.json().data;
-    const irn3 = crypto.createHash("sha256").update(`irn:${inv3.invoiceNumber}`).digest("hex");
+    const inv3Doc = await Invoice.findById(inv3.invoiceId).lean();
+    const signedInv3 = signTestNicIrnEvidence({
+      privateKeyPem: testE2eKeypair.privateKeyPem,
+      sellerGstin: String(inv3Doc!.supplierGstin || inv3Doc!.taxDocument?.issuer?.gstin),
+      buyerGstin: String(inv3Doc!.customerGstin || inv3Doc!.taxDocument?.recipient?.gstin),
+      docType: "INV",
+      docNo: inv3Doc!.invoiceNumber,
+      issuedAt: inv3Doc!.issuedAt!,
+      totalValuePaise: Number(inv3Doc!.calculation?.totals?.payablePaise ?? Math.round((inv3Doc!.totalAmount || 0) * 100)),
+      ackNo: "9988776655",
+      ackDt: new Date(Date.now() - 60_000).toISOString(),
+    });
     await app.inject({
       method: "POST",
       url: `/api/pharmacy/wholesale/invoices/${inv3.invoiceId}/e-invoice/manual`,
       headers: { ...operator.headers, "idempotency-key": `mirn3_${uid()}` },
-      payload: { locationId, irn: irn3, ackNo: "9988776655", ackDt: "2026-11-29 11:15:00", signedQrCode: fakeValidQr },
+      payload: { locationId, ...signedInv3 },
     });
     const cancelIrn3 = await app.inject({
       method: "POST",
@@ -707,7 +751,7 @@ describe("Ekavyu wholesale pharmacy end-to-end operator journey audit", () => {
     expect(b2bComplete.statusCode, b2bComplete.body).toBe(200);
     const b2bPage = b2bComplete.json().data;
     expect(b2bPage.rows).toHaveLength(2); // inv1 + convInv; inv3 IRN-cancelled is excluded!
-    expect(b2bPage.rows.find((r: any) => r.id === inv1.invoiceId)?.ewayIrn).toContain(irn1);
+    expect(b2bPage.rows.find((r: any) => r.id === inv1.invoiceId)?.ewayIrn).toContain(signedInv1.irn);
 
     const gstr1Export = await app.inject({
       method: "POST",

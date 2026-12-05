@@ -29,7 +29,8 @@ import { transferInput, type TransferAction } from "../schemas/pharmacyTransfers
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
 import { validateCapturedLot } from "../utilities/pharmacyLot.ts";
-import { validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { resolveJurisdictionTaxMode, resolvePharmacyDocumentKind, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import { pinActivePharmacyLocation, pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
@@ -46,7 +47,7 @@ function productFacts(medicine: any) {
   if (!medicine.unitDefinition) throw fail("Transfer requires reviewed explicit product units");
   const unit = normalizeUnitDefinition(medicine.unitDefinition, medicine.unitDefinition.version);
   return { name: normalized(medicine.name), genericName: normalized(medicine.genericName), manufacturer: normalized(medicine.manufacturer), strength: normalized(medicine.strength),
-    category: medicine.category, scheduleType: medicine.scheduleType, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
+    category: medicine.category, scheduleType: medicine.scheduleType, requiresScheduleC: Boolean((medicine as any).requiresScheduleC), hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
     unit: normalizeUnitDefinition(unit, unit.version) };
 }
 function lotFacts(lot: any) {
@@ -102,29 +103,57 @@ async function inventory(medicine: any, organizationId: string, session: mongoos
   for (const lot of lots) validateCapturedLot(lot, medicine.unitDefinition, organizationId);
   if (lots.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n) !== BigInt(medicine.stockQuantity)) throw fail("Transfer aggregate and batch quantities do not reconcile");
 }
-async function policy(organizationId: string, sourceLocationId: string, destinationLocationId: string) {
+async function policy(
+  organizationId: string,
+  sourceLocationId: string,
+  destinationLocationId: string,
+  productMeta: { scheduleType: string; requiresScheduleC?: boolean } = { scheduleType: "general", requiresScheduleC: false },
+) {
   if (!await Organization.findOneAndUpdate({ _id: organizationId, isActive: true, countryCode: "IN", currency: "INR" }, { $inc: { __v: 1 } })) throw fail("New transfers require an active India/INR organization; existing custody facts remain recorded");
-  const profiles = [];
+  const rawProfiles: Array<{ locationId: string; profile: any; snap: any }> = [];
   for (const locationId of [sourceLocationId, destinationLocationId]) {
     const profile = await PharmacyTaxProfile.findOne({ organizationId, locationId });
     if (!profile) throw fail("Both branches require actual reviewed issuer/licence profiles");
     if (!profile.confirmedAt || !profile.confirmedBy || profile.revision < 1) throw fail("Both branch issuer profiles require confirmed review evidence");
     validatePharmacyProfile(profile, false);
-    profiles.push({ registration: profile.registration, gstin: profile.gstin || "", stateCode: profile.stateCode, legalName: normalized(profile.legalName), revision: profile.revision,
-      electronicReportingRequired: profile.electronicReportingRequired, complianceConfig: profile.complianceConfig,
-      drugLicenceNumbers: [...profile.drugLicenceNumbers], reviewReference: profile.reviewReference });
+    rawProfiles.push({
+      locationId,
+      profile,
+      snap: { registration: profile.registration, gstin: profile.gstin || "", stateCode: profile.stateCode, legalName: normalized(profile.legalName), revision: profile.revision,
+        electronicReportingRequired: profile.electronicReportingRequired, complianceConfig: profile.complianceConfig,
+        drugLicenceNumbers: [...profile.drugLicenceNumbers], reviewReference: profile.reviewReference },
+    });
   }
-  const [source, destination] = profiles;
+  const [srcEntry, dstEntry] = rawProfiles;
+  const source = srcEntry.snap;
+  const destination = dstEntry.snap;
   const isSameIssuer =
     source.registration === destination.registration &&
     source.stateCode === destination.stateCode &&
     source.gstin === destination.gstin &&
     source.legalName === destination.legalName;
+
+  const verifyBranchTransferLicences = async (transferDistinctGstin: boolean) => {
+    for (const entry of rawProfiles) {
+      const todayKey = locationDateKey(new Date(), await getLocationTimezone(entry.locationId));
+      validateSellerLicences(entry.profile, todayKey, {
+        channel: "transfer",
+        transferDistinctGstin,
+        scheduleType: productMeta.scheduleType,
+        requiresScheduleC: Boolean(productMeta.requiresScheduleC),
+        locationId: entry.locationId,
+        stateCode: entry.profile.stateCode,
+      });
+    }
+  };
+
   if (isSameIssuer) {
+    await verifyBranchTransferLicences(false);
     return { policy: "same-issuer-manual-transport-v1", transferTaxKind: "same_gstin_challan" as const, source, destination };
   }
   if (source.registration === "regular" && destination.registration === "regular" && source.gstin && destination.gstin && source.gstin !== destination.gstin) {
     if (source.gstin.slice(2, 12) !== destination.gstin.slice(2, 12)) throw fail("Internal branch transfers require GST registrations with the same PAN");
+    await verifyBranchTransferLicences(true);
     const transferTaxKind = source.stateCode !== destination.stateCode ? ("inter_branch_igst_invoice" as const) : ("inter_branch_same_state_invoice" as const);
     return { policy: "distinct-gstin-tax-invoice-v1", transferTaxKind, source, destination };
   }
@@ -160,12 +189,14 @@ async function issueTransferComplianceDocuments(params: {
   const gstRateNum = Number(source.gstRate ?? lot.gstRate ?? 0);
   const gstRateBps = Math.round(gstRateNum * 100);
   const hsnCode = String(source.hsnCode || lot.hsnCode || "3004");
-  const isInterstate = srcProfile.stateCode !== dstProfile.stateCode;
-  const taxMode = isInterstate ? "igst" : "sgst";
+  const jurisdiction = resolveJurisdictionTaxMode(srcProfile.stateCode, dstProfile.stateCode, srcProfile.registration);
+  const isInterstate = jurisdiction.isInterstate;
+  const taxMode = jurisdiction.taxMode;
   const classification = source.taxClassification;
-  if (!classification?.confirmedAt || !classification.confirmedBy || !classification.reviewReference || classification.hsnCode !== hsnCode || classification.gstRate !== gstRateNum || !["taxable", "exempt", "nil_rated"].includes(classification.treatment) || !/^[A-Z]{3}$/.test(classification.unitCode || "")) throw fail("Review product HSN, GST and unit classification before transfer dispatch");
+  if (!classification?.confirmedAt || !classification.confirmedBy || !classification.reviewReference || classification.hsnCode !== hsnCode || classification.gstRate !== gstRateNum || !["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(classification.treatment) || !/^[A-Z]{3}$/.test(classification.unitCode || "")) throw fail("Review product HSN, GST and unit classification before transfer dispatch");
   const lineTaxTreatment = classification.treatment;
   const lineUnitCode = classification.unitCode;
+  const transferDocKind = resolvePharmacyDocumentKind(srcProfile.registration, [lineTaxTreatment]);
   const calc = calculatePharmacyDocument({
     policy: PHARMACY_CALCULATION_POLICY,
     currency: "INR",
@@ -239,7 +270,7 @@ async function issueTransferComplianceDocuments(params: {
           licence: { number: dstProfile.drugLicenceNumbers?.[0] || "BRANCH", formType: "20_21" },
         },
         placeOfSupply: dstProfile.stateCode,
-        taxMode: isInterstate ? "igst" : "sgst",
+        taxMode,
         isInterstate,
         supplyBasis: "billing_state",
         totals: {
@@ -345,11 +376,11 @@ async function issueTransferComplianceDocuments(params: {
     ...invNum,
     taxDocument: {
       version: 4,
-      kind: "tax_invoice",
+      kind: transferDocKind,
       pricingPolicy: PHARMACY_CALCULATION_POLICY,
       supplyMode: "wholesale_b2b",
       signatureMode: "manual_on_print",
-      supplyType: isInterstate ? "inter_state" : "intra_state",
+      supplyType: jurisdiction.supplyType,
       supplyBasis: "billing_state",
       placeOfSupply: dstProfile.stateCode,
       issuedBy: actorId,
@@ -540,7 +571,13 @@ async function clearPreparedTransferDocument(transfer: any, organizationId: stri
   const Model = transfer.challanId ? PharmacyDeliveryChallan : Invoice;
   const doc: any = await (Model as any).findOne({ _id: transfer.challanId || transfer.interBranchInvoiceId, organizationId, locationId: transfer.sourceLocationId, transferId: transfer._id }).session(session);
   if (!doc || ["cancelled", "refunded", "returned"].includes(doc.status)) throw fail("Issued transfer document is unavailable or cancelled");
-  if (doc.eInvoice?.applicable && (doc.eInvoice.status !== "irn_generated" || !doc.eInvoice.irn)) throw fail("Record the mandatory IRN before dispatch");
+  if (doc.eInvoice?.applicable && (doc.eInvoice.status !== "irn_generated" || !doc.eInvoice.irn || doc.eInvoice.verificationStatus !== "verified")) {
+    throw fail(
+      doc.eInvoice.status === "reconciliation_required"
+        ? "Reconcile the uncertain e-Invoice IRP submission before dispatch"
+        : "Record a verified mandatory IRN before dispatch",
+    );
+  }
   if (doc.eWayBill?.applicable) {
     const ewb = doc.eWayBill;
     if (ewb.status !== "generated" || !ewb.ewbNo) throw fail("Record the mandatory E-Way Bill and Part B before dispatch");
@@ -647,7 +684,10 @@ export async function commandPharmacyTransfer(req: FastifyRequest, action: Trans
       if (!same(sourceProduct, destinationProduct)) throw fail("Explicit source/destination identity, formulation, schedule, tax and units must match; fuzzy substitution is not supported");
       if (["schedule_x", "narcotic"].includes(source.scheduleType)) throw fail("This category is not supported by the transfer workflow");
       await inventory(source, scope.organizationId, session); await inventory(destination, scope.organizationId, session);
-      const issuerSnapshot = await policy(scope.organizationId, scope.locationId, input.destinationLocationId!);
+      const issuerSnapshot = await policy(scope.organizationId, scope.locationId, input.destinationLocationId!, {
+        scheduleType: source.scheduleType,
+        requiresScheduleC: Boolean((source as any).requiresScheduleC),
+      });
       transfer = await createWithSession(PharmacyTransfer, { organizationId: scope.organizationId, sourceLocationId: scope.locationId, destinationLocationId: input.destinationLocationId,
         sourceMedicineId: source._id, destinationMedicineId: destination._id, sourceBatchId: lot._id, quantity: input.quantity, createdBy: scope.actorId,
         transferTaxKind: issuerSnapshot.transferTaxKind,
@@ -663,7 +703,7 @@ export async function commandPharmacyTransfer(req: FastifyRequest, action: Trans
         const facts = await checkedFacts(transfer, session, true);
         await requireRestrictedTransferReview(facts.source, scope.organizationId, sourceBranch, scope.actorId);
         await requireRestrictedTransferReview(facts.destination, scope.organizationId, destinationBranch, scope.actorId);
-        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before approval");
+        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch, { scheduleType: facts.source.scheduleType, requiresScheduleC: Boolean((facts.source as any).requiresScheduleC) }), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before approval");
         Object.assign(updates, { status: "approved", approvedBy: scope.actorId, approvedAt: new Date() }); await pinBusiness(transfer, session);
       } else if (action === "prepare_documents") {
         if (transfer.status !== "approved" || transfer.challanId || transfer.interBranchInvoiceId) throw fail("Prepare documents once for an approved transfer");
@@ -671,14 +711,14 @@ export async function commandPharmacyTransfer(req: FastifyRequest, action: Trans
         await bothBranches(req, transfer, scope.organizationId);
         await inventory(source, scope.organizationId, session);
         await requireRestrictedTransferReview(source, scope.organizationId, sourceBranch, scope.actorId);
-        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before document preparation");
+        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch, { scheduleType: source.scheduleType, requiresScheduleC: Boolean((source as any).requiresScheduleC) }), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before document preparation");
         Object.assign(updates, await issueTransferComplianceDocuments({ transfer, source, lot, organizationId: scope.organizationId, sourceBranch, destinationBranch, actorId: scope.actorId, requestKey, issuedAt: new Date(), session, prepareOnly: true }));
         if (!updates.challanId && !updates.interBranchInvoiceId) throw fail("This issuer does not support a transfer compliance document");
         await pinBusiness(transfer, session);
       } else if (action === "dispatch") {
         if (transfer.status !== "approved") throw fail(); const { source, lot } = await checkedFacts(transfer, session, true);
         await requireRestrictedTransferReview(source, scope.organizationId, sourceBranch, scope.actorId);
-        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before dispatch");
+        if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch, { scheduleType: source.scheduleType, requiresScheduleC: Boolean((source as any).requiresScheduleC) }), transfer.issuerSnapshot)) throw fail("Branch issuer review changed before dispatch");
         await inventory(source, scope.organizationId, session);
         if (transfer.challanId || transfer.interBranchInvoiceId) await clearPreparedTransferDocument(transfer, scope.organizationId, session);
         const changed = await MedicineBatch.updateOne({ _id: lot._id, quantity: lot.quantity, status: "active" }, { $inc: { quantity: -transfer.quantity }, $set: { status: lot.quantity === transfer.quantity ? "depleted" : "active" } }, { session });
@@ -715,7 +755,7 @@ export async function commandPharmacyTransfer(req: FastifyRequest, action: Trans
             assertSaleAllowed(source); assertSaleAllowed(destination); assertSaleAllowed(lot);
             await requireRestrictedTransferReview(destination, scope.organizationId, destinationBranch, scope.actorId);
             if (lot.expiryDate <= new Date()) throw fail("Expired in-transit stock must be received into quarantine, never saleable stock");
-            if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch), transfer.issuerSnapshot)) throw fail("Branch issuer review changed; use quarantine and obtain a reviewed disposition");
+            if (!same(await policy(scope.organizationId, sourceBranch, destinationBranch, { scheduleType: destination.scheduleType, requiresScheduleC: Boolean((destination as any).requiresScheduleC) }), transfer.issuerSnapshot)) throw fail("Branch issuer review changed; use quarantine and obtain a reviewed disposition");
           }
           await inventory(medicine, scope.organizationId, session);
           const after = medicine.stockQuantity + input.quantity!; if (!Number.isSafeInteger(after)) throw fail();

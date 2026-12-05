@@ -100,7 +100,7 @@ export function calculatePharmacyDocument(input: PharmacyCalculationInput) {
 export type PharmacyCalculation = ReturnType<typeof calculatePharmacyDocument>;
 
 /** Reverse captured components; never re-price a return using today's tax or catalogue. */
-export function allocateSourceCredit(lines: Array<{ lineId: string; quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number;
+export function allocateSourceCredit(lines: Array<{ lineId: string; quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise?: number; igstPaise?: number;
   lots: Array<{ batchId: string; quantity: number; unitPricePaise: number }> }>, payablePaise: number) {
   const allocate = (amount: number, rows: Array<{ id: string; weight: bigint }>) => {
     const total = rows.reduce((sum, row) => sum + row.weight, BigInt(0)), value = whole(amount, "captured credit basis");
@@ -110,26 +110,28 @@ export function allocateSourceCredit(lines: Array<{ lineId: string; quantity: nu
     for (const part of [...parts].sort((a, b) => a.remainder === b.remainder ? a.id.localeCompare(b.id, "en") : a.remainder > b.remainder ? -1 : 1)) { if (!remaining) break; part.amount++; remaining--; }
     return new Map(parts.map(part => [part.id, bounded(part.amount)]));
   };
-  const ids = new Set<string>(), result: Array<{ lineId: string; batchId: string; quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number; grossAmountPaise: number; payablePaise: number }> = [];
+  const ids = new Set<string>(), result: Array<{ lineId: string; batchId: string; quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise: number; igstPaise: number; grossAmountPaise: number; payablePaise: number }> = [];
   for (const line of lines) {
     whole(line.quantity, "captured quantity", 1);
     if (!line.lineId || ids.has(line.lineId) || !line.lots.length || new Set(line.lots.map(lot => lot.batchId)).size !== line.lots.length || line.lots.reduce((sum, lot) => sum + BigInt(lot.quantity), BigInt(0)) !== BigInt(line.quantity)) invalid("Captured return source quantities do not reconcile");
     ids.add(line.lineId);
     const weights = line.lots.map(lot => ({ id: lot.batchId, weight: whole(lot.quantity, "captured lot quantity", 1) * whole(lot.unitPricePaise, "captured selling price") }));
     const base = allocate(line.baseAmountPaise, weights), cgst = allocate(line.cgstPaise, weights), sgst = allocate(line.sgstPaise, weights);
-    for (const lot of line.lots) { const b = base.get(lot.batchId)!, c = cgst.get(lot.batchId)!, s = sgst.get(lot.batchId)!;
-      result.push({ lineId: line.lineId, batchId: lot.batchId, quantity: lot.quantity, baseAmountPaise: b, cgstPaise: c, sgstPaise: s, grossAmountPaise: b + c + s, payablePaise: 0 });
+    const utgst = allocate(line.utgstPaise ?? 0, weights), igst = allocate(line.igstPaise ?? 0, weights);
+    for (const lot of line.lots) { const b = base.get(lot.batchId)!, c = cgst.get(lot.batchId)!, s = sgst.get(lot.batchId)!, u = utgst.get(lot.batchId)!, i = igst.get(lot.batchId)!;
+      result.push({ lineId: line.lineId, batchId: lot.batchId, quantity: lot.quantity, baseAmountPaise: b, cgstPaise: c, sgstPaise: s, utgstPaise: u, igstPaise: i, grossAmountPaise: b + c + s + u + i, payablePaise: 0 });
     }
   }
   const anyGross = result.some(row => row.grossAmountPaise > 0);
   const payable = allocate(payablePaise, result.map(row => ({ id: `${row.lineId}:${row.batchId}`, weight: BigInt(anyGross ? row.grossAmountPaise : row.quantity) })));
   return result.map(row => ({ ...row, payablePaise: payable.get(`${row.lineId}:${row.batchId}`)! }));
 }
-export function cumulativeSourceCredit(source: { quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number; payablePaise: number }, before: number, quantity: number) {
+export function cumulativeSourceCredit(source: { quantity: number; baseAmountPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise?: number; igstPaise?: number; payablePaise: number }, before: number, quantity: number) {
   const maximum = whole(source.quantity, "sold quantity", 1), start = whole(before, "previous returned quantity"), count = whole(quantity, "returned quantity", 1);
   if (start + count > maximum) invalid("Return exceeds the remaining sold quantity");
   const delta = (amount: number) => { const basis = whole(amount, "captured credit component"); return bounded(basis * (start + count) / maximum - basis * start / maximum); };
-  const baseAmountPaise = delta(source.baseAmountPaise), cgstPaise = delta(source.cgstPaise), sgstPaise = delta(source.sgstPaise), payablePaise = delta(source.payablePaise);
-  const grossAmountPaise = baseAmountPaise + cgstPaise + sgstPaise;
-  return { baseAmountPaise, cgstPaise, sgstPaise, grossAmountPaise, payablePaise, roundOffPaise: payablePaise - grossAmountPaise };
+  const baseAmountPaise = delta(source.baseAmountPaise), cgstPaise = delta(source.cgstPaise), sgstPaise = delta(source.sgstPaise),
+    utgstPaise = delta(source.utgstPaise ?? 0), igstPaise = delta(source.igstPaise ?? 0), payablePaise = delta(source.payablePaise);
+  const grossAmountPaise = baseAmountPaise + cgstPaise + sgstPaise + utgstPaise + igstPaise;
+  return { baseAmountPaise, cgstPaise, sgstPaise, utgstPaise, igstPaise, grossAmountPaise, payablePaise, roundOffPaise: payablePaise - grossAmountPaise };
 }

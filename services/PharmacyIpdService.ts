@@ -4,12 +4,20 @@ import mongoose from "mongoose";
 import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { Invoice } from "../models/Invoice.ts";
+import { Organization } from "../models/Organization.ts";
 import { PharmacyIpdRequisition } from "../models/PharmacyIpdRequisition.ts";
 import { PharmacyCrashCart } from "../models/PharmacyCrashCart.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
+import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
+import { qualifyPharmacyProfessional } from "./PharmacyPharmacistAuthority.ts";
+import { prepareRestrictedSupply, recordRestrictedSupply } from "./PharmacyRestrictedSupply.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
@@ -100,7 +108,7 @@ export async function createIpdRequisition(req: FastifyRequest, reply: FastifyRe
 
 export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.params as { id: string };
-  const input = object(req.body, ["locationId", "organizationId", "organization_id"]);
+  const input = object(req.body, ["locationId", "doctorId", "vaultCustodyVerified", "organizationId", "organization_id"]);
   const scope = await purchaseScope(req, input.locationId);
   const reqId = identifier(id);
 
@@ -114,10 +122,54 @@ export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyRep
     if (!reqDoc) throw new CommandError(404, "IPD requisition not found");
     if (reqDoc.status !== "requested") throw new CommandError(409, "IPD requisition is already issued or closed");
 
+    const [issuer, org, timezone] = await Promise.all([
+      loadPharmacyIssuer(scope.organizationId, scope.locationId),
+      Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
+      getLocationTimezone(scope.locationId),
+    ]);
+    const todayKey = locationDateKey(new Date(), timezone);
+    const issuedAt = new Date();
+    const ipdDispenseId = new mongoose.Types.ObjectId();
+
     for (const line of reqDoc.lines) {
       const med = await Medicine.findOne({ _id: line.medicineId, locationId: scope.locationId, deletedAt: null }).session(session);
       if (!med || med.stockQuantity < line.requestedQty) {
         throw new CommandError(409, `Insufficient stock for ${line.medicineName}`);
+      }
+      validateSellerLicences(issuer, todayKey, {
+        channel: "hospital_ipd",
+        scheduleType: med.scheduleType,
+        requiresScheduleC: Boolean((med as any).requiresScheduleC),
+        workspaceProfile: org?.workspaceProfile,
+        locationId: scope.locationId,
+        stateCode: issuer.stateCode,
+      });
+      let restrictedPlan: Awaited<ReturnType<typeof prepareRestrictedSupply>> = null;
+      if (isControlledSchedule(med.scheduleType)) {
+        if (req.user?.role !== "root" && !await pharmacyRequestAllows(req, "dispense")) {
+          throw new CommandError(403, "Controlled medicine permission (PHARMACY_DISPENSE_RESTRICTED) is required for IPD controlled issue");
+        }
+        if (!input.doctorId) {
+          throw new CommandError(409, "Prescriber review (doctorId) is required for IPD controlled medicine issues");
+        }
+        restrictedPlan = await prepareRestrictedSupply(String(med._id), scope.locationId, line.requestedQty, {
+          organizationId: scope.organizationId,
+          patientId: reqDoc.patientId,
+          doctorId: identifier(input.doctorId),
+          dispenseId: ipdDispenseId,
+          dispensedBy: scope.actorId,
+          dispensedAt: issuedAt,
+          channel: "hospital_ipd",
+          hospitalIpd: true,
+          vaultCustodyVerified: input.vaultCustodyVerified === true,
+          prescriptionCopyRef: `IPD-${reqDoc.admissionRef}`,
+        });
+      } else if (med.scheduleType === "schedule_h" || med.scheduleType === "schedule_h1") {
+        await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, scope.actorId, "pharmacist");
+        if (!input.doctorId) {
+          throw new CommandError(409, "Prescriber review (doctorId) is required for IPD Schedule H / H1 ward issues");
+        }
+        await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, identifier(input.doctorId), "prescriber");
       }
       let remaining = line.requestedQty;
       const batches = await MedicineBatch.find({
@@ -131,6 +183,7 @@ export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyRep
         .session(session);
 
       const allocations: Array<{ batchId: mongoose.Types.ObjectId; beforeQuantity: number; afterQuantity: number; quantityDelta: number }> = [];
+      const recordLots: Array<{ batchId?: string; batchNumber: string; expiryDate?: Date; quantity: number }> = [];
       for (const batch of batches) {
         if (remaining <= 0) break;
         const take = Math.min(remaining, batch.quantity);
@@ -146,10 +199,14 @@ export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyRep
           afterQuantity: nextQty,
           quantityDelta: -take,
         });
+        recordLots.push({ batchId: String(batch._id), batchNumber: batch.batchNumber, expiryDate: batch.expiryDate, quantity: take });
         line.batchAllocations.push({ batchId: batch._id, quantity: take });
         remaining -= take;
       }
       if (remaining > 0) throw new CommandError(409, `Insufficient active batch stock for ${line.medicineName}`);
+      if (restrictedPlan) {
+        await recordRestrictedSupply(restrictedPlan, recordLots);
+      }
 
       const afterMedQty = med.stockQuantity - line.requestedQty;
       await Medicine.updateOne(
@@ -498,6 +555,12 @@ export async function replenishCrashCart(req: FastifyRequest, reply: FastifyRepl
     }).session(session);
     if (!cart) throw new CommandError(404, "Crash cart not found");
 
+    const [issuer, org, timezone] = await Promise.all([
+      loadPharmacyIssuer(scope.organizationId, scope.locationId),
+      Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
+      getLocationTimezone(scope.locationId),
+    ]);
+    const todayKey = locationDateKey(new Date(), timezone);
     for (const item of cart.items) {
       const needed = item.parLevelQty - item.currentQty;
       if (needed <= 0) continue;
@@ -505,6 +568,17 @@ export async function replenishCrashCart(req: FastifyRequest, reply: FastifyRepl
       if (!med || med.stockQuantity < needed) {
         throw new CommandError(409, `Insufficient pharmacy stock to replenish ${item.medicineName}`);
       }
+      if (isControlledSchedule(med.scheduleType)) {
+        throw new CommandError(409, "Controlled Schedule X / NDPS medicines cannot be replenished via automated crash-cart bulk stock");
+      }
+      validateSellerLicences(issuer, todayKey, {
+        channel: "hospital_ipd",
+        scheduleType: med.scheduleType,
+        requiresScheduleC: Boolean((med as any).requiresScheduleC),
+        workspaceProfile: org?.workspaceProfile,
+        locationId: scope.locationId,
+        stateCode: issuer.stateCode,
+      });
       let remaining = needed;
       const batches = await MedicineBatch.find({
         organizationId: scope.organizationId,

@@ -48,7 +48,7 @@ describe("Pharmacy outbound B2B / wholesale foundation", () => {
         email: "apex@example.test",
         gstRegistration: "registered",
         gstin: "24AABCU9603R1ZM",
-        licence: { number: "GJ-20B-112233", validUntil: "2099-12-31", formType: "20B_21B" },
+        licence: { number: "GJ-20B-112233", validUntil: "2099-12-31", formType: "20B_21B", stateCode: "24" },
         creditPolicy: { limitPaise: 500_000_00, termsDays: 30, blockOverdue: true },
       },
     });
@@ -114,7 +114,7 @@ describe("Pharmacy outbound B2B / wholesale foundation", () => {
         address: "Bandra West, Mumbai",
         stateCode: "27",
         gstRegistration: "unregistered",
-        licence: { number: "CLINIC-REG-2026-99", formType: "institutional" },
+        licence: { number: "CLINIC-REG-2026-99", formType: "institutional", validUntil: "2099-12-31", stateCode: "27" },
       },
     });
     expect(institutionRes.statusCode, institutionRes.body).toBe(201);
@@ -145,6 +145,10 @@ describe("Pharmacy outbound B2B / wholesale foundation", () => {
         stateCode: "24",
         gstin: "24AAACE1234F1Z5",
         drugLicenceNumbers: ["GJ-RET-20-1001"],
+        drugLicences: [
+          { formType: "20", number: "GJ-RET-20-1001", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+          { formType: "21", number: "GJ-RET-21-1002", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        ],
         authorisedSignatory: "Jay Prajapati",
         reviewReference: "REV-001",
         pricesIncludeTax: true,
@@ -178,6 +182,12 @@ describe("Pharmacy outbound B2B / wholesale foundation", () => {
         gstin: "24AAACE1234F1Z5",
         drugLicenceNumbers: ["GJ-RET-20-1001"],
         wholesaleDrugLicenceNumbers: ["GJ-WHL-20B-2001", "GJ-WHL-21B-2002"],
+        drugLicences: [
+          { formType: "20", number: "GJ-RET-20-1001", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+          { formType: "21", number: "GJ-RET-21-1002", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+          { formType: "20B", number: "GJ-WHL-20B-2001", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+          { formType: "21B", number: "GJ-WHL-21B-2002", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+        ],
         authorisedSignatory: "Jay Prajapati",
         reviewReference: "REV-002",
         pricesIncludeTax: true,
@@ -211,7 +221,7 @@ describe("Pharmacy outbound B2B / wholesale foundation", () => {
       stateCode: "27",
       gstRegistration: "registered",
       gstin: "27AAACP1234F1Z5",
-      licence: { number: "MH-20-9001", validUntil: "2099-12-31", formType: "20_21" },
+      licence: { number: "MH-20-9001", validUntil: "2099-12-31", formType: "20_21", stateCode: "27" },
       createdBy: f.user.id,
       updatedBy: f.user.id,
     });

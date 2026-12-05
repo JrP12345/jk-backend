@@ -17,6 +17,8 @@ import { SERVICE_PRIVATE_KEY } from "../utilities/keys.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { loadPharmacyIssuer, pricePharmacySupply, pharmacyDocumentSnapshot } from "./PharmacyDocumentService.ts";
+import { evaluateSellerLicences, validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { PHARMACY_CALCULATION_ENGINE_SHA256, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { offlineReservationSigningKey } from "./PharmacyOfflineDeviceService.ts";
@@ -64,6 +66,8 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
       const organization = branch?.timezone ? null : await Organization.findById(scope.organizationId).select("timezone").lean();
       if (!branch || (branch.timezone || organization?.timezone || "Asia/Kolkata") !== "Asia/Kolkata") throw new CommandError(409, "Owned India branch changed during preparation");
       const issuer = await loadPharmacyIssuer(scope.organizationId, locationId), validateLot = createCapturedLotValidator();
+      const todayKey = locationDateKey(now, await getLocationTimezone(locationId));
+      validateSellerLicences(issuer, todayKey, { channel: "offline", scheduleType: "general", locationId, stateCode: issuer.stateCode });
       const pages: Array<{ page: number; payload: string; sha256: string; recordIds: string[] }> = [], buffer: unknown[] = [];
       const flush = () => {
         if (!buffer.length) return;
@@ -79,7 +83,8 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
         scannedProducts += products.length;
         if (scannedProducts > MAX_PRODUCTS) throw new CommandError(409, "Branch exceeds the reviewed 10,000-product offline preparation bound");
         const reviewed = products.filter(product => !saleBlocked(product) && product.scheduleType === "general" && !["compounding", "radiopharmacy"].includes((product as any).specialtyProfile?.mode || "standard") && product.dispensingRevision >= 1 && product.dispensingReview?.scheduleType === "general" &&
-          product.dispensingReview.confirmedBy && product.dispensingReview.confirmedAt && product.dispensingReview.reviewReference);
+          product.dispensingReview.confirmedBy && product.dispensingReview.confirmedAt && product.dispensingReview.reviewReference &&
+          evaluateSellerLicences(issuer, todayKey, { channel: "offline", scheduleType: "general", requiresScheduleC: Boolean((product as any).requiresScheduleC), locationId, stateCode: issuer.stateCode }).eligible);
         const inventory = reviewed.length ? await MedicineBatch.find({ medicineId: { $in: reviewed.map(product => product._id) } }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(MAX_LOTS - scannedLots + 1) : [];
         scannedLots += inventory.length;
         if (scannedLots > MAX_LOTS) throw new CommandError(409, "Branch exceeds the reviewed 50,000-lot offline preparation bound");
@@ -95,7 +100,7 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
           if (!Number.isSafeInteger(product.stockQuantity) || product.stockQuantity < 0 || lots.reduce((total, lot) => total + BigInt(lot.quantity), 0n) !== BigInt(product.stockQuantity)) throw new CommandError(409, "Product and lot stock differ; reconcile before offline preparation");
           const eligible = lots.filter(lot => !saleBlocked(lot) && lot.status === "active" && lot.quantity > 0 && lot.expiryDate > now);
           if (!eligible.length) continue;
-          const priced = pricePharmacySupply(product, eligible.map(lot => ({ quantity: lot.quantity, unitPrice: lot.sellingPrice, hsnCode: lot.hsnCode || "", gstRate: lot.gstRate })), issuer);
+          const priced = pricePharmacySupply(product, eligible.map(lot => ({ quantity: lot.quantity, unitPrice: lot.sellingPrice, hsnCode: lot.hsnCode || "", gstRate: lot.gstRate })), issuer, todayKey);
           if (!Number.isSafeInteger(product.stockRevision) || product.stockRevision < 0 || !Number.isSafeInteger(product.taxRevision) || product.taxRevision < 1 ||
               eligible.some(lot => !Number.isSafeInteger(lot.mrpPaise) || lot.sellingPricePaise! > lot.mrpPaise!)) throw new CommandError(409, "Reviewed product revisions and lot MRP are required");
           productCount++;

@@ -11,6 +11,7 @@ import { purchaseScope, scopedParty, scopedPurchase, savePharmacyParty, savePhar
 import { object, identifier } from "../schemas/pharmacyPurchases.ts";
 import { successResponse, errorResponse, escapeRegex } from "../utilities/helpers.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
+import { UTGST_STATE_CODES } from "../utilities/pharmacyTax.ts";
 import { Location } from "../models/Location.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { B2B_CUSTOMER_TYPES, evaluateWholesaleEligibility, PHARMACY_CUSTOMER_TYPES } from "../utilities/pharmacyWholesaleEligibility.ts";
@@ -65,17 +66,34 @@ export async function readPharmacyParty(req: FastifyRequest, reply: FastifyReply
 export async function readPharmacyPartyWholesaleEligibility(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
   try {
-    const id = (req.params as { id: string }).id, locationId = (req.query as { locationId?: string }).locationId;
-    const { scope, party } = await scopedParty(req, id, locationId);
+    const id = (req.params as { id: string }).id;
+    const query = req.query as { locationId?: string; scheduleType?: string; requiresScheduleC?: string };
+    const { scope, party } = await scopedParty(req, id, query.locationId);
     const [sellerProfile, location] = await Promise.all([
       PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).lean(),
       Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
     ]);
     const todayKey = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
+    const eligibility = evaluateWholesaleEligibility({
+      sellerProfile,
+      capability: location?.pharmacyCapability,
+      party,
+      todayKey,
+      locationId: scope.locationId,
+      ...(query.scheduleType ? { scheduleType: query.scheduleType } : {}),
+      ...(query.requiresScheduleC !== undefined ? { requiresScheduleC: query.requiresScheduleC === "true" } : {}),
+    });
+    const placeOfSupplyMode =
+      sellerProfile?.stateCode && eligibility.buyerStateCode
+        ? sellerProfile.stateCode === eligibility.buyerStateCode
+          ? (UTGST_STATE_CODES.has(sellerProfile.stateCode) ? "intra_ut" : "intra_state")
+          : "inter_state"
+        : undefined;
     return reply.send(successResponse({
       partyId: String(party._id),
       customerType: party.customerType || "retail",
-      ...evaluateWholesaleEligibility({ sellerProfile, capability: location?.pharmacyCapability, party, todayKey }),
+      ...eligibility,
+      ...(placeOfSupplyMode ? { placeOfSupplyMode } : {}),
     }));
   } catch (error) { return failure(reply, error); }
 }

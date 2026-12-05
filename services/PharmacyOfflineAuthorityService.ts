@@ -19,6 +19,9 @@ import { PHARMACY_OFFLINE_DOCUMENT_SHA256 } from "../utilities/pharmacyOfflineDo
 import { reserveOfflinePharmacyNumbers, indiaFinancialYear } from "../utilities/invoiceNumber.ts";
 import { PharmacyInvoiceNumbering } from "../models/PharmacyInvoiceNumbering.ts";
 import { PharmacyOfflineClaimCancellation } from "../models/PharmacyOfflineClaimCancellation.ts";
+import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
+import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
 export interface AuthorityIntent {
   authorityId: string; deviceId: string; expectedDeviceRevision: number; drawerId: string; expectedDrawerRevision: number;
@@ -98,6 +101,9 @@ export async function acquireOfflineAuthority(req: FastifyRequest, locationId: s
       if (!actor) throw new CommandError(403, "Operator identity requires review");
       const branch = await pinActivePharmacyLocation(scope.locationId, session);
       if (String(branch.organizationId) !== scope.organizationId) throw new CommandError(404, "Branch not found");
+      const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+      const todayKey = locationDateKey(now, await getLocationTimezone(scope.locationId));
+      validateSellerLicences(issuer, todayKey, { channel: "offline", scheduleType: "general", locationId: scope.locationId, stateCode: issuer.stateCode });
       const drawer = await CashierShift.findOne({ _id: intent.drawerId, organizationId: scope.organizationId, locationId: scope.locationId, cashierId: scope.actorId,
         kind: "drawer", status: "active", currency: "INR", revision: intent.expectedDrawerRevision, pharmacyOfflineOwner: { $exists: false } });
       if (!drawer || drawer.revision >= 1000 || drawer.timezone !== "Asia/Kolkata") throw new CommandError(409, "Current INR drawer and India timezone are required; close or resolve other drawer activity first");

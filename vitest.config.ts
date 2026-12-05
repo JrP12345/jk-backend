@@ -9,6 +9,7 @@ const unitTests = [
   "tests/pharmacySupplierReadiness.test.ts",
   "tests/pharmacyGstr1Export.test.ts",
   "tests/pharmacyComplianceRules.test.ts",
+  "tests/pharmacyLicenceCompliance.test.ts",
 ];
 
 export default defineConfig({

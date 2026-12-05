@@ -11,6 +11,7 @@ import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
 import { Patient } from "../models/Patient.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
@@ -61,6 +62,31 @@ async function setupOrg() {
     role: roleName,
     email: user.email!,
     organization_id: organizationId,
+  });
+
+  await PharmacyTaxProfile.create({
+    organizationId,
+    locationId,
+    revision: 1,
+    registration: "regular",
+    legalName: "Phase 6 Hospital Pharmacy",
+    address: "Hospital Road",
+    city: "Ahmedabad",
+    pincode: "380015",
+    stateCode: "24",
+    gstin: "24AAACE1234F1Z5",
+    drugLicenceNumbers: ["GJ-20-600", "GJ-21-601"],
+    drugLicences: [
+      { formType: "20", number: "GJ-20-600", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+      { formType: "21", number: "GJ-21-601", validUntil: "2099-12-31", stateCode: "24", status: "active" },
+    ],
+    authorisedSignatory: "Phase 6 Pharmacist",
+    reviewReference: "REV-P6-1",
+    minimumHsnDigits: 4,
+    electronicReportingRequired: false,
+    pricesIncludeTax: true,
+    confirmedAt: new Date(),
+    confirmedBy: user._id,
   });
 
   const medicine = await Medicine.create({
