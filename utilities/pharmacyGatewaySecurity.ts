@@ -2,15 +2,21 @@ import dns from "node:dns/promises";
 import { isIP } from "node:net";
 import { CommandError } from "../services/CommandReceiptService.ts";
 
-export type ComplianceProviderType = "generic_gsp_rest" | "nic_irp_v1" | "cleartax_compatible";
+export type ComplianceProviderType =
+  | "generic_gsp_rest"
+  | "nic_irp_v1"
+  | "taxpro_gsp"
+  | "cleartax_compatible"
+  | "sandbox_co_in";
 export type ComplianceEnvironment = "sandbox" | "production";
 
-const OFFICIAL_PROVIDER_HOSTS: Record<ComplianceProviderType, Record<ComplianceEnvironment, readonly string[]>> = {
+export const OFFICIAL_PROVIDER_HOSTS: Record<ComplianceProviderType, Record<ComplianceEnvironment, readonly string[]>> = {
   nic_irp_v1: {
     sandbox: [
       "einv-apisandbox.nic.in",
       "einv-sandbox.nic.in",
-      "gstsandbox.charteredinfo.com",
+      "einvoice1-trial.nic.in",
+      "ewaybill2.nic.in",
     ],
     production: [
       "einvoice1.gst.gov.in",
@@ -19,9 +25,26 @@ const OFFICIAL_PROVIDER_HOSTS: Record<ComplianceProviderType, Record<ComplianceE
       "einvoice4.gst.gov.in",
       "einvoice5.gst.gov.in",
       "einvoice6.gst.gov.in",
+      "ewaybillgst.gov.in",
+      "ewaybillapi.nic.in",
+    ],
+  },
+  taxpro_gsp: {
+    sandbox: [
+      "gstsandbox.charteredinfo.com",
+    ],
+    production: [
       "einvapi.charteredinfo.com",
       "einvapimum1.charteredinfo.com",
       "einvapidel2.charteredinfo.com",
+    ],
+  },
+  sandbox_co_in: {
+    sandbox: [
+      "test-api.sandbox.co.in",
+    ],
+    production: [
+      "api.sandbox.co.in",
     ],
   },
   cleartax_compatible: {
@@ -40,6 +63,7 @@ const OFFICIAL_PROVIDER_HOSTS: Record<ComplianceProviderType, Record<ComplianceE
       "einv-sandbox.nic.in",
       "gstsandbox.charteredinfo.com",
       "api-sandbox.clear.in",
+      "test-api.sandbox.co.in",
       "sandbox.api.irisgst.com",
       "gsp-sandbox.mastersindia.co",
     ],
@@ -55,11 +79,18 @@ const OFFICIAL_PROVIDER_HOSTS: Record<ComplianceProviderType, Record<ComplianceE
       "einvapidel2.charteredinfo.com",
       "api.clear.in",
       "einvoicing.cleartax.in",
+      "api.sandbox.co.in",
       "api.irisgst.com",
       "api.mastersindia.co",
     ],
   },
 };
+
+export function getApprovedProviderHosts(providerType: ComplianceProviderType, environment: ComplianceEnvironment): string[] {
+  const officialForPair = OFFICIAL_PROVIDER_HOSTS[providerType]?.[environment] || [];
+  const extraHosts = providerType === "generic_gsp_rest" ? envConfiguredHosts(environment) : [];
+  return Array.from(new Set<string>([...officialForPair, ...extraHosts]));
+}
 
 const DISALLOWED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".arpa", ".home", ".lan", ".localdomain"];
 
@@ -232,6 +263,7 @@ export function scrubGatewaySecrets(raw: unknown, secretValues: Array<string | u
   }
   msg = msg
     .replace(/(bearer\s+)[a-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/("?(?:clientSecret|client_secret|password|eInvPwd|AuthToken|authToken|Sek|sek|X-Client-Secret|X-Password|X-Cleartax-Auth-Token)"?\s*[:=]\s*"?)[^",}\s]+/gi, "$1[REDACTED]");
+    .replace(/([?&](?:aspid|password|clientSecret|client_secret|eInvPwd|ewbpwd|AuthToken|authtoken)=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/("?(?:clientSecret|client_secret|password|eInvPwd|ewbpwd|asp-?secret|AuthToken|authToken|authtoken|Sek|sek|X-Client-Secret|X-Password|X-Cleartax-Auth-Token|x-api-secret|x-api-key|x-access-token|authorization)"?\s*[:=]\s*"?)[^",}\s]+/gi, "$1[REDACTED]");
   return msg.slice(0, 500);
 }

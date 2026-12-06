@@ -769,7 +769,7 @@ describe("Pharmacy Drug Licensing, Schedule C/H/H1/X/NDPS & File Custody Adversa
       method: "POST",
       url: "/api/pharmacy/ipd/crash-carts",
       headers: f.headers,
-      payload: { locationId: f.locationId, cartCode: "ICU-CART-1", wardOrOtName: "ICU-1", items: [{ medicineId: ndpsMed.med.id, parLevelQty: 5, currentQty: 1 }] },
+      payload: { locationId: f.locationId, cartCode: "ICU-CART-1", wardOrOtName: "ICU-1", items: [{ medicineId: ndpsMed.med.id, parLevelQty: 5, currentQty: 0 }] },
     });
     expect(cartRes.statusCode).toBe(201);
     expect((await app.inject({

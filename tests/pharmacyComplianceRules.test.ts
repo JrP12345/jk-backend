@@ -1,16 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import {
+  assertEwbCancelWindow,
+  assertEwbExtensionWindow,
   assertMandatoryRegistrationForCompliance,
   buildNicEinvoiceJson,
   buildNicEwbJson,
+  computeEstimatedEwbValidUntil,
   computeNicExpectedIrn,
+  defaultIntrastateEwbThresholdPaise,
   documentAgeCalendarDays,
   evaluateCompliancePolicy,
   ewayConsignmentValuePaise,
+  formatEwbTimestampIst,
+  mapComplianceErrorRemediation,
   normalizePinCode,
   normalizeTransporterId,
   normalizeVehicleNumber,
+  resolveNicAuthPublicKeyPem,
   setIrpQrVerificationPublicKeysForTesting,
   validateDispatchPartBCompleteness,
   validateGenuineEwbBundle,
@@ -19,6 +26,7 @@ import {
 } from "../utilities/pharmacyCompliance.ts";
 import {
   assertPublicEgressHost,
+  getApprovedProviderHosts,
   isPrivateOrReservedIp,
   scrubGatewaySecrets,
   setGatewayDnsResolverForTesting,
@@ -359,5 +367,165 @@ describe("Pharmacy B2B GST Compliance Rules & NIC Payloads", () => {
 
     expect(scrubGatewaySecrets("Error token=my-secret pwd=topsecret123", ["my-secret", "topsecret123"])).not.toContain("topsecret123");
     expect(scrubGatewaySecrets("Error token=my-secret pwd=topsecret123", ["my-secret", "topsecret123"])).not.toContain("my-secret");
+  });
+
+  it("keeps statutory Rule 138 applicability active when API integration is disabled and enforces extension/cancel windows", () => {
+    const manualFallback = evaluateCompliancePolicy({
+      sellerProfile: {
+        registration: "regular",
+        stateCode: "24",
+        complianceConfig: {
+          eWayBillEnabled: false,
+          eWayBillMode: "none",
+          enforceEwbBeforeDispatch: true,
+        },
+      },
+      documentKind: "tax_invoice",
+      invoiceType: "B2B",
+      buyerGstRegistration: "registered",
+      buyerGstin: "27AAACD1111F1Z5",
+      isInterstate: true,
+      lines: [{ gstRate: 12, taxTreatment: "taxable", grossAmountPaise: 6_000_000 }],
+    });
+    expect(manualFallback.eWayBillApplicable).toBe(true);
+    expect(manualFallback.eWayBillMode).toBe("manual_portal");
+    expect(manualFallback.eWayBillApiEnabled).toBe(false);
+    expect(manualFallback.enforceEwbBeforeDispatch).toBe(true);
+
+    // State-wise intra-state default threshold: Maharashtra (27) defaults to Rs 1,00,000 unless overridden
+    expect(defaultIntrastateEwbThresholdPaise("27")).toBe(10_000_000);
+    expect(defaultIntrastateEwbThresholdPaise("24")).toBe(5_000_000);
+    const mhIntra = evaluateCompliancePolicy({
+      sellerProfile: { registration: "regular", stateCode: "27", complianceConfig: { eWayBillEnabled: false, eWayBillMode: "none" } },
+      documentKind: "tax_invoice",
+      buyerGstRegistration: "registered",
+      buyerGstin: "27AAACD1111F1Z5",
+      isInterstate: false,
+      lines: [{ gstRate: 12, taxTreatment: "taxable", grossAmountPaise: 8_000_000 }],
+    });
+    expect(mhIntra.eWayBillThresholdPaise).toBe(10_000_000);
+    expect(mhIntra.eWayBillApplicable).toBe(false);
+
+    // Extension window (-8h to +8h around validUntil & 360-day cumulative cap)
+    const now = new Date();
+    expect(() =>
+      assertEwbExtensionWindow({
+        ewbDate: formatEwbTimestampIst(now.getTime() - 2 * 86400_000),
+        validUntil: formatEwbTimestampIst(now.getTime() + 12 * 3600_000),
+        now,
+      }),
+    ).toThrow(CommandError);
+    expect(() =>
+      assertEwbExtensionWindow({
+        ewbDate: formatEwbTimestampIst(now.getTime() - 2 * 86400_000),
+        validUntil: formatEwbTimestampIst(now.getTime() + 4 * 3600_000),
+        now,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertEwbExtensionWindow({
+        ewbDate: formatEwbTimestampIst(now.getTime() - 361 * 86400_000),
+        validUntil: formatEwbTimestampIst(now.getTime() + 2 * 3600_000),
+        now,
+      }),
+    ).toThrow(/360-day/);
+
+    // Cancellation window: >24h or post-dispatch blocked
+    expect(() =>
+      assertEwbCancelWindow({
+        ewbDate: formatEwbTimestampIst(now.getTime() - 25 * 3600_000),
+        dispatchStatus: "packed",
+        now,
+      }),
+    ).toThrow(/24 hours/);
+    expect(() =>
+      assertEwbCancelWindow({
+        ewbDate: formatEwbTimestampIst(now.getTime() - 1 * 3600_000),
+        dispatchStatus: "dispatched",
+        now,
+      }),
+    ).toThrow(/physical dispatch/);
+
+    // Estimated validity (1 day/200 km regular vs 1 day/20 km ODC)
+    const regValid = computeEstimatedEwbValidUntil({ generatedAt: "2026-12-06T09:00:00+05:30", distanceKm: 350, vehicleType: "regular" });
+    const odcValid = computeEstimatedEwbValidUntil({ generatedAt: "2026-12-06T09:00:00+05:30", distanceKm: 350, vehicleType: "over_dimensional" });
+    expect(regValid).not.toBe(odcValid);
+
+    // NIC EWB JSON supports Purchase Return ("3"), Others subSupplyDesc, and separate dispatchFrom (transactionType 4)
+    const retEwbJson = buildNicEwbJson({
+      userGstin: "24AAACE1234F1Z5",
+      docType: "CHL",
+      subSupplyType: "3",
+      docNo: "PR-RET00001",
+      docDate: now,
+      seller: {
+        gstin: "24AAACE1234F1Z5",
+        legalName: "Ekavyu Depot",
+        address: "Reg Office",
+        pincode: "380015",
+        stateCode: "24",
+        dispatchFrom: { address: "Godown 2", pincode: "395001", stateCode: "24" },
+      },
+      buyer: {
+        gstin: "27AAACD1111F1Z5",
+        legalName: "Supplier Co",
+        address: "Mumbai",
+        pincode: "400001",
+        stateCode: "27",
+        pos: "27",
+        shipTo: { gstin: "27AAACD1111F1Z5", legalName: "Supplier Returns", address: "Bhiwandi", pincode: "421302", stateCode: "27" },
+      },
+      totals: { totalValuePaise: 6_000_000, cgstPaise: 0, sgstPaise: 0, igstPaise: 720_000, totInvValuePaise: 6_720_000 },
+      dispatch: { transportMode: "road", distanceKm: 250, vehicleNo: "GJ01AB1234", vehicleType: "over_dimensional" },
+      items: [{ description: "Returned Batch", hsnCode: "3004", quantity: 10, unitCode: "BOX", taxablePaise: 6_000_000, cgstRate: 0, sgstRate: 0, igstRate: 12 }],
+    });
+    expect(retEwbJson.subSupplyType).toBe("3");
+    expect(retEwbJson.transactionType).toBe(4);
+    expect(retEwbJson.fromPincode).toBe(395001);
+    expect((retEwbJson as any).shipToGSTIN).toBeUndefined();
+    expect(retEwbJson.vehicleType).toBe("O");
+  });
+
+  it("separates NIC RSA public keys per environment, maps error remediations, and isolates provider host allowlists", () => {
+    const prevSandboxKey = process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM;
+    const prevProdKey = process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM;
+    try {
+      const sbxKp = createTestIrpKeypair();
+      const prodKp = createTestIrpKeypair();
+      process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM = sbxKp.publicKeyPem;
+      process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM = prodKp.publicKeyPem;
+
+      const sbxResolved = resolveNicAuthPublicKeyPem("sandbox");
+      const prodResolved = resolveNicAuthPublicKeyPem("production");
+      expect(sbxResolved.source).toBe("env_sandbox");
+      expect(prodResolved.source).toBe("env_production");
+      expect(sbxResolved.pem).not.toBe(prodResolved.pem);
+
+      expect(mapComplianceErrorRemediation("2150").requiresReconcile).toBe(true);
+      expect(mapComplianceErrorRemediation("1005").category).toBe("token");
+      expect(mapComplianceErrorRemediation("1001").category).toBe("auth");
+      expect(mapComplianceErrorRemediation("429").category).toBe("rate_limit");
+
+      expect(getApprovedProviderHosts("taxpro_gsp", "sandbox")).toContain("gstsandbox.charteredinfo.com");
+      expect(getApprovedProviderHosts("sandbox_co_in", "sandbox")).toContain("test-api.sandbox.co.in");
+      expect(validateApprovedGatewayUrl("https://gstsandbox.charteredinfo.com", "taxpro_gsp", "sandbox")).toBe("https://gstsandbox.charteredinfo.com");
+      expect(() => validateApprovedGatewayUrl("https://gstsandbox.charteredinfo.com", "taxpro_gsp", "production")).toThrow(CommandError);
+      expect(() => validateApprovedGatewayUrl("https://api.sandbox.co.in", "sandbox_co_in", "sandbox")).toThrow(CommandError);
+
+      const redacted = scrubGatewaySecrets(
+        'GET /auth?aspid=ASP123&ewbpwd=SuperSecret9 x-api-key="KEY999" x-api-secret="SEC888" x-access-token="TOK777"',
+        ["ASP123", "SuperSecret9", "KEY999", "SEC888", "TOK777"],
+      );
+      expect(redacted).not.toContain("ASP123");
+      expect(redacted).not.toContain("SuperSecret9");
+      expect(redacted).not.toContain("KEY999");
+      expect(redacted).not.toContain("SEC888");
+      expect(redacted).not.toContain("TOK777");
+    } finally {
+      if (prevSandboxKey === undefined) delete process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM;
+      else process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM = prevSandboxKey;
+      if (prevProdKey === undefined) delete process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM;
+      else process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM = prevProdKey;
+    }
   });
 });

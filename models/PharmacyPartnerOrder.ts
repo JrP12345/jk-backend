@@ -21,6 +21,12 @@ export interface IPharmacyPartnerOrder extends Document {
     hsnCode?: string;
   }>;
   convertedSaleId?: mongoose.Types.ObjectId;
+  convertedInvoiceId?: mongoose.Types.ObjectId;
+  rejectionReason?: string;
+  acceptedAt?: Date;
+  rejectedAt?: Date;
+  convertedAt?: Date;
+  updatedBy?: mongoose.Types.ObjectId;
   notes?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -57,7 +63,13 @@ const schema = new Schema<IPharmacyPartnerOrder>(
       required: true,
     },
     lines: { type: [lineSchema], required: true },
-    convertedSaleId: { type: Schema.Types.ObjectId, ref: "PharmacySale" },
+    convertedSaleId: { type: Schema.Types.ObjectId, ref: "Invoice" },
+    convertedInvoiceId: { type: Schema.Types.ObjectId, ref: "Invoice" },
+    rejectionReason: { type: String, trim: true, maxlength: 300 },
+    acceptedAt: { type: Date },
+    rejectedAt: { type: Date },
+    convertedAt: { type: Date },
+    updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
     notes: { type: String, trim: true, maxlength: 500 },
   },
   { timestamps: true },

@@ -10,6 +10,8 @@ import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { calendarDate, identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import { parseGs1Qr } from "../utilities/gs1QrParser.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { resolveEffectiveMedicineTax } from "../utilities/pharmacyTax.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
@@ -132,6 +134,10 @@ export async function receiveInwardChallan(req: FastifyRequest) {
         }).session(session);
         if (!supplier) throw new CommandError(404, "Supplier not found at this branch");
 
+        const timezone = await getLocationTimezone(scope.locationId);
+        const challanDateKey = /^\d{4}-\d{2}-\d{2}$/.test(challanDate || "")
+          ? challanDate
+          : locationDateKey(new Date(), timezone);
         const challanId = new mongoose.Types.ObjectId();
         const savedLines: any[] = [];
 
@@ -140,6 +146,24 @@ export async function receiveInwardChallan(req: FastifyRequest) {
           const medicine = await Medicine.findOne({ _id: pl.medicineId, locationId: scope.locationId, deletedAt: null }).session(session);
           if (!medicine?.unitDefinition) {
             throw new CommandError(409, "Product unit definition is required before receiving inward challan stock");
+          }
+          if (pl.gs1Scan?.gtin && Array.isArray(medicine.barcodes) && medicine.barcodes.length > 0) {
+            const gtinMatched = medicine.barcodes.some((code: string) => {
+              const trimmed = code.trim();
+              return trimmed === pl.gs1Scan!.gtin || (/^\d{12,13}$/.test(trimmed) && `0${trimmed}`.padStart(14, "0") === pl.gs1Scan!.gtin);
+            });
+            if (!gtinMatched) {
+              throw new CommandError(409, `Scanned GS1 GTIN (${pl.gs1Scan.gtin}) does not match any barcode assigned to ${medicine.name}`);
+            }
+          }
+          let lineHsn = medicine.taxClassification?.hsnCode || medicine.hsnCode || "3004";
+          let lineGstRate = medicine.taxClassification?.gstRate ?? medicine.gstRate ?? 0;
+          try {
+            const resolved = resolveEffectiveMedicineTax(medicine, challanDateKey);
+            lineHsn = resolved.hsnCode;
+            lineGstRate = resolved.gstRate;
+          } catch {
+            // Unreviewed products retain fallback rate while requiring review before outward billing.
           }
           const receiptLineId = `ic_${challanId}_${i}_${crypto.randomUUID().slice(0, 8)}`;
           const received = await receivePharmacyStockInTransaction(
@@ -162,7 +186,7 @@ export async function receiveInwardChallan(req: FastifyRequest) {
             },
             session,
           );
-          await MedicineBatch.updateOne({ _id: received.batchId }, { $set: { inwardChallanId: challanId } }, { session });
+          await MedicineBatch.updateOne({ _id: received.batchId }, { $set: { inwardChallanId: challanId, hsnCode: lineHsn, gstRate: lineGstRate } }, { session });
 
           savedLines.push({
             lineId: pl.lineId,
@@ -180,8 +204,8 @@ export async function receiveInwardChallan(req: FastifyRequest) {
             costTotalPaise: pl.costTotalPaise,
             sellingPricePaise: pl.sellingPricePaise,
             ...(pl.mrpPaise !== undefined ? { mrpPaise: pl.mrpPaise } : {}),
-            hsnCode: medicine.taxClassification?.hsnCode || medicine.hsnCode || "3004",
-            gstRate: medicine.taxClassification?.gstRate ?? medicine.gstRate ?? 0,
+            hsnCode: lineHsn,
+            gstRate: lineGstRate,
           });
         }
 

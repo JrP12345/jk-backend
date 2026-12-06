@@ -1,7 +1,21 @@
 import mongoose, { Schema } from "mongoose";
 
+const lanOperatorSchema = new Schema({
+  id: { type: String, required: true },
+  counterId: { type: String, required: true },
+  actorId: { type: Schema.Types.ObjectId, required: true },
+  actorAuthVersion: { type: Number, required: true },
+  shiftId: { type: Schema.Types.ObjectId, required: true },
+  drawerCode: { type: String, required: true },
+  validFrom: { type: Date, required: true },
+  validUntil: { type: Date, required: true },
+  permitDigest: { type: String, required: true },
+  publicKey: { type: Schema.Types.Mixed, required: true },
+}, { _id: false });
+
 const schema = new Schema({
   authorityId: { type: String, required: true, unique: true },
+  mode: { type: String, enum: ["single", "lan_coordinator"], default: "single" },
   organizationId: { type: Schema.Types.ObjectId, required: true }, locationId: { type: Schema.Types.ObjectId, required: true, index: true },
   deviceId: { type: String, required: true }, enrollmentId: { type: String, required: true }, actorId: { type: Schema.Types.ObjectId, required: true },
   actorAuthVersion: { type: Number, required: true }, drawerId: { type: Schema.Types.ObjectId, required: true },
@@ -13,6 +27,7 @@ const schema = new Schema({
   inventoryMode: { type: String, required: true, enum: ["tracked", "billing_only"] },
   payload: { type: String, required: true }, signature: { type: String, required: true },
   signingKeyId: { type: String, required: true }, signingPublicKey: { type: Schema.Types.Mixed, required: true },
+  lanOperators: { type: [lanOperatorSchema], default: undefined },
   closedAt: Date, closeRequestHash: String, closeEvidenceHash: String, closeSequence: Number,
   checkoutActivatedAt: Date,
 }, { timestamps: true });

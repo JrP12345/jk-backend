@@ -5,19 +5,43 @@ import { getSupplierRates } from "../controllers/pharmacySupplierRates.ts";
 import { getExpiryReturnPreparation } from "../controllers/pharmacyExpiryReturns.ts";
 import { requirePharmacyStaff, requirePharmacyAction, requireAnyPharmacyAction } from "../middleware/pharmacyGuard.ts";
 import { requireModule } from "../middleware/moduleGuard.ts";
-import { listPharmacyParties, listPharmacyPurchases, listPharmacyPurchaseProducts, readPharmacyParty, readPharmacyPartyWholesaleEligibility, readPharmacyPurchase, writePharmacyParty, writePharmacyPurchase, postPurchase, receivePurchase, recoverPurchase, listPurchaseReceipts } from "../controllers/pharmacyPurchases.ts";
-import { readSupplierReturnSource, previewSupplierReturn, postSupplierReturn, postUnlinkedSupplierReturn, recoverSupplierReturn } from "../controllers/pharmacyPurchaseReturns.ts";
+import { listPharmacyParties, listPharmacyPurchases, listPharmacyPurchaseProducts, readPharmacyParty, readPharmacyPartyWholesaleEligibility, readPharmacyPurchase, writePharmacyParty, writePharmacyPurchase, postPurchase, receivePurchase, recoverPurchase, listPurchaseReceipts, getSupplierContracts, putSupplierContract, postPurchaseVarianceDecision } from "../controllers/pharmacyPurchases.ts";
+import {
+  readSupplierReturnSource,
+  previewSupplierReturn,
+  postSupplierReturn,
+  postUnlinkedSupplierReturn,
+  recoverSupplierReturn,
+  getSupplierReturnCompliance,
+  putSupplierReturnDispatch,
+  getSupplierReturnEwbJson,
+  postSupplierReturnEwbGenerate,
+  postSupplierReturnEwbReconcile,
+  postSupplierReturnEwbManual,
+  postSupplierReturnEwbPartB,
+  postSupplierReturnEwbExtend,
+  postSupplierReturnEwbCancel,
+} from "../controllers/pharmacyPurchaseReturns.ts";
 import { purchaseCsvInspection, purchaseCsvPreview, purchaseCsvRemember } from "../controllers/pharmacyPurchaseCsv.ts";
 import { listPharmacyShortbook, savePharmacyShortbook } from "../controllers/pharmacyShortbook.ts";
 import { purchaseOrderController } from "../controllers/pharmacyPurchaseOrders.ts";
 import { supplierCollaborationController as supplierController } from "../controllers/pharmacySupplierCollaboration.ts";
 import { getInwardChallans, postInwardChallan, postReconcileInwardChallan } from "../controllers/pharmacyInwardChallans.ts";
-import { getPharmacyItc, postGstr2bMatch, postSampleItcReversal } from "../controllers/pharmacyItc.ts";
+import {
+  getPharmacyItc,
+  postGstr2bMatch,
+  postSampleItcReversal,
+  getRule37Monitor,
+  postItcAdjustment,
+} from "../controllers/pharmacyItc.ts";
 import { listPartnerOrders, managePartnerLink, pushOrderToPartner } from "../services/PharmacyCrossOrgService.ts";
 export default async function pharmacyPurchaseRoutes(app: FastifyInstance) {
   const view = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("viewPurchases")] };
   const manage = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("managePurchases")] };
   app.get("/api/pharmacy/supplier-rates", { preHandler: [...view.preHandler, requirePharmacyAction("viewCost")] }, getSupplierRates);
+  app.get("/api/pharmacy/supplier-contracts", { preHandler: [...view.preHandler, requirePharmacyAction("viewCost")] }, getSupplierContracts);
+  app.put("/api/pharmacy/supplier-contracts", manage, putSupplierContract);
+  app.post("/api/pharmacy/purchases/:id/variance-decision", { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("approvePurchaseVariance")] }, postPurchaseVarianceDecision);
   app.post("/api/pharmacy/invoice-extractions", { ...manage, bodyLimit: 6 * 1024 * 1024, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, invoiceExtractionController(true));
   app.get("/api/pharmacy/invoice-extractions/:key", manage, invoiceExtractionController());
   app.get("/api/pharmacy/purchase-orders/:id/collaboration", view, supplierController("supplierCollaboration"));
@@ -66,10 +90,21 @@ export default async function pharmacyPurchaseRoutes(app: FastifyInstance) {
   app.post("/api/pharmacy/purchases/:id/returns", returns, postSupplierReturn);
   app.post("/api/pharmacy/purchases/unlinked-returns", returns, postUnlinkedSupplierReturn);
   app.get("/api/pharmacy/purchase-return-operations/:key", view, recoverSupplierReturn);
+  app.get("/api/pharmacy/purchase-returns/:id/compliance", view, getSupplierReturnCompliance);
+  app.put("/api/pharmacy/purchase-returns/:id/dispatch", returns, putSupplierReturnDispatch);
+  app.get("/api/pharmacy/purchase-returns/:id/e-way-bill/json", view, getSupplierReturnEwbJson);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/generate", returns, postSupplierReturnEwbGenerate);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/reconcile", returns, postSupplierReturnEwbReconcile);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/manual", returns, postSupplierReturnEwbManual);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/part-b", returns, postSupplierReturnEwbPartB);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/extend", returns, postSupplierReturnEwbExtend);
+  app.post("/api/pharmacy/purchase-returns/:id/e-way-bill/cancel", returns, postSupplierReturnEwbCancel);
   app.get("/api/pharmacy/inward-challans", view, getInwardChallans);
   app.post("/api/pharmacy/inward-challans", { preHandler: [...manage.preHandler, requirePharmacyAction("receiveStock")] }, postInwardChallan);
   app.post("/api/pharmacy/inward-challans/:id/reconcile", manage, postReconcileInwardChallan);
   app.get("/api/pharmacy/itc", view, getPharmacyItc);
+  app.get("/api/pharmacy/itc/rule37-monitor", view, getRule37Monitor);
+  app.post("/api/pharmacy/itc/adjustment", manage, postItcAdjustment);
   app.post("/api/pharmacy/itc/sample-reversal", manage, postSampleItcReversal);
   app.post("/api/pharmacy/itc/gstr2b-match", manage, postGstr2bMatch);
   app.post("/api/pharmacy/partner-links", manageParties, managePartnerLink);

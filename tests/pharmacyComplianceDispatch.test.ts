@@ -22,7 +22,7 @@ import {
   type IrpGspAdapter,
 } from "../services/providers/IrpGspProvider.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
-import { setIrpQrVerificationPublicKeysForTesting } from "../utilities/pharmacyCompliance.ts";
+import { formatEwbTimestampIst, setIrpQrVerificationPublicKeysForTesting } from "../utilities/pharmacyCompliance.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { createTestIrpKeypair, signTestNicIrnEvidence } from "./helpers/eInvoiceTestSigner.ts";
 
@@ -368,12 +368,14 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
     expect(dispBlockedEwb.statusCode).toBe(409);
     expect(dispBlockedEwb.json().message).toMatch(/E-Way Bill/);
 
+    const freshNowIst = formatEwbTimestampIst(Date.now());
+    const futureValidIst = formatEwbTimestampIst(Date.now() + 2 * 86400_000);
     // Record Portal EWB without Part-B vehicle -> enters part_b_pending; dispatch blocked until Part-B vehicle added
     const manEwb = await app.inject({
       method: "POST",
       url: `/api/pharmacy/wholesale/invoices/${inv.invoiceId}/e-way-bill/manual`,
       headers: fx.owner.headers,
-      payload: { locationId: fx.locationId, ewbNo: "141009988776", ewbDate: "29/11/2026 10:15:00", validUntil: "30/11/2026 23:59:00" },
+      payload: { locationId: fx.locationId, ewbNo: "141009988776", ewbDate: freshNowIst, validUntil: futureValidIst },
     });
     expect(manEwb.statusCode).toBe(200);
     expect(manEwb.json().data.eWayBill.status).toBe("part_b_pending");
@@ -485,11 +487,13 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
         }
         generatedEvidence = signFromNicPayload(payload);
         irnGeneratedHex = generatedEvidence.irn;
+        const nowIst = formatEwbTimestampIst(Date.now());
+        const futureIst = formatEwbTimestampIst(Date.now() + 2 * 86400_000);
         return {
           ...generatedEvidence,
           ewbNo: "181001234567",
-          ewbDate: "29/11/2026 10:30:00",
-          validUntil: "01/12/2026 23:59:00",
+          ewbDate: nowIst,
+          validUntil: futureIst,
         };
       },
       async getIrnByDoc() {
@@ -497,8 +501,8 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
         return {
           ...generatedEvidence,
           ewbNo: "181001234567",
-          ewbDate: "29/11/2026 10:30:00",
-          validUntil: "01/12/2026 23:59:00",
+          ewbDate: formatEwbTimestampIst(Date.now()),
+          validUntil: formatEwbTimestampIst(Date.now() + 2 * 86400_000),
         };
       },
       async cancelIrn() {
@@ -506,10 +510,18 @@ describe("Pharmacy B2B Compliance, IRP/GSP Retries, Dispatch & Rule 55 Delivery 
         return { irn: irnGeneratedHex, cancelDate: new Date().toISOString() };
       },
       async generateEwayBill() {
-        return { ewbNo: "181001234567", ewbDate: "29/11/2026 10:30:00", validUntil: "01/12/2026 23:59:00" };
+        return {
+          ewbNo: "181001234567",
+          ewbDate: formatEwbTimestampIst(Date.now()),
+          validUntil: formatEwbTimestampIst(Date.now() + 2 * 86400_000),
+        };
       },
       async updateEwbPartB() {
-        return { ewbNo: "181001234567", validUntil: "02/12/2026 23:59:00", updatedDate: new Date().toISOString() };
+        return {
+          ewbNo: "181001234567",
+          validUntil: formatEwbTimestampIst(Date.now() + 3 * 86400_000),
+          updatedDate: new Date().toISOString(),
+        };
       },
       async cancelEwayBill() {
         return { ewbNo: "181001234567", cancelDate: new Date().toISOString() };

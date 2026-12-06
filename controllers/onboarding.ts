@@ -1,4 +1,5 @@
 import { provisionOrganization, type OrganizationProvisionInput } from "../services/OrganizationProvisioningService.ts";
+import { provisionFromSetupRequest } from "../services/SetupRequestProvisioningService.ts";
 import { provisionAssistedPharmacy } from "../services/PharmacyTrialService.ts";
 import { safeError } from "../utilities/safeError.ts";
 import { SearchEngine } from '../platform/search/SearchEngine.ts';
@@ -27,7 +28,6 @@ import { Invoice } from "../models/Invoice.ts";
 import { Department } from "../models/Department.ts";
 import { RefreshToken } from "../models/RefreshToken.ts";
 import { PendingTwoFactorSetup } from "../models/PendingTwoFactorSetup.ts";
-import { OnboardingDraft } from "../models/OnboardingDraft.ts";
 import { Subscription } from "../models/Subscription.ts";
 import { SubscriptionPayment } from "../models/SubscriptionPayment.ts";
 import { SaaSPlan } from "../models/SaaSPlan.ts";
@@ -49,9 +49,10 @@ import { assertOtherActiveAdministrator } from '../services/OrganizationGovernan
 import { CommandError } from '../services/CommandReceiptService.ts';
 import { pinAssignableRole } from '../services/RoleAssignmentService.ts';
 import { requireDoctorCapacity } from '../services/OrganizationCapacityService.ts';
-import { checkLocationAccess, resolveAuthorizedOrganizationScope, resolveTargetOrganizationId, isRootRequest } from "../utilities/tenant.ts";
+import { checkLocationAccess, resolveAuthorizedOrganizationScope } from "../utilities/tenant.ts";
 import { eventBus } from "../events/eventBus.ts";
 import { EVENT_TYPES } from "../events/types.ts";
+import { escapeHtml } from "../utilities/manualNotificationContent.ts";
 import { encryptField, decryptField } from "../utilities/cryptoEnvelope.ts";
 import { seedModulesForOrg } from "./moduleRegistry.ts";
 import { subscriptionService } from "../services/billing/SubscriptionService.ts";
@@ -138,22 +139,29 @@ export async function createOrganization(req: FastifyRequest, reply: FastifyRepl
       return reply.code(400).send(errorResponse("A valid IANA timezone is required"));
     }
 
-    const existingOrg = await Organization.findOne({
-      name: new RegExp('^' + SearchEngine.escapeRegex(org_name.trim()) + '$', 'i'),
-      city: new RegExp('^' + SearchEngine.escapeRegex(city.trim()) + '$', 'i'),
-    });
-    if (existingOrg) {
-      return reply.code(409).send(errorResponse(`An organization named "${org_name.trim()}" already exists in ${city.trim()}`));
+    const input = req.body as OrganizationProvisionInput & { pharmacyPlanId?: string; pharmacyPlanFingerprint?: string; setupRequestId?: string };
+    const actorId = String(req.user!.id);
+    if (input.flatPlanId && (input.plan || facilityType === "pharmacy")) {
+      return reply.code(400).send(errorResponse("Choose one subscription plan for this organization"));
     }
-
-    await validateBrandingReferences(req, { logo_url, image_url });
-    if (!admin_password || admin_password.length < 8) return reply.code(400).send(errorResponse("Administrator password must contain at least 8 characters"));
-    const passwordStrength = validatePasswordStrength(admin_password);
-    if (!passwordStrength.valid) return reply.code(400).send(errorResponse(passwordStrength.reason || "Password does not meet complexity requirements"));
-    const pharmacyTerms = req.body as { pharmacyPlanId?: string; pharmacyPlanFingerprint?: string };
-    const created = facilityType === "pharmacy"
-      ? await provisionAssistedPharmacy(req.body as OrganizationProvisionInput, pharmacyTerms.pharmacyPlanId || "", pharmacyTerms.pharmacyPlanFingerprint || "", String(req.user!.id))
-      : await provisionOrganization(req.body as OrganizationProvisionInput);
+    if (input.setupRequestId && facilityType === "pharmacy") {
+      return reply.code(400).send(errorResponse("Use the reviewed pharmacy trial flow for standalone pharmacy setup"));
+    }
+    const provision = async () => {
+      const existingOrg = await Organization.findOne({
+        name: new RegExp("^" + SearchEngine.escapeRegex(org_name.trim()) + "$", "i"),
+        city: new RegExp("^" + SearchEngine.escapeRegex(city.trim()) + "$", "i"),
+      });
+      if (existingOrg) throw new WorkspaceError(409, `An organization named "${org_name.trim()}" already exists in ${city.trim()}`);
+      await validateBrandingReferences(req, { logo_url, image_url });
+      if (!admin_password || admin_password.length < 8) throw new WorkspaceError(400, "Administrator password must contain at least 8 characters");
+      const passwordStrength = validatePasswordStrength(admin_password);
+      if (!passwordStrength.valid) throw new WorkspaceError(400, passwordStrength.reason || "Password does not meet complexity requirements");
+      return facilityType === "pharmacy"
+        ? provisionAssistedPharmacy(input, input.pharmacyPlanId || "", input.pharmacyPlanFingerprint || "", actorId)
+        : provisionOrganization(input);
+    };
+    const created = input.setupRequestId ? await provisionFromSetupRequest(input.setupRequestId, actorId, provision) : await provision();
     return reply.code(201).send(successResponse(created, "Organization created and admin registered"));
   } catch (err: any) {
     console.error("createOrganization error:", safeError(err));
@@ -191,15 +199,24 @@ export async function getAllOrganizations(req: FastifyRequest, reply: FastifyRep
           hasCapturedPayment: { $max: { $cond: [{ $eq: ["$status", "captured"] }, 1, 0] } },
         } },
       ]),
-      OrgMember.find({ organizationId: { $in: orgIds }, role: "admin" }).populate("userId", "name email twoFactorEnabled isActive").lean(),
+      OrgMember.find({ organizationId: { $in: orgIds }, role: "admin" }).sort({ createdAt: 1, _id: 1 })
+        .populate("userId", "name email twoFactorEnabled isActive").lean(),
     ]);
     const subscriptionsByOrg = new Map(subscriptions.map((sub) => [sub.organizationId.toString(), sub]));
     const paidOrgs = new Set(payments.filter((payment) => payment.hasCapturedPayment).map((payment) => payment._id.toString()));
     const latestPaymentByOrg = new Map<string, string>(payments.map((payment) => [payment._id.toString(), payment.latestStatus]));
-    const adminsByOrg = new Map(admins.map((member: any) => [member.organizationId.toString(), {
-      name: member.userId?.name || "Admin", email: member.userId?.email || null,
-      twoFactorEnabled: member.userId?.twoFactorEnabled === true, isActive: Boolean(member.userId && member.userId.isActive !== false),
-    }]));
+    const adminsByOrg = new Map<string, { id?: string; name: string; email: string | null; twoFactorEnabled: boolean; isActive: boolean }>();
+    for (const member of admins) {
+      const admin = member.userId as unknown as { _id: unknown; name?: string; email?: string; twoFactorEnabled?: boolean; isActive?: boolean } | null;
+      if (!admin) continue;
+      const key = String(member.organizationId);
+      const isActive = admin.isActive !== false;
+      const previous = adminsByOrg.get(key);
+      if (!previous || !previous.isActive && isActive) adminsByOrg.set(key, {
+        ...(userRole === "root" ? { id: String(admin._id) } : {}),
+        name: admin.name || "Admin", email: admin.email || null, twoFactorEnabled: admin.twoFactorEnabled === true, isActive,
+      });
+    }
     const formattedOrgs = orgs.map((o: any) => ({
       ...o,
       id: o._id ? o._id.toString() : o.id,
@@ -301,7 +318,13 @@ export async function updateOrganizationById(req: FastifyRequest, reply: Fastify
     const updatedOrg = await withTransaction(async (session) => {
       await attachBranding({ ...previousOrg, ...updateData }, session);
       const updated = await Organization.findByIdAndUpdate(id, updateData, { returnDocument: "after", runValidators: true, ...(session ? { session } : {}) }).lean();
-      if (updated) await retireUnusedBranding(previousOrg, updated, session);
+      if (!updated) return null;
+      await retireUnusedBranding(previousOrg, updated, session);
+      if (status !== undefined && (previousOrg.status !== status || previousOrg.isActive !== updated.isActive)) {
+        await createWithSession(AuditLog, { userId: req.user!.id, organizationId: id, category: "ADMIN",
+          action: status === "active" ? "ORGANIZATION_REACTIVATED" : "ORGANIZATION_SUSPENDED",
+          targetId: updated._id, targetModel: "Organization", details: { clinicalRecordsPreserved: true } }, session);
+      }
       return updated;
     });
     if (!updatedOrg) {
@@ -312,16 +335,6 @@ export async function updateOrganizationById(req: FastifyRequest, reply: Fastify
       const { revokeOrganizationSessions } = await import("../utilities/sessionResolver.ts");
       await revokeOrganizationSessions(id, "organization_suspended");
     }
-    // Synchronize primary location details if city, address, phone, or email changed
-    const locationUpdates: any = {};
-    if (city) locationUpdates.city = city;
-    if (address !== undefined) locationUpdates.address = address;
-    if (phone !== undefined) locationUpdates.phone = phone;
-    if (email !== undefined) locationUpdates.email = email;
-    if (Object.keys(locationUpdates).length > 0) {
-      await Location.findOneAndUpdate({ organizationId: id }, locationUpdates);
-    }
-
     return reply.send(successResponse({ ...updatedOrg, id: (updatedOrg as any)._id.toString() }, "Organization updated successfully"));
   } catch (err: any) {
     console.error("updateOrganizationById error:", safeError(err));
@@ -335,11 +348,10 @@ export async function deleteOrganizationById(req: FastifyRequest, reply: Fastify
   if (req.user?.role !== "root") return reply.code(403).send(errorResponse("Only platform Root can archive organizations"));
   const { id } = req.params as { id: string };
   if (!mongoose.Types.ObjectId.isValid(id)) return reply.code(400).send(errorResponse("Invalid organization ID"));
-  const organization = await withTransaction(async () => {
-    const organization = await Organization.findByIdAndUpdate(id, { $set: { status: "inactive", isActive: false } }, { returnDocument: "after", runValidators: true });
+  const organization = await withTransaction(async session => {
+    const organization = await Organization.findByIdAndUpdate(id, { $set: { status: "inactive", isActive: false } }, { returnDocument: "after", runValidators: true, session });
     if (!organization) return null;
-    const { AuditLog } = await import("../models/AuditLog.ts");
-    await AuditLog.create({ userId: req.user!.id, organizationId: id, category: "ADMIN", action: "ORGANIZATION_ARCHIVED", targetId: organization._id, targetModel: "Organization", details: { clinicalRecordsPreserved: true } });
+    await createWithSession(AuditLog, { userId: req.user!.id, organizationId: id, category: "ADMIN", action: "ORGANIZATION_ARCHIVED", targetId: organization._id, targetModel: "Organization", details: { clinicalRecordsPreserved: true } }, session);
     return organization;
   });
   if (!organization) return reply.code(404).send(errorResponse("Organization not found"));
@@ -707,44 +719,40 @@ export async function inviteStaff(req: FastifyRequest, reply: FastifyReply) {
     if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
     const orgId = scope.organizationId;
     if (!orgId) return reply.code(403).send(errorResponse("Select an organization first"));
-    const { email, role } = req.body as { email: string; role: string };
-    if (!email || !role) return reply.code(400).send(errorResponse("Email and role are required"));
-    if (typeof email !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim())) return reply.code(400).send(errorResponse("A valid email is required"));
-    const validRoles = new Set(["doctor", "receptionist", "nurse", "lab_tech", "pharmacist", "cashier", "admin"]);
-    if (!validRoles.has(role) && !await Role.exists({ name: role, $or: [{ organizationId: orgId }, { organizationId: null }] })) {
-      return reply.code(400).send(errorResponse("Role is not configured for this organization"));
+    const { email, role } = (req.body ?? {}) as { email?: string; role?: string };
+    if (typeof email !== "string" || email.trim().length > 254 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim())) {
+      return reply.code(400).send(errorResponse("A valid email is required"));
     }
-    if (role === "root" || role === "patient") return reply.code(403).send(errorResponse("This role cannot be invited as organization staff"));
-
+    if (typeof role !== "string" || !role.trim()) return reply.code(400).send(errorResponse("A staff role is required"));
     const cleanEmail = email.trim().toLowerCase();
-    const userExists = await User.findOne({ email: cleanEmail });
-    if (userExists) return reply.code(409).send(errorResponse("User with this email is already registered"));
-
     const rawToken = crypto.randomBytes(32).toString("hex");
     const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
     const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000); // 48 hours
-
     const { OrgInvite } = await import("../models/OrgInvite.ts");
-    await OrgInvite.create({
-      organizationId: orgId,
-      email: cleanEmail,
-      role,
-      tokenHash,
-      invitedBy: req.user!.id,
-      expiresAt,
-    });
-
     const inviteUrl = `${getFrontendBaseUrl()}/accept-invite?token=${rawToken}`;
-    await enqueueTransactionalEmail({
-      to: email,
-      subject: "Invitation to join Ekavyu Healthcare Platform",
-      text: `You have been invited to join Ekavyu as a ${role.toUpperCase()}. Click here to set up your account: ${inviteUrl}`,
-      html: `<p>You have been invited to join Ekavyu as a <strong>${role.toUpperCase()}</strong>.</p><p><a href="${inviteUrl}">Click here to accept invitation</a> (valid for 48 hours).</p>`,
-      idempotencyKey: `transactional-email:staff-invite:${tokenHash}`,
+    await withTransaction(async session => {
+      if (!await Organization.exists({ _id: orgId, isActive: { $ne: false }, status: { $ne: "inactive" } }).session(session)) {
+        throw new CommandError(403, "Organization is unavailable");
+      }
+      if (await User.exists({ email: cleanEmail }).session(session)) {
+        throw new CommandError(409, "This email already has an Ekavyu account. Use an email that is new to Ekavyu to send an invitation.");
+      }
+      await pinAssignableRole(role, orgId);
+      await createWithSession(OrgInvite, { organizationId: orgId, email: cleanEmail, role, tokenHash, invitedBy: req.user!.id, expiresAt }, session);
+      const roleLabel = role.replaceAll("_", " ");
+      await enqueueTransactionalEmail({
+        to: cleanEmail,
+        subject: "Invitation to join Ekavyu Healthcare Platform",
+        text: `You have been invited to join Ekavyu as a ${roleLabel}. Set up your account: ${inviteUrl}`,
+        html: `<p>You have been invited to join Ekavyu as a <strong>${escapeHtml(roleLabel)}</strong>.</p><p><a href="${escapeHtml(inviteUrl)}">Accept invitation</a> (valid for 48 hours).</p>`,
+        idempotencyKey: `transactional-email:staff-invite:${tokenHash}`,
+        session,
+      });
     });
 
-    return reply.code(201).send(successResponse({ email, role, expiresAt }, "Invitation delivery queued successfully"));
+    return reply.code(201).send(successResponse({ email: cleanEmail, role, expiresAt }, "Invitation delivery queued successfully"));
   } catch (err: any) {
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("inviteStaff error:", safeError(err));
     return reply.code(500).send(errorResponse("Failed to send staff invitation"));
   }
@@ -753,8 +761,8 @@ export async function inviteStaff(req: FastifyRequest, reply: FastifyReply) {
 // ─── Accept Staff Invitation ────────────────────────────────────
 export async function acceptInvitation(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const { token, name, password, phone } = req.body as { token: string; name: string; password: string; phone?: string };
-    if (!token || !name || !password) {
+    const { token, name, password, phone } = (req.body ?? {}) as { token?: string; name?: string; password?: string; phone?: string };
+    if (typeof token !== "string" || !token || typeof name !== "string" || !name.trim() || typeof password !== "string" || !password) {
       return reply.code(400).send(errorResponse("Token, name, and password are required"));
     }
 
@@ -766,30 +774,28 @@ export async function acceptInvitation(req: FastifyRequest, reply: FastifyReply)
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const { OrgInvite } = await import("../models/OrgInvite.ts");
 
-    const invite = await OrgInvite.findOne({
-      tokenHash,
-      status: "pending",
-      expiresAt: { $gt: new Date() },
-    });
-
-    if (!invite) {
-      return reply.code(400).send(errorResponse("Invalid or expired invitation token"));
-    }
-
-    const invitedOrganization = await Organization.findById(invite.organizationId);
-    if (!invitedOrganization || invitedOrganization.isActive === false || invitedOrganization.status === "inactive") return reply.code(403).send(errorResponse("Organization is unavailable"));
-    if (["root", "patient"].includes(invite.role)) return reply.code(403).send(errorResponse("Invalid staff invitation role"));
-    const quota = invite.role === "doctor" ? invitedOrganization.maxDoctors : invitedOrganization.maxStaff;
-    const memberCount = await OrgMember.countDocuments({ organizationId: invite.organizationId, role: invite.role === "doctor" ? "doctor" : { $nin: ["doctor", "patient", "root"] } });
-    if (invite.role !== "doctor" && quota != null && memberCount >= quota) return reply.code(403).send(errorResponse("Organization staff quota is reached. Ask the administrator to review the subscription."));
-
     const activated = await withTransaction(async (session) => {
+      const invite = await OrgInvite.findOne({ tokenHash, status: "pending", expiresAt: { $gt: new Date() } }).session(session);
+      if (!invite) throw new CommandError(400, "Invalid or expired invitation token");
       if (invite.role === "doctor") await requireDoctorCapacity(String(invite.organizationId));
+      const organizationScope = { _id: invite.organizationId, isActive: { $ne: false }, status: { $ne: "inactive" as const } };
+      // Doctor capacity already locks the organization in this transaction.
+      const organization = invite.role === "doctor"
+        ? await Organization.findOne(organizationScope).session(session)
+        : await Organization.findOneAndUpdate(organizationScope, { $inc: { __v: 1 } }, { session, timestamps: false });
+      if (!organization) throw new CommandError(403, "Organization is unavailable");
+      if (invite.role !== "doctor" && organization.maxStaff != null) {
+        const memberCount = await OrgMember.countDocuments({ organizationId: invite.organizationId, role: { $nin: ["doctor", "patient", "root"] } }).session(session);
+        if (memberCount >= organization.maxStaff) throw new CommandError(403, "Organization staff quota is reached. Ask the administrator to review the subscription.");
+      }
       await pinAssignableRole(invite.role, String(invite.organizationId));
+      if (await User.exists({ email: invite.email }).session(session)) {
+        throw new CommandError(409, "This email already has an Ekavyu account. Ask the administrator for help with organization access.");
+      }
       const hashedPassword = await bcrypt.hash(password, 10);
 
       const newUser = await createWithSession(User, {
-        name,
+        name: name.trim(),
         email: invite.email,
         password: hashedPassword,
         phone: phone || null,
@@ -821,12 +827,13 @@ export async function acceptInvitation(req: FastifyRequest, reply: FastifyReply)
 
       const payload = { id: newUser.id, email: newUser.email, role: invite.role, organization_id: invite.organizationId.toString() };
       const { accessToken, refreshToken } = await createAuthSession(payload);
-      return { accessToken, refreshToken, user: { id: newUser.id, name, email: newUser.email, role: invite.role, organization_id: invite.organizationId.toString(), permissions } };
+      return { accessToken, refreshToken, user: { id: newUser.id, name: newUser.name, email: newUser.email, role: invite.role, organization_id: invite.organizationId.toString(), workspaceProfile: organization.workspaceProfile, permissions } };
     });
     setAuthCookies(reply, activated.accessToken, activated.refreshToken);
     return reply.code(201).send(successResponse({ user: activated.user }, "Invitation accepted and account activated successfully"));
   } catch (err: any) {
     if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
+    if (err?.code === 11000 && err.keyPattern?.email) return reply.code(409).send(errorResponse("This email already has an Ekavyu account. Ask the administrator for help with organization access."));
     console.error("acceptInvitation error:", safeError(err));
     return reply.code(500).send(errorResponse("Failed to accept invitation"));
   }
@@ -1094,12 +1101,11 @@ export async function getOrganizationWorkflowPreferences(req: FastifyRequest, re
 }
 
 export async function getOrganizationSettings(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
   try {
-    let orgId = await resolveTargetOrganizationId(req);
-    if (!orgId && isRootRequest(req)) {
-      const defaultOrg = await Organization.findOne({ isActive: { $ne: false } }).sort({ createdAt: 1 });
-      if (defaultOrg) orgId = defaultOrg._id.toString();
-    }
+    const scope = resolveAuthorizedOrganizationScope(req);
+    if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
+    const orgId = scope.organizationId;
     if (!orgId) return reply.code(403).send(errorResponse("Organization context is required"));
     const org = await Organization.findById(orgId);
     if (!org) return reply.code(404).send(errorResponse("Organization not found"));
@@ -1122,17 +1128,16 @@ export async function updateOrganizationSettings(req: FastifyRequest, reply: Fas
 
 // ─── SMTP / Email Gateway Config ─────────────────────────────────
 export async function getOrganizationSmtp(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
   try {
-    let orgId = await resolveTargetOrganizationId(req);
-    if (!orgId && isRootRequest(req)) {
-      const defaultOrg = await Organization.findOne({ isActive: { $ne: false } }).sort({ createdAt: 1 });
-      if (defaultOrg) orgId = defaultOrg._id.toString();
-    }
+    const scope = resolveAuthorizedOrganizationScope(req);
+    if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
+    const orgId = scope.organizationId;
     if (!orgId) return reply.code(403).send(errorResponse("Organization context is required"));
     const org = await Organization.findById(orgId).select("+smtp.pass");
 
     if (!org) {
-      return reply.send(successResponse({ smtp: null }, "No organization found"));
+      return reply.code(404).send(errorResponse("Organization not found"));
     }
 
     const smtp = (org as any).smtp || {};
@@ -1154,29 +1159,31 @@ export async function getOrganizationSmtp(req: FastifyRequest, reply: FastifyRep
 }
 
 export async function updateOrganizationSmtp(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
   try {
-    let orgId = await resolveTargetOrganizationId(req);
-    if (!orgId && isRootRequest(req)) {
-      const defaultOrg = await Organization.findOne({ isActive: { $ne: false } }).sort({ createdAt: 1 });
-      if (defaultOrg) orgId = defaultOrg._id.toString();
-    }
-    const { host, port, secure, user, pass, fromEmail, fromName } = req.body as any;
-
+    const scope = resolveAuthorizedOrganizationScope(req);
+    if (!scope.allowed) return reply.code(scope.statusCode).send(errorResponse(scope.message));
+    const orgId = scope.organizationId;
     if (!orgId) return reply.code(403).send(errorResponse("Organization context is required"));
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send(errorResponse("SMTP settings are required"));
+    for (const key of ["host", "user", "pass", "fromEmail", "fromName"]) {
+      if (body[key] !== undefined && typeof body[key] !== "string") return reply.code(400).send(errorResponse("Enter valid SMTP settings"));
+    }
+    if (body.port !== undefined && (typeof body.port !== "number" || !Number.isSafeInteger(body.port) || body.port < 1 || body.port > 65535)) {
+      return reply.code(400).send(errorResponse("SMTP port must be between 1 and 65535"));
+    }
+    if (body.secure !== undefined && typeof body.secure !== "boolean") return reply.code(400).send(errorResponse("SMTP security must be enabled or disabled"));
 
-    // Build the update — only overwrite password if a new non-masked value is provided
-    const smtpUpdate: Record<string, any> = {
-      "smtp.host": host || null,
-      "smtp.port": port || 587,
-      "smtp.secure": secure || false,
-      "smtp.user": user || null,
-      "smtp.fromEmail": fromEmail || null,
-      "smtp.fromName": fromName || null,
-    };
+    const { host, port, secure, user, pass, fromEmail, fromName } = body;
+    const smtpUpdate: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries({ host, port, secure, user, fromEmail, fromName })) {
+      if (value !== undefined) smtpUpdate[`smtp.${key}`] = value === "" ? null : value;
+    }
 
     // Only update password if user typed a real new value (not the masked placeholder)
     // Encrypt the password before storing in MongoDB (AES-256-GCM)
-    if (pass && pass !== "••••••••" && !pass.startsWith("•")) {
+    if (typeof pass === "string" && pass && !pass.startsWith("•")) {
       smtpUpdate["smtp.pass"] = encryptField(pass);
     }
 
@@ -1185,6 +1192,7 @@ export async function updateOrganizationSmtp(req: FastifyRequest, reply: Fastify
       { $set: smtpUpdate },
       { returnDocument: "after", select: "+smtp.pass" }
     );
+    if (!result) return reply.code(404).send(errorResponse("Organization not found"));
 
     return reply.send(successResponse({
       host: (result as any)?.smtp?.host || "",
@@ -1199,40 +1207,6 @@ export async function updateOrganizationSmtp(req: FastifyRequest, reply: Fastify
   } catch (error) {
     console.error("updateOrganizationSmtp error:", safeError(error));
     return reply.code(500).send(errorResponse("Failed to update SMTP configuration"));
-  }
-}
-
-// ─── Draft Persistence Endpoints ─────────────────────────────────
-export async function saveDraft(req: FastifyRequest, reply: FastifyReply) {
-  try {
-    const { token, step, formData } = (req.body as any) || {};
-    if (!token) return reply.code(400).send(errorResponse("Draft token is required"));
-
-    const draft = await OnboardingDraft.findOneAndUpdate(
-      { token },
-      { step: step || 0, formData: formData || {}, updatedAt: new Date() },
-      { upsert: true, returnDocument: "after" }
-    );
-
-    return reply.send(successResponse(draft, "Draft saved successfully"));
-  } catch (err) {
-    console.error("saveDraft error:", safeError(err));
-    return reply.code(500).send(errorResponse("Failed to save onboarding draft"));
-  }
-}
-
-export async function getDraft(req: FastifyRequest, reply: FastifyReply) {
-  try {
-    const { token } = (req.query as any) || {};
-    if (!token) return reply.code(400).send(errorResponse("Draft token is required"));
-
-    const draft = await OnboardingDraft.findOne({ token }).lean();
-    if (!draft) return reply.code(404).send(errorResponse("Draft not found"));
-
-    return reply.send(successResponse(draft, "Draft retrieved successfully"));
-  } catch (err) {
-    console.error("getDraft error:", safeError(err));
-    return reply.code(500).send(errorResponse("Failed to fetch onboarding draft"));
   }
 }
 

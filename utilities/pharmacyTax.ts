@@ -162,6 +162,25 @@ function istDateKey(): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
 }
 
+/**
+ * CBIC Notification No. 9/2025-Central Tax (Rate) & Notification No. 10/2025-Central Tax (Rate)
+ * (effective 22 Sep 2025): moved general Chapter 30 medicines under HSN 3003/3004 from 12% to 5%
+ * and exempted notified critical/rare-disease medicines at 0% (Nil). Returns an advisory notice
+ * without overriding an operator's explicit reviewed entry.
+ */
+export function evaluateHsnGstAdvisory(
+  hsnCode: string,
+  gstRate: number,
+  treatment: PharmacyTaxTreatment,
+  effectiveFrom: string,
+): string | undefined {
+  const cleanHsn = typeof hsnCode === "string" ? hsnCode.trim() : "";
+  if ((cleanHsn.startsWith("3003") || cleanHsn.startsWith("3004")) && effectiveFrom >= "2025-09-22" && treatment === "taxable" && gstRate === 12) {
+    return "CBIC Notification 9/2025-CT(R) reduced general HSN 3003/3004 formulations from 12% to 5% w.e.f. 2025-09-22 (and Notification 10/2025-CT(R) exempts specified life-saving drugs at 0%). Verify statutory basis before retaining 12%.";
+  }
+  return undefined;
+}
+
 export function validatePharmacyProfile(profile: any, forIssue = true) {
   const dispensaryMode = profile.dispensaryMode || "licensed_pharmacy";
   if (!["licensed_pharmacy", "schedule_k_practitioner"].includes(dispensaryMode)) {
@@ -238,7 +257,10 @@ export function validatePharmacyProfile(profile: any, forIssue = true) {
       throw new CommandError(409, "Unsupported e-way bill mode");
     }
     if (cfg.eWayBillEnabled && (!cfg.eWayBillMode || cfg.eWayBillMode === "none")) {
-      throw new CommandError(409, "Select an e-way bill workflow mode (IRP integrated, GSP API, or manual portal)");
+      throw new CommandError(409, "Select an e-way bill API workflow mode (IRP integrated or GSP API) or disable automatic API sync to use manual portal");
+    }
+    if (cfg.eWayBillMode === "irp_integrated" && profile.registration !== "regular") {
+      throw new CommandError(409, "IRP-integrated E-Way Bill requires a Regular GST registration");
     }
     if (cfg.eInvoiceMode && cfg.eInvoiceMode !== "blocked" && profile.registration !== "regular") {
       throw new CommandError(409, "GST e-Invoicing requires a Regular GST registration");

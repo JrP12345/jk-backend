@@ -118,6 +118,9 @@ export async function getOrganizationWhatsAppConfig(req: FastifyRequest, reply: 
         sendTurnApproaching: config.notifications?.sendTurnApproaching ?? false,
         sendQueueDelayAlert: config.notifications?.sendQueueDelayAlert ?? true,
         sendDisruptionAlert: config.notifications?.sendDisruptionAlert ?? true,
+        sendPharmacyReceiptWhatsApp: config.notifications?.sendPharmacyReceiptWhatsApp ?? true,
+        sendPharmacyReminderWhatsApp: config.notifications?.sendPharmacyReminderWhatsApp ?? true,
+        sendPharmacyProcurementWhatsApp: config.notifications?.sendPharmacyProcurementWhatsApp ?? true,
       },
       availablePacks: Object.values(WHATSAPP_CREDIT_PACKS),
     },
@@ -189,6 +192,15 @@ export async function updateOrganizationWhatsAppConfig(req: FastifyRequest, repl
     }
     if (typeof body.notifications.sendDisruptionAlert === "boolean") {
       updateFields["whatsappConfig.notifications.sendDisruptionAlert"] = body.notifications.sendDisruptionAlert;
+    }
+    if (typeof body.notifications.sendPharmacyReceiptWhatsApp === "boolean") {
+      updateFields["whatsappConfig.notifications.sendPharmacyReceiptWhatsApp"] = body.notifications.sendPharmacyReceiptWhatsApp;
+    }
+    if (typeof body.notifications.sendPharmacyReminderWhatsApp === "boolean") {
+      updateFields["whatsappConfig.notifications.sendPharmacyReminderWhatsApp"] = body.notifications.sendPharmacyReminderWhatsApp;
+    }
+    if (typeof body.notifications.sendPharmacyProcurementWhatsApp === "boolean") {
+      updateFields["whatsappConfig.notifications.sendPharmacyProcurementWhatsApp"] = body.notifications.sendPharmacyProcurementWhatsApp;
     }
   }
 

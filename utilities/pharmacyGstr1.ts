@@ -295,7 +295,7 @@ export interface Gstr1SourceInvoice {
 export interface Gstr1SourceCreditNote {
   id: string;
   creditNoteNumber: string;
-  noteKind: "gst_credit_note" | "commercial_credit_note" | "gst_debit_note";
+  noteKind: "gst_credit_note" | "commercial_credit_note" | "gst_debit_note" | "commercial_debit_note";
   eInvoiceStatus?: string;
   issuedAt: Date;
   sourceInvoiceId: string;
@@ -680,7 +680,7 @@ export function buildGstr1Payload(params: {
     if (cn.eInvoiceStatus === "cancelled") {
       continue;
     }
-    if (cn.noteKind === "commercial_credit_note") {
+    if (cn.noteKind === "commercial_credit_note" || cn.noteKind === "commercial_debit_note") {
       commercialExcludedCount++;
       commercialExcludedPaise += BigInt(cn.payablePaise);
       continue;

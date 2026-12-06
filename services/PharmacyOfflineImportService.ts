@@ -15,6 +15,7 @@ import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { offlineEvidenceCanonical, type OfflineDocumentProduct, type OfflineDocumentLot, type OfflineIssuedReceipt } from "../utilities/pharmacyOfflineDocument.ts";
 import { offlineDocumentPolicy } from "../utilities/pharmacyOfflinePolicy.ts";
+import { lanIntentMessage, lanReceiptMessage } from "../coordinator/PharmacyLanJournal.ts";
 import { validPharmacyInvoiceNumber } from "../utilities/pharmacyInvoiceNumberFormat.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { withVerifiedOfflineOwnership } from "../utilities/pharmacyOfflineOwnership.ts";
@@ -38,12 +39,24 @@ const whole = (value: unknown, min = 0): value is number => Number.isSafeInteger
 const conflict = (message: string): never => { throw new CommandError(409, message, { code: "OFFLINE_IMPORT_REVIEW" }); };
 export function offlineReceiptProofMessage(authorityId: string, digest: string) { return `ekavyu.pharmacy.offline-sale.v1\n${authorityId}\n${digest}`; }
 function input(raw: unknown) {
-  const value = object(raw, ["receipt", "digest", "deviceSignature"]);
-  const receipt = object(value.receipt, ["version", "authorityId", "manifestDigest", "calculationEngineSha256", "documentEngineSha256", "scope", "commandId", "leaseId", "sequence", "requestDigest", "previousDigest", "invoice", "lines", "payment", "stock", "products"]) as unknown as OfflineIssuedReceipt;
-  if (receipt.version !== 2 || !/^[a-f0-9-]{36}$/.test(receipt.authorityId) || !whole(receipt.sequence, 1) || !/^[a-zA-Z0-9_-]{8,100}$/.test(receipt.commandId) ||
-      !/^[a-f0-9]{64}$/.test(String(value.digest)) || !/^[\w-]{86}$/.test(String(value.deviceSignature)) || !/^[a-f0-9]{64}$/.test(receipt.requestDigest) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) ||
+  const value = object(raw, ["receipt", "digest", "deviceSignature", "coordinatorProof"]);
+  const signatureStr = String(value.deviceSignature ?? value.coordinatorProof ?? "");
+  const rawReceipt = value.receipt as Record<string, any> | undefined;
+  const isLan = rawReceipt?.version === 1 && rawReceipt?.purpose === "ekavyu.pharmacy.lan-receipt.v1";
+  const allowedKeys = isLan
+    ? ["version", "purpose", "authorityId", "manifestDigest", "calculationEngineSha256", "documentEngineSha256", "scope", "sequence", "requestDigest", "previousDigest", "enrollmentId", "operator", "intent", "operatorProof", "invoice", "lines", "payment", "stock", "products"]
+    : ["version", "authorityId", "manifestDigest", "calculationEngineSha256", "documentEngineSha256", "scope", "commandId", "leaseId", "sequence", "requestDigest", "previousDigest", "invoice", "lines", "payment", "stock", "products"];
+  const receipt = object(value.receipt, allowedKeys) as Record<string, any>;
+  const commandId = isLan ? String(receipt.intent?.commandId || "") : String(receipt.commandId || "");
+  if ((!isLan && receipt.version !== 2) || !/^[a-f0-9-]{36}$/.test(receipt.authorityId) || !whole(receipt.sequence, 1) || !/^[a-zA-Z0-9_-]{8,100}$/.test(commandId) ||
+      !/^[a-f0-9]{64}$/.test(String(value.digest)) || !/^[\w-]{86}$/.test(signatureStr) || !/^[a-f0-9]{64}$/.test(receipt.requestDigest) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) ||
       receipt.previousDigest !== null && !/^[a-f0-9]{64}$/.test(receipt.previousDigest) || !receipt.invoice || typeof receipt.invoice !== "object" || !Array.isArray(receipt.lines) || !receipt.lines.length || receipt.lines.length > 100 ||
       !Array.isArray(receipt.stock) || receipt.stock.length > 1000 || !Array.isArray(receipt.products) || receipt.products.length !== receipt.lines.length) throw new CommandError(400, "Offline receipt is incomplete or exceeds the supported bound");
+  if (isLan) {
+    if (!receipt.operator || typeof receipt.operator !== "object" || !receipt.intent || typeof receipt.intent !== "object" || !/^[\w-]{86}$/.test(String(receipt.operatorProof || ""))) {
+      throw new CommandError(400, "LAN coordinator receipt requires operator, intent and operator proof");
+    }
+  }
   try { if (Buffer.byteLength(offlineEvidenceCanonical(receipt)) > 2 * 1024 * 1024 || hash(receipt) !== value.digest) throw new Error("digest"); }
   catch { throw new CommandError(400, "Original offline receipt digest is invalid"); }
   const lineIds = new Set<string>(), products = new Set<string>(), allocations = new Set<string>();
@@ -57,7 +70,7 @@ function input(raw: unknown) {
       allocations.add(allocation.lotId);
     }
   }
-  if (allocations.size > 1000 || allocations.size !== receipt.stock.length || new Set(receipt.stock.map(row => row.lotId)).size !== allocations.size || new Set(receipt.products.map(row => row.medicineId)).size !== products.size) throw new CommandError(400, "Offline stock evidence is duplicated or incomplete");
+  if (allocations.size > 1000 || allocations.size !== receipt.stock.length || new Set(receipt.stock.map((row: any) => row.lotId)).size !== allocations.size || new Set(receipt.products.map((row: any) => row.medicineId)).size !== products.size) throw new CommandError(400, "Offline stock evidence is duplicated or incomplete");
   for (const rawStock of receipt.stock) {
     const row = object(rawStock, ["lotId", "before", "after", "revision"]);
     if (!allocations.has(row.lotId) || !whole(row.before, 1) || !whole(row.after) || row.after >= row.before || !whole(row.revision, 1)) throw new CommandError(400, "Invalid offline lot checkpoint");
@@ -68,7 +81,13 @@ function input(raw: unknown) {
   }
   const payment = object(receipt.payment, ["manualConfirmed", "cashTenderedPaise", "shiftId", "drawerCode", "collectedPaise", "changePaise", "evidenceMode"]);
   if (payment.manualConfirmed !== true || payment.evidenceMode !== "staff_confirmed_manual" || !id(payment.shiftId) || !whole(payment.cashTenderedPaise) || !whole(payment.collectedPaise, 1) || !whole(payment.changePaise) || payment.cashTenderedPaise - payment.collectedPaise !== payment.changePaise) throw new CommandError(400, "Invalid captured offline cash evidence");
-  return { receipt, digest: String(value.digest), deviceSignature: String(value.deviceSignature) };
+  return {
+    receipt: receipt as OfflineIssuedReceipt & Record<string, any>,
+    commandId,
+    isLan,
+    digest: String(value.digest),
+    deviceSignature: signatureStr,
+  };
 }
 function acknowledgement(row: { commandId: string; digest: string; invoiceNumber: string; invoiceId: unknown; sequence: number; authorityId: string }) {
   return { commandId: row.commandId, digest: row.digest, invoiceNumber: row.invoiceNumber, serverInvoiceId: String(row.invoiceId), sequence: row.sequence, authorityId: row.authorityId };
@@ -78,27 +97,64 @@ function acknowledgement(row: { commandId: string; digest: string; invoiceNumber
  * catalogue prices never overwrite the captured document already handed out.
  */
 export async function importOfflinePharmacyReceipt(req: FastifyRequest, locationId: string, raw: unknown) {
-  const command = input(raw), receipt = command.receipt, requester = await purchaseScope(req, locationId);
+  const command = input(raw), receipt = command.receipt, commandId = command.commandId, requester = await purchaseScope(req, locationId);
   const manager = await pharmacyRequestAllows(req, "manageSettings");
   const grantRow = await PharmacyOfflineGrant.findOne({ organizationId: requester.organizationId, locationId, authorityId: receipt.authorityId }).lean();
-  if (!grantRow || !manager && String(grantRow.actorId) !== requester.actorId) throw new CommandError(404, "Original offline grant is not visible for this operator");
+  if (!grantRow) throw new CommandError(404, "Original offline grant is not visible for this operator");
+  const grant = JSON.parse(grantRow.payload);
+  let targetActorId = String(grantRow.actorId);
+  let targetDrawerId = String(grant.drawer.id);
+  let targetDrawerCode = String(grant.drawer.code);
+  let validWindowStart = grant.validFrom;
+  let validWindowEnd = grant.validUntil;
+
+  if (command.isLan) {
+    if (grant.mode !== "lan_coordinator" || !Array.isArray(grant.operators)) {
+      return conflict("LAN coordinator receipt requires a LAN-coordinator offline grant");
+    }
+    const matchedOp = grant.operators.find((op: any) =>
+      op.id === receipt.operator.id &&
+      op.counterId === receipt.operator.counterId &&
+      op.actorId === receipt.operator.actorId &&
+      op.shiftId === receipt.operator.shiftId,
+    );
+    if (!matchedOp || matchedOp.permitDigest !== receipt.operator.permitDigest) {
+      return conflict("LAN receipt operator does not match any provisioned counter permit");
+    }
+    if (!manager && matchedOp.actorId !== requester.actorId && String(grantRow.actorId) !== requester.actorId) {
+      throw new CommandError(404, "Original offline grant is not visible for this operator");
+    }
+    targetActorId = matchedOp.actorId;
+    targetDrawerId = matchedOp.shiftId;
+    targetDrawerCode = matchedOp.drawerCode;
+    validWindowStart = matchedOp.validFrom;
+    validWindowEnd = matchedOp.validUntil;
+    verifyOfflineDeviceMessage(matchedOp.publicKey, lanIntentMessage(receipt.authorityId, receipt.intent), receipt.operatorProof);
+  } else if (!manager && String(grantRow.actorId) !== requester.actorId) {
+    throw new CommandError(404, "Original offline grant is not visible for this operator");
+  }
+
   if (!manager && (!await pharmacyRequestAllows(req, "sell") || !await pharmacyRequestAllows(req, "collect"))) throw new CommandError(403, "Current collection authority or an authorized branch manager is required for offline import");
-  const grant = JSON.parse(grantRow.payload), owner = { organizationId: requester.organizationId, locationId, actorId: String(grantRow.actorId) };
+  const owner = { organizationId: requester.organizationId, locationId, actorId: targetActorId };
   const device = await findOfflineDeviceEvidence(owner.organizationId, locationId, grant.deviceId, grant.enrollmentId);
   if (!device) return conflict("Original enrolled key requires recovery; keep the issued bill unchanged");
-  verifyOfflineDeviceMessage(device.publicKey, offlineReceiptProofMessage(receipt.authorityId, command.digest), command.deviceSignature);
+  const expectedProofMsg = command.isLan
+    ? lanReceiptMessage(receipt.authorityId, command.digest)
+    : offlineReceiptProofMessage(receipt.authorityId, command.digest);
+  verifyOfflineDeviceMessage(device.publicKey, expectedProofMsg, command.deviceSignature);
   const rebuild = offlineDocumentPolicy(receipt.calculationEngineSha256, receipt.documentEngineSha256);
+  const receiptEnrollmentId = command.isLan ? receipt.enrollmentId : receipt.leaseId;
   if (grant.checkoutEnabled !== true || grant.purpose !== "ekavyu.pharmacy.checkout-grant.v1" || grant.manifestDigest !== receipt.manifestDigest ||
       !rebuild ||
       grant.calculation.sha256 !== receipt.calculationEngineSha256 || grant.calculation.documentSha256 !== receipt.documentEngineSha256 ||
       offlineEvidenceCanonical(receipt.scope) !== offlineEvidenceCanonical({ organizationId: owner.organizationId, locationId, deviceId: grant.deviceId }) ||
-      receipt.leaseId !== grant.enrollmentId || receipt.payment.shiftId !== grant.drawer.id || receipt.payment.drawerCode !== grant.drawer.code || receipt.invoice.createdBy !== owner.actorId)
+      receiptEnrollmentId !== grant.enrollmentId || receipt.payment.shiftId !== targetDrawerId || receipt.payment.drawerCode !== targetDrawerCode || receipt.invoice.createdBy !== owner.actorId)
     return conflict("Offline receipt differs from its original branch, device, issuer or calculation authority");
   await requireOfflineImportIndexes();
   try {
     return await withTransaction(async session => {
       requireStockTransaction(session);
-      const existing = await PharmacyOfflineImport.findOne({ authorityId: receipt.authorityId, commandId: receipt.commandId });
+      const existing = await PharmacyOfflineImport.findOne({ authorityId: receipt.authorityId, commandId });
       if (existing) {
         if (existing.digest !== command.digest || existing.sequence !== receipt.sequence) return conflict("This offline reference already contains different evidence");
         if (!await Invoice.exists({ _id: existing.invoiceId, organizationId: owner.organizationId, locationId }) || !await InvoiceCollectionReceipt.exists({ _id: existing.collectionId, invoiceId: existing.invoiceId })) return conflict("Committed offline import sources require integrity review");
@@ -108,7 +164,7 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
       if (!authority || authority.importedSequence + 1 !== receipt.sequence || receipt.sequence < authority.firstSequence || receipt.sequence > authority.lastSequence) return conflict("Import the next original offline sequence first; never create a replacement bill");
       const previous = receipt.sequence === authority.firstSequence ? null : await PharmacyOfflineImport.findOne({ authorityId: receipt.authorityId, sequence: receipt.sequence - 1 }).lean();
       const issuedAt = new Date(receipt.invoice.issuedAt);
-      if (!Number.isFinite(issuedAt.getTime()) || issuedAt.toISOString() !== receipt.invoice.issuedAt || issuedAt < new Date(grant.validFrom) || issuedAt > new Date(grant.validUntil) || issuedAt > new Date(Date.now() + 60_000) ||
+      if (!Number.isFinite(issuedAt.getTime()) || issuedAt.toISOString() !== receipt.invoice.issuedAt || issuedAt < new Date(validWindowStart) || issuedAt > new Date(validWindowEnd) || issuedAt > new Date(Date.now() + 60_000) ||
           previous && issuedAt < previous.issuedAt || receipt.previousDigest !== (previous?.digest ?? null)) return conflict("Offline issue time or the preceding receipt chain differs from its grant");
       const manifest = await PharmacyOfflineSnapshotPage.findOne({ organizationId: owner.organizationId, locationId, authorityId: receipt.authorityId, page: -1, sha256: receipt.manifestDigest }).lean();
       if (!manifest) return conflict("Original prepared stock evidence is missing");
@@ -139,10 +195,33 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
       const invoiceNumber = `${lease.prefix}${String(receipt.sequence).padStart(lease.format?.digits ?? 6, "0")}`;
       if (offlineEvidenceCanonical(receipt.invoice) !== offlineEvidenceCanonical({ ...document, invoiceNumber, ...numbering }) ||
           !validPharmacyInvoiceNumber({ ...receipt.invoice, issuedAt }) || receipt.payment.collectedPaise !== document.calculation.totals.payablePaise) return conflict("Already issued invoice number/document/payment differs; retain the original for review");
-      const expectedRequest = { commandId: receipt.commandId, leaseId: receipt.leaseId, actorId: owner.actorId, invoice: document, lines: receipt.lines,
-        payment: { manualConfirmed: true, cashTenderedPaise: receipt.payment.cashTenderedPaise, shiftId: receipt.payment.shiftId, drawerCode: receipt.payment.drawerCode } };
+      const expectedRequest = command.isLan
+        ? receipt.intent
+        : { commandId: receipt.commandId, leaseId: receipt.leaseId, actorId: owner.actorId, invoice: document, lines: receipt.lines,
+            payment: { manualConfirmed: true, cashTenderedPaise: receipt.payment.cashTenderedPaise, shiftId: receipt.payment.shiftId, drawerCode: receipt.payment.drawerCode } };
       if (hash(expectedRequest) !== receipt.requestDigest) return conflict("Original offline Save intent does not match its receipt");
-      return withVerifiedOfflineOwnership({ ...owner, authorityId: receipt.authorityId, drawerId: grant.drawer.id }, async () => {
+      if (command.isLan) {
+        const intent = receipt.intent;
+        const intentLinesOk = Array.isArray(intent?.lines)
+          && intent.lines.length === receipt.lines.length
+          && intent.lines.every((il: any, idx: number) => {
+            const rl = receipt.lines[idx];
+            const lotSum = rl.allocations.reduce((sum: number, alloc: any) => sum + Number(alloc.quantity || 0), 0);
+            return il.medicineId === rl.medicineId && il.quantity === lotSum && il.discountPaise === rl.discountPaise;
+          });
+        if (
+          !intentLinesOk ||
+          intent.operatorId !== receipt.operator.id ||
+          intent.counterId !== receipt.operator.counterId ||
+          intent.cashTenderedPaise !== receipt.payment.cashTenderedPaise ||
+          intent.invoiceDiscountPaise !== (document.calculation.totals.invoiceDiscountPaise ?? 0) ||
+          intent.roundOffPaise !== (document.calculation.totals.roundOffPaise ?? 0) ||
+          intent.expectedTotalPaise !== receipt.payment.collectedPaise
+        ) {
+          return conflict("Signed LAN operator intent does not match the imported receipt lines or payment");
+        }
+      }
+      return withVerifiedOfflineOwnership({ ...owner, authorityId: receipt.authorityId, drawerId: targetDrawerId }, async () => {
         await pinPharmacyContinuityLocation(locationId, session);
         const [taxProfile, org, tz] = await Promise.all([
           PharmacyTaxProfile.findOne({ organizationId: owner.organizationId, locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").session(session).lean(),
@@ -155,7 +234,7 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
         const byMedicine = new Map(medicines.map(medicine => [String(medicine._id), medicine])), byBatch = new Map(batches.map(batch => [String(batch._id), batch]));
         for (const line of receipt.lines) {
           const medicine = byMedicine.get(line.medicineId), productState = receipt.products.find(row => row.medicineId === line.medicineId)!;
-          if (medicine && medicine.scheduleType !== "general") {
+          if (medicine && !["general", "otc", "schedule_g"].includes(medicine.scheduleType || "")) {
             return conflict("Restricted or controlled medicines cannot be imported via offline bills.");
           }
           if (medicine) {
@@ -183,7 +262,7 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
             if (changed.modifiedCount !== 1) return conflict("Owned lot changed during import; retry the same receipt");
             allocations.push({ batchId: batch._id, beforeQuantity: state.before, afterQuantity: state.after, quantityDelta: -allocation.quantity });
           }
-          await appendStockMovement(medicine, "dispense", productState.after, allocations, session, { actorId: owner.actorId, clientRequestId: receipt.commandId, notes: "Imported original offline counter supply" });
+          await appendStockMovement(medicine, "dispense", productState.after, allocations, session, { actorId: owner.actorId, clientRequestId: commandId, notes: command.isLan ? "Imported original LAN counter supply" : "Imported original offline counter supply" });
           const changed = await Medicine.updateOne({ _id: medicine._id, stockQuantity: productState.before, stockRevision: productState.revision - 1 }, { $set: { stockQuantity: productState.after, stockRevision: productState.revision, stockLedgerStartedAt: medicine.stockLedgerStartedAt || issuedAt } }, { session });
           if (changed.modifiedCount !== 1) return conflict("Owned product changed during import; retry the same receipt");
         }
@@ -203,22 +282,22 @@ export async function importOfflinePharmacyReceipt(req: FastifyRequest, location
           placeOfSupply: prepared.issuer.stateCode, isInterstate: false, items: lines.map(line => ({ ...line, pharmacyDispenseId: dispenseId, pharmacyDispenseLineId: line._id, totalItemAmount: line.lineAmount,
             cgstAmount: Number(line.cgstPaise) / 100, sgstAmount: Number(line.sgstPaise) / 100, utgstAmount: Number(line.utgstPaise) / 100, igstAmount: Number(line.igstPaise) / 100 })) }, session);
         await createWithSession(PharmacyDispense, { _id: dispenseId, kind: "pharmacy", inventoryMode: "tracked", organizationId: owner.organizationId, locationId, actorId: owner.actorId, invoiceId,
-          operationKey: receipt.commandId, prescriptionIds: [], lines }, session);
+          operationKey: commandId, prescriptionIds: [], lines }, session);
         const collection = await recordPharmacyCollection(owner, String(invoiceId), { locationId, expectedPaymentRevision: 0, expectedBalancePaise: totals.payablePaise, manualConfirmed: true,
-          cashTenderedPaise: receipt.payment.cashTenderedPaise, entries: [{ componentId: "offline-cash", paymentMethod: "cash", amountPaise: totals.payablePaise }] }, receipt.commandId, session, true, invoice, issuedAt);
+          cashTenderedPaise: receipt.payment.cashTenderedPaise, entries: [{ componentId: "offline-cash", paymentMethod: "cash", amountPaise: totals.payablePaise }] }, commandId, session, true, invoice, issuedAt);
         const imported = await PharmacyOfflineImport.create({ authorityId: receipt.authorityId, organizationId: owner.organizationId, locationId, actorId: owner.actorId, importedBy: requester.actorId,
-          commandId: receipt.commandId, sequence: receipt.sequence, digest: command.digest, deviceSignature: command.deviceSignature, evidenceCiphertext: offlineEvidenceCanonical(receipt),
+          commandId, sequence: receipt.sequence, digest: command.digest, deviceSignature: command.deviceSignature, evidenceCiphertext: offlineEvidenceCanonical(receipt),
           invoiceId, collectionId: collection.receiptId, invoiceNumber, issuedAt });
         const advanced = await PharmacyOfflineAuthority.updateOne({ _id: authority._id, state: "held", revision: authority.revision, importedSequence: receipt.sequence - 1 }, { $set: { importedSequence: receipt.sequence }, $inc: { revision: 1 } });
         if (advanced.modifiedCount !== 1) return conflict("Another importer changed the original sequence; retry the same receipt");
         await AuditLog.create({ organizationId: owner.organizationId, userId: requester.actorId, action: "PHARMACY_OFFLINE_INVOICE_IMPORTED", category: "BILLING", targetModel: "Invoice", targetId: invoiceId,
-          details: { authorityId: receipt.authorityId, commandId: receipt.commandId, sequence: receipt.sequence, invoiceNumber, originalActorId: owner.actorId, originalIssuedAt: issuedAt, digest: command.digest } });
+          details: { authorityId: receipt.authorityId, commandId, sequence: receipt.sequence, invoiceNumber, originalActorId: owner.actorId, originalIssuedAt: issuedAt, digest: command.digest, mode: command.isLan ? "lan_coordinator" : "single" } });
         return acknowledgement(imported);
       });
     }, { writeConcern: { w: "majority" } });
   } catch (failure) {
     if ((failure as { code?: number }).code !== 11000) throw failure;
-    const existing = await PharmacyOfflineImport.findOne({ authorityId: receipt.authorityId, commandId: receipt.commandId }).lean();
+    const existing = await PharmacyOfflineImport.findOne({ authorityId: receipt.authorityId, commandId }).lean();
     if (existing?.digest === command.digest && existing.sequence === receipt.sequence) return acknowledgement(existing);
     return conflict("An offline command, number or sequence already has different evidence. Keep the original bill for review.");
   }

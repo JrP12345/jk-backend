@@ -64,6 +64,21 @@ export async function closeOfflineCheckout(req: FastifyRequest, locationId: stri
       const released = await CashierShift.updateOne({ _id: drawer._id, locationId, kind: "drawer", revision: drawer.revision, pharmacyOfflineOwner: row.authorityId, status: "active" },
         { $unset: { pharmacyOfflineOwner: 1 }, $inc: { revision: 1, __v: 1 } }, { session, timestamps: false });
       if (released.modifiedCount !== 1) throw new CommandError(409, "Drawer changed; retry the original close");
+      if (row.mode === "lan_coordinator" && row.lanOperators?.length) {
+        const extraIds = [...new Set(row.lanOperators.map((op: any) => String(op.shiftId)).filter(sid => sid !== String(row.drawerId)))];
+        for (const extraId of extraIds) {
+          const opDrawer = await CashierShift.findOne({ _id: extraId, organizationId: scope.organizationId, locationId, kind: "drawer", status: "active", pharmacyOfflineOwner: row.authorityId });
+          if (!opDrawer) throw new CommandError(409, "A paired LAN drawer is missing or changed during close");
+          await withVerifiedOfflineOwnership({ ...scope, authorityId: row.authorityId, drawerId: extraId }, async () => {
+            const releasedExtra = await CashierShift.updateOne(
+              { _id: opDrawer._id, locationId, kind: "drawer", revision: opDrawer.revision, pharmacyOfflineOwner: row.authorityId, status: "active" },
+              { $unset: { pharmacyOfflineOwner: 1 }, $inc: { revision: 1, __v: 1 } },
+              { session, timestamps: false },
+            );
+            if (releasedExtra.modifiedCount !== 1) throw new CommandError(409, "A paired LAN drawer changed during close");
+          });
+        }
+      }
     });
     const branch = await Location.updateOne({ _id: locationId, organizationId: scope.organizationId, pharmacyOfflineOwner: row.authorityId }, { $unset: { pharmacyOfflineOwner: 1 }, $inc: { __v: 1 } });
     if (branch.modifiedCount !== 1) throw new CommandError(409, "Branch ownership changed; retain the stopped ledger");

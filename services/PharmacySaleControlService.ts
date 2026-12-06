@@ -1,4 +1,5 @@
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { Invoice } from "../models/Invoice.ts";
 import { resolveStaffLocationGrant } from "./LocationAccessService.ts";
 import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
@@ -96,11 +97,17 @@ export async function readRecallImpact(req: FastifyRequest, id: string) {
     if (lots.length > 2000 || lots.some(lot => !Number.isSafeInteger(lot.quantity) || lot.quantity < 0)) throw new CommandError(409, "Recall stock exceeds its safe read budget or needs reconciliation");
     const canTraceBills = await pharmacyRequestAllows(req, "viewSales");
     const supplies = canTraceBills ? await PharmacyDispense.find({ organizationId: scope.organizationId, locationId: { $in: branches.map(row => row._id) }, kind: "pharmacy", lines: { $elemMatch: { medicineId: { $in: ids }, ...(sourceLot ? { $or: [{ "batches.batchNumber": sourceLot.batchNumber }, { "pricingAllocations.batchNumber": sourceLot.batchNumber }] } : {}) } }, ...(query.supplyCursor ? { _id: { $gt: identifier(query.supplyCursor) } } : {}) }).select("invoiceId locationId inventoryMode lines.medicineId lines.quantity lines.batches lines.pricingAllocations createdAt").sort({ _id: 1 }).limit(26).maxTimeMS(3000).session(session).lean() : [];
+    const supplyPage = supplies.slice(0, 25);
+    const supplyInvoiceIds = [...new Set(supplyPage.map(row => row.invoiceId).filter(Boolean))];
+    const invoiceRows = supplyInvoiceIds.length
+      ? await Invoice.find({ _id: { $in: supplyInvoiceIds }, organizationId: scope.organizationId }).select("invoiceNumber").session(session).lean()
+      : [];
+    const invoiceNumberMap = new Map(invoiceRows.map(inv => [String(inv._id), inv.invoiceNumber]));
     return { medicineId: id, locationId: scope.locationId, batchNumber: sourceLot?.batchNumber || null, canTraceBills,
       coverage: "This candidate page covers accessible active branches and retained retail supplies. Barcode candidates need manual identity review. Unlinked local products, inactive branches and clinical supplies require separate review. Counts are physical; holds do not dispose stock.",
       products: page.map(row => { const matched = lots.filter(lot => String(lot.medicineId) === String(row._id) && String(lot.locationId) === String(row.locationId)); const units = matched.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n); if (units > BigInt(Number.MAX_SAFE_INTEGER)) throw new CommandError(409, "Recall quantity exceeds safe precision"); return { medicineId: String(row._id), locationId: String(row.locationId), branch: branches.find(b => String(b._id) === String(row.locationId))!.name, name: row.name, match: String(row._id) === id ? "selected" : product.globalProductId && String(row.globalProductId) === String(product.globalProductId) ? "catalogue identity" : "barcode candidate: verify identity", physicalUnits: Number(units), archived: Boolean(row.deletedAt), blocked: row.saleControl?.blocked === true, batchCount: matched.length }; }),
       nextCursor: candidates.length > 25 ? String(page.at(-1)!._id) : null,
-      supplies: supplies.slice(0, 25).map(row => ({ id: String(row._id), invoiceId: String(row.invoiceId), locationId: String(row.locationId), suppliedAt: row.createdAt, lines: row.lines.filter(line => ids.some(id => String(id) === String(line.medicineId))).flatMap(line => sourceLot ? (row.inventoryMode === "billing_only" ? line.pricingAllocations : line.batches).filter(lot => lot.batchNumber === sourceLot.batchNumber).map(lot => ({ medicineId: String(line.medicineId), quantity: lot.quantity, batchNumber: lot.batchNumber })) : [{ medicineId: String(line.medicineId), quantity: line.quantity, batchNumber: null }]) })),
+      supplies: supplyPage.map(row => ({ id: String(row._id), invoiceId: String(row.invoiceId), ...(invoiceNumberMap.get(String(row.invoiceId)) ? { invoiceNumber: invoiceNumberMap.get(String(row.invoiceId)) } : {}), locationId: String(row.locationId), suppliedAt: row.createdAt, lines: row.lines.filter(line => ids.some(id => String(id) === String(line.medicineId))).flatMap(line => sourceLot ? (row.inventoryMode === "billing_only" ? line.pricingAllocations : line.batches).filter(lot => lot.batchNumber === sourceLot.batchNumber).map(lot => ({ medicineId: String(line.medicineId), quantity: lot.quantity, batchNumber: lot.batchNumber })) : [{ medicineId: String(line.medicineId), quantity: line.quantity, batchNumber: null }]) })),
       nextSupplyCursor: supplies.length > 25 ? String(supplies[24]._id) : null };
   }, { readConcern: { level: "snapshot" } });
 }

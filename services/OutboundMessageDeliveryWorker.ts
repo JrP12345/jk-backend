@@ -5,18 +5,27 @@ import { OutboundMessage } from "../models/OutboundMessage.ts";
 import {
   readCommunicationTemplate,
   readEncryptedOutboundPayload,
+  type PharmacyWhatsAppDocumentMessage,
+  type PharmacyWhatsAppTemplateMessage,
   type TransactionalEmailMessage,
   type WhatsAppDocumentMessage,
   type WhatsAppFreeformMessage,
 } from "./CommunicationOutbox.ts";
 import { dispatchSmsWhatsAppNotification } from "./SmsWhatsAppService.ts";
-import { whatsAppCloudApiService } from "./WhatsAppCloudApiService.ts";
+import { whatsAppCloudApiService, type MetaWhatsAppResponse } from "./WhatsAppCloudApiService.ts";
 import { NotificationLog } from "../models/NotificationLog.ts";
+import { Organization } from "../models/Organization.ts";
+import { UsageRecord } from "../models/UsageRecord.ts";
+import { Invoice } from "../models/Invoice.ts";
+import { PharmacyDeliveryChallan } from "../models/PharmacyDeliveryChallan.ts";
+import { PharmacyPurchaseOrder } from "../models/PharmacyPurchaseOrder.ts";
 import { emailProvider } from "../notifications/providers/emailProvider.ts";
 import { resolveWhatsAppAccount, recordWhatsAppCredentialError } from "./WhatsAppAccountService.ts";
 import { assertWhatsAppConsent, assertApprovedTemplate, isPermanentWhatsAppFailure } from "./WhatsAppSendPolicy.ts";
 import { claimWhatsAppIntent } from "./WhatsAppLedger.ts";
 import { patientCommunicationPolicy, CommunicationPolicyError } from './PatientCommunicationPolicy.ts';
+import { assertPharmacyWhatsAppEligible } from "./PharmacyCommunicationPolicy.ts";
+import { buildB2bInvoicePdf, buildDeliveryChallanPdf, buildPurchaseOrderPdf, buildRetailInvoicePdf } from "../utilities/b2bInvoicePdf.ts";
 import { recordCommunicationRecovery } from './CommunicationRecoveryService.ts';
 import { withTransaction } from '../utilities/transaction.ts';
 
@@ -34,6 +43,13 @@ const PERMANENT_COMMUNICATION_FAILURES = new Set([
   "INSUFFICIENT_CREDITS",
   "RECIPIENT_NOT_ON_WHATSAPP",
   "SMS provider is not configured",
+  "PHARMACY_RECIPIENT_PHONE_REQUIRED",
+  "COMMUNICATION_CONSENT_REQUIRED",
+  "COMMUNICATION_CHANNEL_DISABLED",
+  "COMMUNICATION_WORKSPACE_INACTIVE",
+  "COMMUNICATION_SUBJECT_UNAVAILABLE",
+  "COMMUNICATION_RECIPIENT_CHANGED",
+  "PHARMACY_DOCUMENT_NOT_FOUND",
 ]);
 
 class PermanentDeliveryError extends Error {}
@@ -106,6 +122,176 @@ export class OutboundMessageDeliveryWorker {
     return result.status;
   }
 
+  private async renderPharmacyDocumentPdf(payload: PharmacyWhatsAppDocumentMessage): Promise<Buffer> {
+    if (payload.documentKind === "retail_invoice" || payload.documentKind === "wholesale_invoice") {
+      const inv = await Invoice.findOne({
+        _id: payload.documentId,
+        organizationId: payload.organizationId,
+        locationId: payload.locationId,
+        kind: "pharmacy",
+        deletedAt: null,
+      }).lean();
+      if (!inv) throw new PermanentDeliveryError("PHARMACY_DOCUMENT_NOT_FOUND");
+      return payload.documentKind === "wholesale_invoice" ? buildB2bInvoicePdf(inv) : buildRetailInvoicePdf(inv);
+    }
+    if (payload.documentKind === "delivery_challan") {
+      const challan = await PharmacyDeliveryChallan.findOne({
+        _id: payload.documentId,
+        organizationId: payload.organizationId,
+        locationId: payload.locationId,
+      }).lean();
+      if (!challan) throw new PermanentDeliveryError("PHARMACY_DOCUMENT_NOT_FOUND");
+      return buildDeliveryChallanPdf(challan);
+    }
+    const order = await PharmacyPurchaseOrder.findOne({
+      _id: payload.documentId,
+      organizationId: payload.organizationId,
+      locationId: payload.locationId,
+    }).lean();
+    if (!order) throw new PermanentDeliveryError("PHARMACY_DOCUMENT_NOT_FOUND");
+    return buildPurchaseOrderPdf(order);
+  }
+
+  private async dispatchPharmacyWhatsApp(message: any) {
+    const payload = readEncryptedOutboundPayload<PharmacyWhatsAppDocumentMessage & PharmacyWhatsAppTemplateMessage>(message);
+    if (message.payload?.pharmacyReminderId && !(await mayDeliverPharmacyReminder(String(message.payload.pharmacyReminderId), String(message._id)))) {
+      throw new PermanentDeliveryError("Pharmacy reminder consent or authority changed");
+    }
+    const eligibility = await assertPharmacyWhatsAppEligible({
+      organizationId: payload.organizationId,
+      locationId: payload.locationId,
+      partyId: payload.partyId,
+      recipientPhone: payload.to,
+      expectedPhone: payload.to,
+      toggleKey: payload.toggleKey,
+      allowWithoutOptIn: payload.allowWithoutOptIn,
+    });
+    const key = `outbound:${message.idempotencyKey}`;
+    const existing = await NotificationLog.findOne({ idempotencyKey: key });
+    if (existing && ["accepted", "sent", "delivered", "read"].includes(existing.status)) return existing.status;
+    if (existing?.status === "sending" || existing?.errorReason === "AMBIGUOUS_NETWORK") throw new PermanentDeliveryError("AMBIGUOUS_NETWORK");
+
+    const account = await resolveWhatsAppAccount(payload.organizationId);
+    const windowOpen = await assertWhatsAppConsent(account, eligibility.phone);
+    const isDocument = message.kind === "whatsapp_document";
+    const sandbox = process.env.NODE_ENV === "test" || (process.env.WHATSAPP_SANDBOX_MODE === "true" && process.env.NODE_ENV !== "production");
+
+    const claim = await claimWhatsAppIntent(
+      key,
+      {
+        organizationId: payload.organizationId,
+        recipientPhone: eligibility.phone,
+        channel: "whatsapp",
+        templateId: payload.templateName || (isDocument ? "PHARMACY_DOCUMENT_SHARE" : "PHARMACY_TEMPLATE"),
+        messageContent: isDocument ? `[Pharmacy PDF: ${payload.filename}]` : payload.messageText || "[Pharmacy WhatsApp notification]",
+        status: "sending",
+      },
+      account,
+    );
+    if (!claim.claimed) return claim.log?.status;
+    const intent = claim.log!;
+
+    let charged = false;
+    if ((eligibility.org.whatsappConfig?.mode || "shared") === "shared") {
+      const reserved = await Organization.updateOne(
+        { _id: eligibility.org._id, "whatsappConfig.creditsBalance": { $gte: 1 } },
+        { $inc: { "whatsappConfig.creditsBalance": -1, "whatsappConfig.creditsUsedThisMonth": 1 } },
+      );
+      if (!reserved.modifiedCount) {
+        await NotificationLog.updateOne({ _id: intent._id }, { $set: { status: "failed", errorReason: "INSUFFICIENT_CREDITS" } });
+        throw new PermanentDeliveryError("INSUFFICIENT_CREDITS");
+      }
+      charged = true;
+    }
+
+    let result: MetaWhatsAppResponse;
+    try {
+      if (isDocument) {
+        const buffer = await this.renderPharmacyDocumentPdf(payload);
+        if (!windowOpen && !sandbox) {
+          await assertApprovedTemplate(account, payload.templateName, process.env.META_WHATSAPP_LANG || "en", payload.parameters.length);
+          const mediaId = await whatsAppCloudApiService.uploadMediaBuffer({
+            account,
+            buffer,
+            mimeType: "application/pdf",
+            filename: payload.filename,
+          });
+          result = await whatsAppCloudApiService.sendTemplateMessage({
+            to: eligibility.phone,
+            templateName: payload.templateName,
+            parameters: payload.parameters,
+            headerDocument: { id: mediaId, filename: payload.filename },
+            credentials: account,
+          });
+        } else {
+          result = await whatsAppCloudApiService.sendDocumentMessage({
+            to: eligibility.phone,
+            documentUrl: "",
+            filename: payload.filename,
+            caption: payload.caption,
+            buffer,
+            credentials: account,
+          });
+        }
+      } else if (windowOpen) {
+        result = await whatsAppCloudApiService.sendFreeformTextMessage({
+          to: eligibility.phone,
+          text: payload.messageText,
+          credentials: account,
+        });
+      } else {
+        if (!sandbox) {
+          await assertApprovedTemplate(account, payload.templateName, process.env.META_WHATSAPP_LANG || "en", payload.parameters.length);
+        }
+        result = await whatsAppCloudApiService.sendTemplateMessage({
+          to: eligibility.phone,
+          templateName: payload.templateName,
+          parameters: payload.parameters,
+          credentials: account,
+        });
+      }
+    } catch (err: any) {
+      result = {
+        success: false,
+        status: "failed",
+        errorReason: err?.message || "PHARMACY_WHATSAPP_DISPATCH_FAILED",
+      };
+    }
+
+    await recordWhatsAppCredentialError(account, result.errorCode);
+    await NotificationLog.updateOne(
+      { _id: intent._id },
+      {
+        $set: {
+          status: result.status,
+          providerMessageId: result.providerMessageId,
+          metaMessageId: result.providerMessageId,
+          errorReason: result.errorReason,
+          creditsDeducted: charged && (result.success || result.errorReason === "AMBIGUOUS_NETWORK") ? 1 : 0,
+        },
+      },
+    );
+    if (!result.success && result.errorReason !== "AMBIGUOUS_NETWORK" && charged) {
+      await Organization.updateOne(
+        { _id: eligibility.org._id },
+        { $inc: { "whatsappConfig.creditsBalance": 1, "whatsappConfig.creditsUsedThisMonth": -1 } },
+      );
+    }
+    if (payload.organizationId) {
+      await UsageRecord.findOneAndUpdate(
+        { organizationId: payload.organizationId },
+        { $inc: { [result.success ? "whatsappSentCount" : "whatsappFailedCount"]: 1 } },
+        { upsert: true },
+      );
+    }
+    if (!result.success) {
+      throw isPermanentWhatsAppFailure(result.errorReason) || PERMANENT_COMMUNICATION_FAILURES.has(result.errorReason || "")
+        ? new PermanentDeliveryError(result.errorReason)
+        : new Error(result.errorReason);
+    }
+    return result.status;
+  }
+
   private async processOne(): Promise<boolean> {
     const now = new Date();
     const lockedBy = crypto.randomUUID();
@@ -138,22 +324,28 @@ export class OutboundMessageDeliveryWorker {
         // cannot be revived by a later grant or described as provider acceptance.
         throw new CommunicationPolicyError('COMMUNICATION_LEGACY_REVIEW_REQUIRED');
       } else if (message.kind === "communication_template") {
-        const options = readCommunicationTemplate(message);
-        if (options.templateId !== 'OTP_VERIFICATION' && (!options.communicationContext?.recipientHash || !options.communicationContext?.consentEvidenceHash)) throw new CommunicationPolicyError('COMMUNICATION_LEGACY_REVIEW_REQUIRED');
-        const delivery = await dispatchSmsWhatsAppNotification(options);
-        if (!delivery) throw new CommunicationPolicyError('COMMUNICATION_CHANNEL_DISABLED');
-        deliveryStatus = delivery.status;
-        // A disabled channel is an intentional suppression, not a retryable
-        // provider failure. Failed provider/consent outcomes carry a log reason.
-        if (delivery?.status === "failed") {
-          const failure = new Error(delivery.errorReason || "Communication provider rejected delivery");
-          if (PERMANENT_COMMUNICATION_FAILURES.has(delivery.errorReason || "") || isPermanentWhatsAppFailure(delivery.errorReason)) {
-            throw new PermanentDeliveryError(failure.message);
+        if (message.payload?.domain === "pharmacy") {
+          deliveryStatus = (await this.dispatchPharmacyWhatsApp(message)) || "accepted";
+        } else {
+          const options = readCommunicationTemplate(message);
+          if (options.templateId !== 'OTP_VERIFICATION' && (!options.communicationContext?.recipientHash || !options.communicationContext?.consentEvidenceHash)) throw new CommunicationPolicyError('COMMUNICATION_LEGACY_REVIEW_REQUIRED');
+          const delivery = await dispatchSmsWhatsAppNotification(options);
+          if (!delivery) throw new CommunicationPolicyError('COMMUNICATION_CHANNEL_DISABLED');
+          deliveryStatus = delivery.status;
+          // A disabled channel is an intentional suppression, not a retryable
+          // provider failure. Failed provider/consent outcomes carry a log reason.
+          if (delivery?.status === "failed") {
+            const failure = new Error(delivery.errorReason || "Communication provider rejected delivery");
+            if (PERMANENT_COMMUNICATION_FAILURES.has(delivery.errorReason || "") || isPermanentWhatsAppFailure(delivery.errorReason)) {
+              throw new PermanentDeliveryError(failure.message);
+            }
+            throw failure;
           }
-          throw failure;
         }
       } else if (message.kind === "whatsapp_document" || message.kind === "whatsapp_freeform") {
-        deliveryStatus = await this.dispatchDirectWhatsApp(message) || 'accepted';
+        deliveryStatus = (message.payload?.domain === "pharmacy"
+          ? await this.dispatchPharmacyWhatsApp(message)
+          : await this.dispatchDirectWhatsApp(message)) || 'accepted';
       } else if (message.kind === "transactional_email") {
         if (message.payload.pharmacyReminderId && !await mayDeliverPharmacyReminder(String(message.payload.pharmacyReminderId), String(message._id))) throw new PermanentDeliveryError("Pharmacy reminder consent or authority changed");
         const email = readEncryptedOutboundPayload<TransactionalEmailMessage>(message);

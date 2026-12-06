@@ -3,7 +3,6 @@ import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import { PharmacyOnboardingRequest } from "../models/PharmacyOnboardingRequest.ts";
 import { User } from "../models/User.ts";
-import { SaaSPlan } from "../models/SaaSPlan.ts";
 import { Subscription } from "../models/Subscription.ts";
 import { Location } from "../models/Location.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
@@ -12,7 +11,7 @@ import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts
 import { otpService } from "./OtpService.ts";
 import { provisionOrganization } from "./OrganizationProvisioningService.ts";
 import { onboardingInput, onboardingProof } from "../schemas/pharmacyOnboarding.ts";
-import { pharmacyTrialOption as publicOption, loadPublishedPharmacyTrial as publishedPlan, pinPublishedPharmacyTrial, pharmacyTrialInitializer } from "./PharmacyTrialService.ts";
+import { loadPublishedPharmacyTrial as publishedPlan, pinPublishedPharmacyTrial, pharmacyTrialInitializer } from "./PharmacyTrialService.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
 
@@ -20,11 +19,6 @@ const hash = (value: string) => crypto.createHash("sha256").update(value).digest
 const proofError = () => new CommandError(401, "Setup proof is unavailable or expired. Sign in to a completed workspace, or begin a fresh verified request");
 const context = (request: any) => `pharmacy-onboarding:${request.id}:${request.setupTokenHash}`;
 function requireTransaction(session: mongoose.ClientSession | null): asserts session is mongoose.ClientSession { if (!session?.inTransaction()) throw new CommandError(503, "Verified business setup requires a transaction-capable database"); }
-export async function pharmacyOnboardingOptions() {
-  const plans = await SaaSPlan.find({ status: "active", commercialFamily: "location_products", selfServicePharmacy: true }).sort({ displayOrder: 1, _id: 1 }).limit(20);
-  const items = []; for (const plan of plans) { try { items.push(publicOption(plan)); } catch { /* An invalid catalogue is unavailable, never a fabricated offer. */ } }
-  return { items };
-}
 async function readiness() {
   try {
     const indexes = await PharmacyOnboardingRequest.collection.listIndexes().toArray();

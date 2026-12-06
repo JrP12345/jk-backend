@@ -14,6 +14,7 @@ const schema = new Schema({
     required: true,
   },
   providerMode: { type: String, enum: ["blocked", "manual_portal", "gsp_api"] },
+  gatewayEnvironment: { type: String, enum: ["sandbox", "production"] },
   irn: { type: String, trim: true },
   ackNo: { type: String, trim: true },
   ackDt: { type: String, trim: true },
@@ -34,6 +35,12 @@ const schema = new Schema({
   cancelReasonCode: { type: String, enum: ["1", "2", "3", "4"] },
   cancelRemarks: { type: String, maxlength: 200 },
   cancelledAt: { type: Date },
+  returnEwbApplicable: { type: Boolean, default: false },
+  returnEwbMandatoryReason: { type: String, maxlength: 200 },
+  returnEwbMode: { type: String, enum: ["none", "buyer_ewb", "seller_ewb", "manual_portal"] },
+  returnEwbNo: { type: String, trim: true },
+  returnEwbDate: { type: String, trim: true },
+  returnEwbValidUntil: { type: String, trim: true },
   updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
 }, { timestamps: true });
 

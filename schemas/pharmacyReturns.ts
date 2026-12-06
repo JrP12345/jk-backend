@@ -10,10 +10,20 @@ export function pharmacyReturnInput(raw: unknown, commit = false) {
     "confirmedQuarantine",
     "confirmedInspection",
     "noteKind",
+    "returnEwbNo",
+    "returnEwbMode",
     ...(commit ? ["expectedReturnRevision", "expectedPaymentRevision", "expectedCreditPaise"] : []),
     "organizationId",
     "organization_id",
   ]);
+  const returnEwbNo = typeof body.returnEwbNo === "string" && body.returnEwbNo.trim() ? body.returnEwbNo.trim() : undefined;
+  if (returnEwbNo && !/^[0-9]{12}$/.test(returnEwbNo)) {
+    throw new CommandError(400, "Return E-Way Bill number must be a valid 12-digit NIC EWB number");
+  }
+  const returnEwbMode = body.returnEwbMode === undefined ? undefined : String(body.returnEwbMode);
+  if (returnEwbMode !== undefined && !["none", "buyer_ewb", "seller_ewb", "manual_portal"].includes(returnEwbMode)) {
+    throw new CommandError(400, "Return E-Way Bill responsibility mode is invalid");
+  }
   if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 100) {
     throw new CommandError(400, "Select 1 to 100 returned source lots");
   }
@@ -68,6 +78,8 @@ export function pharmacyReturnInput(raw: unknown, commit = false) {
     ...(body.confirmedQuarantine === true ? { confirmedQuarantine: true as const } : {}),
     ...(body.confirmedInspection === true ? { confirmedInspection: true as const } : {}),
     ...(noteKind ? { noteKind: noteKind as "gst_credit_note" | "commercial_credit_note" } : {}),
+    ...(returnEwbNo ? { returnEwbNo } : {}),
+    ...(returnEwbMode ? { returnEwbMode: returnEwbMode as "none" | "buyer_ewb" | "seller_ewb" | "manual_portal" } : {}),
     lines,
     ...(commit ? { expectedReturnRevision: whole(body.expectedReturnRevision, "return revision", Number.MAX_SAFE_INTEGER - 1), expectedPaymentRevision: whole(body.expectedPaymentRevision, "payment revision", Number.MAX_SAFE_INTEGER - 1), expectedCreditPaise: whole(body.expectedCreditPaise, "confirmed credit") } : {}),
   };

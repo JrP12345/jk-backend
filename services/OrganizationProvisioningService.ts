@@ -19,8 +19,9 @@ import { getFrontendBaseUrl } from "../utilities/config.ts";
 
 export interface OrganizationProvisionInput {
   org_name: string; city: string; admin_name: string; admin_email: string; admin_password: string; plan?: string;
+  flatPlanId?: string;
   address?: string; org_phone?: string; org_email?: string; description?: string; image_url?: string; logo_url?: string; timings?: string; working_days?: string; trialDays?: number; admin_phone?: string;
-  location_name?: string; location_city?: string; location_address?: string; location_phone?: string; location_email?: string; facilityType?: string;
+  location_name?: string; location_city?: string; location_address?: string; location_phone?: string; location_email?: string; facilityType?: string; isPublished?: boolean;
   taxId?: string; licenseNumber?: string; countryCode?: CountryCode; currency?: string; timezone?: string; sendWelcomeEmail?: boolean;
 }
 export interface OrganizationProvisionOptions { verifiedOwnerUserId?: string; workspaceProfile?: "clinic" | "pharmacy";
@@ -30,8 +31,18 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
   return withTransaction(async session => {
       // Plans and quotas are commercial entitlements. Only a platform root can
       // select a plan, and no caller can set quotas directly through onboarding.
-      const selectedPlan = input.plan || "starter";
-      const configuredPlan = await SaaSPlan.findOne({ slug: selectedPlan, status: "active" }).lean();
+      if (input.flatPlanId && !session?.inTransaction()) {
+        throw new WorkspaceError(503, "Selected plan provisioning requires a transaction-capable database");
+      }
+      const explicitPlan = input.flatPlanId
+        ? await SaaSPlan.findOneAndUpdate({ _id: input.flatPlanId, status: "active", commercialFamily: { $exists: false } },
+          { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false }).lean()
+        : null;
+      if (input.flatPlanId && !explicitPlan) throw new WorkspaceError(409, "The selected subscription plan is no longer available. Choose an active flat plan.");
+      const selectedPlan = explicitPlan?.slug || input.plan || "starter";
+      const configuredPlan = explicitPlan || await SaaSPlan.findOne({ slug: selectedPlan, status: "active" }).lean();
+      const compatibilityTier = explicitPlan?.legacyTier ||
+        (["starter", "professional", "enterprise"].includes(selectedPlan) ? selectedPlan : "starter");
       const fallbackLimits = selectedPlan === "enterprise"
         ? { maxLocations: 99, maxDoctors: 999, maxStaff: 999 }
         : selectedPlan === "professional"
@@ -66,7 +77,7 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
         logo_url: logo_url || null,
         timings: timings || null,
         working_days: working_days || null,
-        plan: selectedPlan,
+        plan: compatibilityTier,
         ...planLimits,
         taxId: taxId?.trim() || undefined,
         licenseNumber: licenseNumber?.trim() || undefined,
@@ -101,11 +112,12 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
         organizationId: org._id,
         name: location_name?.trim() || org_name.trim(),
         facilityType: facilityType || null,
+        isPublished: input.isPublished === true,
         ...(facilityType === "pharmacy" ? { pharmacyCapability: { enabled: false, revision: 0 } } : {}),
         city: location_city?.trim() || city,
         address: location_address || address || null,
-        phone: location_phone || org_phone || admin_phone || null,
-        email: location_email || org_email || admin_email || null,
+        phone: location_phone || org_phone || null,
+        email: location_email || org_email || null,
         timings: timings || null,
       }, session);
 
@@ -132,7 +144,7 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
         severity: "success",
         organizationId: orgIdStr,
         actionUrl: "/dashboard",
-      });
+      }, session);
 
       if (sendWelcomeEmail !== false && admin_email && admin_password) {
         const portalUrl = `${getFrontendBaseUrl()}/login`;
@@ -148,6 +160,7 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
 
       return {
         organization: { id: orgIdStr, name: org_name, city },
+        location: { id: String(primaryLocation._id), name: primaryLocation.name, isPublished: primaryLocation.isPublished },
         user: { id: adminUser._id.toString(), name: adminUser.name, email: adminUser.email, role: adminUser.role, organization_id: orgIdStr },
       };
   });

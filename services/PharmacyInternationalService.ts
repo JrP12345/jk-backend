@@ -10,6 +10,8 @@ import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { loadActiveReservedBatchMap } from "./PharmacyInventoryService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { claimCashierDrawer } from "./CashierDrawerService.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
@@ -268,12 +270,21 @@ export async function issueInternationalCheckout(req: FastifyRequest, reply: Fas
       }
       if (med.stockQuantity < quantity) throw new CommandError(409, `Insufficient stock for ${med.name}`);
 
+      const now = new Date();
       let remaining = quantity;
+      const reservedByBatch = await loadActiveReservedBatchMap({
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        medicineIds: [String(med._id)],
+        session,
+      });
       const batches = await MedicineBatch.find({
         organizationId: scope.organizationId,
         locationId: scope.locationId,
         medicineId: med._id,
         stockOwnership: { $ne: "consignment" },
+        "saleControl.blocked": { $ne: true },
+        expiryDate: { $gt: now },
         status: "active",
         quantity: { $gt: 0 },
       })
@@ -282,28 +293,36 @@ export async function issueInternationalCheckout(req: FastifyRequest, reply: Fas
       const allocations: Array<{ batchId: mongoose.Types.ObjectId; beforeQuantity: number; afterQuantity: number; quantityDelta: number }> = [];
       for (const b of batches) {
         if (remaining <= 0) break;
-        const take = Math.min(remaining, b.quantity);
+        const available = Math.max(0, b.quantity - (reservedByBatch.get(String(b._id)) ?? 0));
+        if (available <= 0) continue;
+        const take = Math.min(remaining, available);
         const nextQty = b.quantity - take;
-        await MedicineBatch.updateOne(
-          { _id: b._id, quantity: b.quantity },
+        const batchUpd = await MedicineBatch.updateOne(
+          { _id: b._id, organizationId: scope.organizationId, locationId: scope.locationId, quantity: b.quantity, status: "active" },
           { $inc: { quantity: -take }, $set: { status: nextQty === 0 ? "depleted" : "active" } },
           { session },
         );
+        if (batchUpd.modifiedCount !== 1) throw new CommandError(409, `Batch stock changed concurrently for ${med.name}`);
         allocations.push({ batchId: b._id, beforeQuantity: b.quantity, afterQuantity: nextQty, quantityDelta: -take });
         remaining -= take;
       }
-      if (remaining > 0) throw new CommandError(409, `Insufficient active batch stock for ${med.name}`);
+      if (remaining > 0) throw new CommandError(409, `Insufficient active unreserved batch stock for ${med.name}`);
 
-      await Medicine.updateOne(
-        { _id: med._id },
-        { $inc: { stockQuantity: -quantity, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || new Date() } },
+      const medUpd = await Medicine.updateOne(
+        { _id: med._id, locationId: scope.locationId, deletedAt: null, stockQuantity: med.stockQuantity, stockRevision: med.stockRevision ?? 0 },
+        { $inc: { stockQuantity: -quantity, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || now } },
         { session },
       );
+      if (medUpd.modifiedCount !== 1) throw new CommandError(409, `Medicine stock changed concurrently for ${med.name}`);
       await appendStockMovement(med, "dispense", med.stockQuantity - quantity, allocations, session, {
         actorId: scope.actorId,
         notes: `International POS checkout (${ctx.countryCode}/${ctx.currency})`,
       });
 
+      const canOverrideRate = req.user?.role === "root" || await pharmacyRequestAllows(req, "overrideWholesalePrice") || await pharmacyRequestAllows(req, "manageCatalog");
+      if ((r?.unitMinorUnits !== undefined || r?.taxRateBps !== undefined) && !canOverrideRate) {
+        throw new CommandError(403, "Catalogue/price override permission is required to override international prices or tax rates");
+      }
       const unitMinor = r?.unitMinorUnits !== undefined
         ? whole(r.unitMinorUnits, "unit price minor units")
         : Math.round(Number((med as any).price || 0) * currencySpec.smallestUnitFactor);
@@ -460,17 +479,19 @@ export async function refundInternationalInvoice(req: FastifyRequest, reply: Fas
       organizationId: scope.organizationId,
       locationId: scope.locationId,
       documentVersion: 6,
+      deletedAt: null,
+      status: { $nin: ["cancelled", "refunded"] },
     }).session(session);
-    if (!inv) throw new CommandError(404, "International invoice not found");
-    const grossMinor = (inv as any).internationalTaxSnapshot?.grossMinorUnits || Math.round((inv.totalAmount || 0) * spec.smallestUnitFactor);
+    if (!inv) throw new CommandError(404, "International invoice not found or cannot be refunded");
+    const paidMinor = Math.round(Number(inv.amountPaid || 0) * spec.smallestUnitFactor);
     const alreadyRefunded = inv.refundedPaise || 0;
-    if (alreadyRefunded + refundMinor > grossMinor) {
-      throw new CommandError(409, "Refund exceeds remaining invoice total");
+    if (alreadyRefunded + refundMinor > paidMinor) {
+      throw new CommandError(409, "Refund exceeds paid amount collected on this invoice");
     }
 
     inv.refundedPaise = alreadyRefunded + refundMinor;
     inv.paymentRevision = (inv.paymentRevision || 0) + 1;
-    if (inv.refundedPaise >= grossMinor) inv.status = "refunded";
+    if (inv.refundedPaise >= paidMinor) inv.status = "refunded";
     await inv.save({ session });
 
     const refundedAt = new Date();

@@ -16,12 +16,14 @@ export async function canCreateLocationBooking(locationId: string, requirePublis
   return canCreateOrganizationBooking(location.organizationId.toString(), locationId);
 }
 
-export async function canCreateOrganizationBooking(organizationId: string, locationId?: string): Promise<boolean> {
+export async function canCreateOrganizationBooking(organizationId: string, locationId?: string, options?: { readOnly?: boolean }): Promise<boolean> {
   if (!mongoose.Types.ObjectId.isValid(organizationId)) return false;
   const organization = await Organization.findById(organizationId).select("isActive status").lean();
   if (!organization || organization.isActive === false || organization.status === "inactive") return false;
-  const subscription = await subscriptionService.getOrInitializeSubscription(organizationId);
-  if (!subscription.planId || !subscriptionAllowsBooking(subscription)) return false;
+  const subscription = options?.readOnly
+    ? await Subscription.findOne({ organizationId }).sort({ createdAt: 1, _id: 1 }).populate("planId").lean()
+    : await subscriptionService.getOrInitializeSubscription(organizationId);
+  if (!subscription?.planId || !subscriptionAllowsBooking(subscription)) return false;
   if (!subscription.commercialQuote && !isProductPlan(subscription.planId)) return true;
   const entitlement = await getOrganizationProductEntitlements(organizationId);
   return entitlement.active && (locationId ? entitlement.clinicLocationIds.includes(locationId) : entitlement.clinicLocationIds.length > 0);

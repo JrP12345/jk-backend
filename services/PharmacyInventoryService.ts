@@ -2,6 +2,7 @@ import { recordDocumentSaveAudit } from "../utilities/auditPlugin.ts";
 import mongoose from "mongoose";
 import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
+import { PharmacyStockReservation } from "../models/PharmacyStockReservation.ts";
 import { prepareRestrictedSupply, recordRestrictedSupply, type RestrictedSupplyContext } from "./PharmacyRestrictedSupply.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { PharmacyInventoryError, requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
@@ -41,10 +42,47 @@ export async function prepareCounterStock(medicine: CounterMedicine, scope: { or
   return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, inventory, undefined, undefined, batchAllocations);
 }
 
+export async function loadActiveReservedBatchMap(params: {
+  organizationId: string;
+  locationId: string;
+  medicineIds: Array<string | mongoose.Types.ObjectId>;
+  excludeSourceId?: string;
+  session?: mongoose.ClientSession | null;
+}) {
+  const { organizationId, locationId, medicineIds, excludeSourceId, session } = params;
+  const reservedByBatch = new Map<string, number>();
+  if (!medicineIds.length) return reservedByBatch;
+  const rows = await PharmacyStockReservation.find({
+    organizationId,
+    locationId,
+    medicineId: { $in: medicineIds },
+    status: "active",
+    expiresAt: { $gt: new Date() },
+    ...(excludeSourceId && mongoose.isValidObjectId(excludeSourceId)
+      ? { sourceId: { $ne: new mongoose.Types.ObjectId(excludeSourceId) } }
+      : {}),
+  })
+    .select("batchId quantity")
+    .session(session ?? null)
+    .lean();
+  for (const row of rows) {
+    const key = String(row.batchId);
+    reservedByBatch.set(key, (reservedByBatch.get(key) ?? 0) + Number(row.quantity || 0));
+  }
+  return reservedByBatch;
+}
+
 /** Read the usual counter cart in one bounded query, preserving the per-product review limit. */
-export async function createCounterStockPreparer(medicines: CounterMedicine[], scope: { organizationId: string; locationId: string }, session: mongoose.ClientSession | null, retain = false, validateLot = createCapturedLotValidator(), batchPersistence = false, auditAuthority?: { actorId: string; organizationId: string }) {
+export async function createCounterStockPreparer(medicines: CounterMedicine[], scope: { organizationId: string; locationId: string }, session: mongoose.ClientSession | null, retain = false, validateLot = createCapturedLotValidator(), batchPersistence = false, auditAuthority?: { actorId: string; organizationId: string }, excludeReservationSourceId?: string) {
   if (batchPersistence && (!retain || !auditAuthority || auditAuthority.organizationId !== scope.organizationId || !mongoose.isValidObjectId(auditAuthority.actorId))) throw new PharmacyInventoryError("Counter batch writes require the original actor and organization");
   const inventory = medicines.length > 1 ? await MedicineBatch.find({ medicineId: { $in: medicines.map(medicine => medicine._id) } }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(5001).session(session) : null;
+  const reservedByBatch = await loadActiveReservedBatchMap({
+    organizationId: scope.organizationId,
+    locationId: scope.locationId,
+    medicineIds: medicines.map(m => m._id),
+    excludeSourceId: excludeReservationSourceId,
+    session,
+  });
   // A truncated shared result must never be interpreted as complete stock. Large
   // histories retain the existing individual bounded reads and reconciliation.
   const grouped = inventory && inventory.length <= 5000 ? new Map<string, CounterBatch[]>() : null;
@@ -58,7 +96,7 @@ export async function createCounterStockPreparer(medicines: CounterMedicine[], s
   const prepare = async (medicine: CounterMedicine, quantity: number, batchAllocations?: CounterBatchAllocation[]) => {
     if (!owned.has(medicine) || session && (!session.inTransaction() || transaction !== transactionIdentity(session))) throw new PharmacyInventoryError("Counter stock read changed; refresh the sale");
     const rows = grouped ? grouped.get(String(medicine._id)) || [] : await MedicineBatch.find({ medicineId: medicine._id }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(5001).session(session);
-    return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, rows, locationPin, batchWrites, batchAllocations);
+    return prepareCounterInventory(medicine, scope, quantity, session, retain, validateLot, rows, locationPin, batchWrites, batchAllocations, reservedByBatch);
   };
   return Object.assign(prepare, { commitBatches: async () => {
     if (!batchWrites?.size) return;
@@ -78,13 +116,14 @@ export async function createCounterStockPreparer(medicines: CounterMedicine[], s
   } });
 }
 
-function prepareCounterInventory(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain: boolean, validateLot: ReturnType<typeof createCapturedLotValidator>, inventory: CounterBatch[], locationPin?: { done: boolean }, batchWrites?: CounterBatchWrites, batchAllocations?: CounterBatchAllocation[]) {
+function prepareCounterInventory(medicine: CounterMedicine, scope: { organizationId: string; locationId: string }, quantity: number, session: mongoose.ClientSession | null, retain: boolean, validateLot: ReturnType<typeof createCapturedLotValidator>, inventory: CounterBatch[], locationPin?: { done: boolean }, batchWrites?: CounterBatchWrites, batchAllocations?: CounterBatchAllocation[], reservedByBatch?: Map<string, number>) {
   assertSaleAllowed(medicine);
   if (String(medicine.locationId) !== scope.locationId || medicine.deletedAt) throw new PharmacyInventoryError("Medicine is not assigned to the selected location", 404);
   if (!inventory.length || inventory.length > 5000 || inventory.some(lot => lot.lotVersion !== 1 || String(lot.locationId) !== scope.locationId || String(lot.organizationId) !== scope.organizationId)) throw new CommandError(409, "Counter stock needs captured owned lots within the review bound");
   for (const lot of inventory) validateLot(lot, medicine.unitDefinition, scope.organizationId);
   if (!Number.isSafeInteger(medicine.stockQuantity) || medicine.stockQuantity < 0 || inventory.reduce((sum, lot) => sum + BigInt(lot.quantity), 0n) !== BigInt(medicine.stockQuantity)) throw new CommandError(409, "Counter lot and aggregate stock do not reconcile");
   const now = new Date(), batches = inventory.filter(batch => !saleBlocked(batch) && batch.status === "active" && batch.expiryDate > now && batch.quantity > 0);
+  const availQty = (batch: CounterBatch) => Math.max(0, batch.quantity - (reservedByBatch?.get(String(batch._id)) ?? 0));
   const selected: Array<{ batch: CounterBatch; quantity: number }> = [];
   if (batchAllocations?.length) {
     const byId = new Map(batches.map(batch => [String(batch._id), batch]));
@@ -96,8 +135,8 @@ function prepareCounterInventory(medicine: CounterMedicine, scope: { organizatio
       }
       seen.add(allocation.batchId);
       const batch = byId.get(allocation.batchId);
-      if (!batch || batch.quantity < allocation.quantity) {
-        throw new CommandError(409, `Selected batch for ${medicine.name} is unavailable, expired, blocked, or has insufficient stock`);
+      if (!batch || availQty(batch) < allocation.quantity) {
+        throw new CommandError(409, `Selected batch for ${medicine.name} is unavailable, expired, blocked, reserved, or has insufficient stock`);
       }
       selected.push({ batch, quantity: allocation.quantity });
       sum += allocation.quantity;
@@ -109,7 +148,9 @@ function prepareCounterInventory(medicine: CounterMedicine, scope: { organizatio
     let remaining = quantity;
     for (const batch of batches) {
       if (!remaining) break;
-      const take = Math.min(remaining, batch.quantity); selected.push({ batch, quantity: take }); remaining -= take;
+      const avail = availQty(batch);
+      if (avail <= 0) continue;
+      const take = Math.min(remaining, avail); selected.push({ batch, quantity: take }); remaining -= take;
     }
     if (remaining) throw new CommandError(409, "Insufficient eligible batch stock; refresh the sale");
   }
@@ -357,7 +398,14 @@ export async function dispenseMedicineFEFO(
       }] };
     }
 
-    const structuredQuantity = batches.reduce((total, batch) => total + batch.quantity, 0);
+    const orgIdStr = auditContext?.organizationId ? String(auditContext.organizationId) : undefined;
+    const directReservedByBatch = !prepared && batches.length > 0 && orgIdStr
+      ? await loadActiveReservedBatchMap({ organizationId: orgIdStr, locationId, medicineIds: [medicineId], excludeSourceId: (auditContext as { reservationSourceId?: string } | undefined)?.reservationSourceId, session })
+      : undefined;
+    const availForDirectBatch = (batch: CounterBatch) => Math.max(0, batch.quantity - (directReservedByBatch?.get(String(batch._id)) ?? 0));
+    const structuredQuantity = prepared
+      ? batches.reduce((total, batch) => total + batch.quantity, 0)
+      : batches.reduce((total, batch) => total + availForDirectBatch(batch), 0);
     if (structuredQuantity < dispenseQuantity) {
       throw new PharmacyInventoryError(`Insufficient batch stock. Required: ${dispenseQuantity}, Available: ${structuredQuantity}`, 409);
     }
@@ -376,7 +424,9 @@ export async function dispenseMedicineFEFO(
       let remainingToDispense = dispenseQuantity;
       for (const batch of batches) {
         if (remainingToDispense <= 0) break;
-        const qtyFromThisBatch = Math.min(batch.quantity, remainingToDispense);
+        const cap = prepared ? batch.quantity : availForDirectBatch(batch);
+        if (cap <= 0) continue;
+        const qtyFromThisBatch = Math.min(cap, remainingToDispense);
         allocationsToDeduct.push({ batch, quantity: qtyFromThisBatch });
         remainingToDispense -= qtyFromThisBatch;
       }

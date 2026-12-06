@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import { app } from "../index.ts";
 import { User } from "../models/User.ts";
 import { ImagingStudy } from "../models/ImagingStudy.ts";
+import { Patient } from "../models/Patient.ts";
 
 describe("Radiology & PACS Imaging Integration Tests", () => {
   let adminCookies: string[] = [];
@@ -61,9 +62,21 @@ describe("Radiology & PACS Imaging Integration Tests", () => {
     expect(patientRes.statusCode).toBe(201);
     patientCookies = patientRes.headers["set-cookie"] as string[];
     const patientUserId = JSON.parse(patientRes.body).data.user.id;
-    const { Patient } = await import("../models/Patient.ts");
     const patientDoc = await Patient.findOne({ userId: patientUserId });
     patientId = patientDoc!._id.toString();
+  });
+
+  it("leaves an unlinked patient and study records unchanged when registration PACS is unconfigured", async () => {
+    const patient = await Patient.create({ name: "Unlinked imaging fixture", accountType: "walkin" });
+    vi.stubEnv("PACS_BASE_URL", "");
+    vi.stubEnv("NODE_ENV", "development");
+    const res = await app.inject({
+      method: "POST", url: "/api/radiology/studies", headers: { cookie: adminCookies.join("; ") },
+      payload: { locationId, patientId: patient.id, modality: "DX", studyDescription: "Training imaging order" },
+    });
+    expect(res.statusCode, res.body).toBe(503);
+    expect((await Patient.findById(patient.id).lean())?.organizationId).toBeUndefined();
+    expect(await ImagingStudy.countDocuments({ patientId: patient.id })).toBe(0);
   });
 
   it("should create a PACS DICOM imaging study request via POST /api/radiology/studies", async () => {

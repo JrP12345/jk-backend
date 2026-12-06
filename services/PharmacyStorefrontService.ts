@@ -17,6 +17,7 @@ import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { object, identifier, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { publicPharmacyFlags } from "../utilities/publicPharmacy.ts";
 import { isModuleEnabledForOrganization } from "../utilities/moduleAccess.ts";
+import { medicineSearchFilter } from "../utilities/pharmacySearch.ts";
 export { publicPharmacyFlags } from "../utilities/publicPharmacy.ts";
 
 export async function publicPharmacyLocation(slug: string) {
@@ -47,15 +48,15 @@ export async function publicRetailAllowsScheduleC(organizationId: string | Types
     stateCode: profile.stateCode,
   }).eligible;
 }
-export const ordinaryPublicProducts = (locationId: string | Types.ObjectId, scheduleCAllowed = false): QueryFilter<InferSchemaType<typeof Medicine.schema>> => ({ locationId, deletedAt: null, "saleControl.blocked": { $ne: true }, ...(scheduleCAllowed ? {} : { requiresScheduleC: { $ne: true } }), scheduleType: "general", "dispensingReview.scheduleType": "general", "dispensingReview.confirmedAt": { $type: "date" }, "dispensingReview.confirmedBy": { $type: "objectId" }, "dispensingReview.reviewReference": { $type: "string", $ne: "" }, dispensingRevision: { $gte: 1 }, "unitDefinition.version": { $gte: 1 } });
+export const ordinaryPublicProducts = (locationId: string | Types.ObjectId, scheduleCAllowed = false): QueryFilter<InferSchemaType<typeof Medicine.schema>> => ({ locationId, deletedAt: null, "saleControl.blocked": { $ne: true }, ...(scheduleCAllowed ? {} : { requiresScheduleC: { $ne: true } }), scheduleType: { $in: ["general", "otc"] }, $expr: { $eq: ["$dispensingReview.scheduleType", "$scheduleType"] }, "dispensingReview.confirmedAt": { $type: "date" }, "dispensingReview.confirmedBy": { $type: "objectId" }, "dispensingReview.reviewReference": { $type: "string", $ne: "" }, dispensingRevision: { $gte: 1 }, "unitDefinition.version": { $gte: 1 } });
 export async function publicMedicinePage(req: FastifyRequest) {
   const query = object(req.query, ["search", "cursor"]), location = await publicPharmacyLocation((req.params as { slug: string }).slug);
   const scheduleCAllowed = await publicRetailAllowsScheduleC(location.organizationId, location._id);
-  const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100), prefix = new RegExp(`^${search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i");
-  const rows = await Medicine.find({ ...ordinaryPublicProducts(location._id, scheduleCAllowed), ...(search ? { $or: [{ name: prefix }, { genericName: prefix }] } : {}), ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select("name genericName strength unitDefinition").sort({ _id: 1 }).limit(26).lean();
+  const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100);
+  const rows = await Medicine.find({ ...ordinaryPublicProducts(location._id, scheduleCAllowed), ...(search.trim() ? medicineSearchFilter(search.trim()) : {}), ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}) }).select("name genericName strength manufacturer unitDefinition").sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
   const items = rows.slice(0, 25), available = await MedicineBatch.distinct("medicineId", { organizationId: location.organizationId, locationId: location._id, medicineId: { $in: items.map(item => item._id) }, status: "active", "saleControl.blocked": { $ne: true }, lotVersion: 1, quantity: { $gt: 0 }, expiryDate: { $gt: new Date() } });
   const ids = new Set(location.pharmacyCapability?.inventoryMode === "billing_only" ? [] : available.map(String));
-  return { location: { id: location.id, name: location.name }, ...publicPharmacyFlags(location), items: items.map(item => ({ id: String(item._id), name: item.name, genericName: item.genericName, strength: item.strength || "", baseUnit: item.unitDefinition!.baseUnit, unitVersion: item.unitDefinition!.version, availabilityKnown: location.pharmacyCapability?.inventoryMode !== "billing_only", available: ids.has(String(item._id)) })), nextCursor: rows.length > 25 ? String(items.at(-1)!._id) : null };
+  return { location: { id: location.id, name: location.name }, ...publicPharmacyFlags(location), items: items.map(item => ({ id: String(item._id), name: item.name, genericName: item.genericName, strength: item.strength || "", manufacturer: item.manufacturer || "", baseUnit: item.unitDefinition!.baseUnit, packUnit: item.unitDefinition!.packUnit, unitsPerPack: item.unitDefinition!.unitsPerPack, unitVersion: item.unitDefinition!.version, availabilityKnown: location.pharmacyCapability?.inventoryMode !== "billing_only", available: ids.has(String(item._id)) })), nextCursor: rows.length > 25 ? String(items.at(-1)!._id) : null };
 }
 export async function readStorefrontSettings(req: FastifyRequest) {
   const caps = await pharmacyCapabilities(req, identifier((req.params as { locationId: string }).locationId));

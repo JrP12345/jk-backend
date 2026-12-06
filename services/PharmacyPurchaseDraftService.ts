@@ -14,6 +14,7 @@ import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { normalizeUnitDefinition, toBaseUnits } from "../utilities/medicineCatalogue.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
+import { evaluatePurchaseDraftVariance } from "./PharmacySupplierContractService.ts";
 import { partyInput, draftInput, identifier } from "../schemas/pharmacyPurchases.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
 
@@ -107,9 +108,11 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
     if (current && (current.status !== "draft" || current.revision !== input.expectedRevision)) throw new CommandError(409, "Purchase draft changed; reload before saving");
     if (current?.linkedTransferId) throw new CommandError(409, "Transfer purchase facts are captured from the dispatch; resolve them through the transfer workflow");
     if (current?.purchaseOrderId && String(current.purchaseOrderId) !== input.purchaseOrderId) throw new CommandError(409, "Retain the purchase order linked to this draft");
+    let linkedOrder: any = null;
     if (input.purchaseOrderId) {
       const order = await PharmacyPurchaseOrder.findOne({ _id: input.purchaseOrderId, organizationId: scope.organizationId, locationId: scope.locationId, supplierId: input.supplierId, state: { $nin: ["draft", "cancelled", "rejected", "closed"] } }).session(session);
       if (!order || input.lines.some(line => !order.lines.some(source => String(source.medicineId) === line.medicineId && source.unitSnapshot?.version === line.expectedUnitVersion))) throw new CommandError(409, "Choose exact products and units from an open order for this supplier and branch");
+      linkedOrder = order;
     }
     const supplier = (await scopedParty(req, input.supplierId, input.locationId)).party;
     const today = locationDateKey(new Date(), await getLocationTimezone(input.locationId));
@@ -150,7 +153,33 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
       lines: lines.map(line => ({ lineId: line.lineId, quantity: line.billedBaseUnits + line.freeBaseUnits,
         unitPrice: { numeratorPaise: line.baseAmountPaise, denominatorUnits: line.billedBaseUnits + line.freeBaseUnits },
         lineDiscountPaise: line.discountPaise, gstRateBps: line.gstRateBps })) });
-    const values = { ...fields, supplierSnapshot, lines, calculation, currency: "INR", updatedBy: scope.actorId };
+    const variance = await evaluatePurchaseDraftVariance({
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+      supplierId: input.supplierId,
+      invoiceDate: input.invoiceDate,
+      purchaseOrder: linkedOrder,
+      lines,
+      session,
+    });
+    const annotatedLines = lines.map(line => {
+      const match = variance.lineResults.find(row => row.lineId === line.lineId);
+      return match?.snapshot ? { ...line, varianceSnapshot: match.snapshot } : line;
+    });
+    const varianceApproval = variance.requiresApproval
+      ? {
+          status: "pending_approval" as const,
+          exceededCount: variance.exceededCount,
+          totalOverchargePaise: variance.totalOverchargePaise,
+          submittedAt: new Date(),
+          submittedBy: scope.actorId,
+        }
+      : {
+          status: "none" as const,
+          exceededCount: variance.exceededCount,
+          totalOverchargePaise: variance.totalOverchargePaise,
+        };
+    const values = { ...fields, supplierSnapshot, lines: annotatedLines, calculation, varianceApproval, currency: "INR", updatedBy: scope.actorId };
     if (current?.purchaseOrderId) delete values.purchaseOrderId;
     let result;
     if (current) {

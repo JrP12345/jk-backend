@@ -22,7 +22,9 @@ import { Organization } from "../models/Organization.ts";
 import { Location } from "../models/Location.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { assertControlledWorkflowAllowed, isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { hasOrdinaryCounterReview } from "../utilities/pharmacyCounterProduct.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
 type Scope = { organizationId: string; locationId: string; actorId: string };
@@ -88,15 +90,7 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
           line.quantity <= prescribed.quantity - prescribed.supplied
         : medicine.scheduleType === "general"),
     );
-    const ordinaryAllowed = Boolean(
-      !external &&
-      medicine.scheduleType === "general" &&
-      medicine.dispensingReview?.scheduleType === "general" &&
-      medicine.dispensingReview.confirmedAt &&
-      medicine.dispensingReview.confirmedBy &&
-      medicine.dispensingReview.reviewReference &&
-      medicine.dispensingRevision >= 1,
-    );
+    const ordinaryAllowed = !external && hasOrdinaryCounterReview(medicine);
     if (external ? !externalAllowed : !ordinaryAllowed) {
       throw new CommandError(409, external
         ? `${medicine.name} does not match the approved prescription or its remaining quantity. Review the prescription before supplying it.`
@@ -129,6 +123,17 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
         mrpPaise: batch.mrpPaise!, expiryPrecision: batch.expirySnapshot!.precision, expiryValue: batch.expirySnapshot!.value }));
     }
     const priced = pricePharmacySupply(medicine, allocations, issuer, todayKey), unit = medicine.unitDefinition;
+    for (const lot of allocations) {
+      await assertDpcoCeilingCompliance({
+        organizationId: scope.organizationId,
+        genericName: medicine.genericName || medicine.name,
+        strength: medicine.strength || undefined,
+        dosageForm: medicine.dosageFormText || medicine.category,
+        effectiveDateKey: todayKey,
+        unitSellingPaiseInclTax: Math.max(toPaise(lot.unitPrice), lot.mrpPaise),
+        gstRatePercent: priced.gstRate,
+      });
+    }
     captured.push({ calculationLineId: line.lineId, medicineId: medicine._id, description: medicine.name, quantity: line.quantity,
       unitSnapshot: normalizeUnitDefinition(unit, unit.version),
       ...priced, discountPaise: line.discountPaise, prescriptions: [], batches: billingOnly ? [] : allocations.map(({ batchId, batchNumber, quantity }) => ({ batchId, batchNumber, quantity })),

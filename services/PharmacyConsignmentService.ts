@@ -15,6 +15,9 @@ import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { resolveEffectiveMedicineTax, toPaise } from "../utilities/pharmacyTax.ts";
+import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 
 export async function receiveConsignmentInward(req: FastifyRequest, reply: FastifyReply) {
   const input = object(req.body, [
@@ -25,6 +28,8 @@ export async function receiveConsignmentInward(req: FastifyRequest, reply: Fasti
     "expiryDate",
     "quantity",
     "consignmentAuthRef",
+    "mrpPaise",
+    "sellingPricePaise",
     "organizationId",
     "organization_id",
   ]);
@@ -65,6 +70,28 @@ export async function receiveConsignmentInward(req: FastifyRequest, reply: Fasti
       stateCode: issuer.stateCode,
     });
 
+    let lineHsn = med.taxClassification?.hsnCode || med.hsnCode || "3004";
+    let lineGstRate = med.taxClassification?.gstRate ?? med.gstRate ?? 5;
+    try {
+      const eff = resolveEffectiveMedicineTax(med, todayKey);
+      lineHsn = eff.hsnCode;
+      lineGstRate = eff.gstRate;
+    } catch {
+      // Unreviewed products retain fallback rate while requiring review before outward billing.
+    }
+    const sellingPrice = Number((med as any).price || 0);
+    const sellingPricePaise = input.sellingPricePaise !== undefined
+      ? whole(input.sellingPricePaise, "consignment selling price (paise)")
+      : toPaise(sellingPrice);
+    const mrpPaise = input.mrpPaise !== undefined
+      ? whole(input.mrpPaise, "consignment MRP (paise)")
+      : undefined;
+    if (mrpPaise !== undefined && sellingPricePaise > mrpPaise) {
+      throw new CommandError(400, "Consignment selling price cannot exceed printed MRP");
+    }
+    const expiryIso = expiryDate.toISOString().slice(0, 10);
+    const unitSnapshot = med.unitDefinition ? normalizeUnitDefinition(med.unitDefinition, med.unitDefinition.version || 1) : undefined;
+
     const batch = await createWithSession(
       MedicineBatch,
       {
@@ -73,9 +100,20 @@ export async function receiveConsignmentInward(req: FastifyRequest, reply: Fasti
         medicineId: med._id,
         batchNumber,
         expiryDate,
+        expirySnapshot: {
+          precision: "day",
+          value: expiryIso,
+          timezone: await getLocationTimezone(scope.locationId),
+          cutoff: expiryDate,
+        },
+        ...(unitSnapshot ? { unitSnapshot } : {}),
         quantity,
-        sellingPrice: Number((med as any).price || 0),
+        sellingPrice: sellingPricePaise / 100,
+        sellingPricePaise,
+        ...(mrpPaise !== undefined ? { mrpPaise, mrp: mrpPaise / 100 } : {}),
         purchaseCost: 0, // Principal-owned: zero owned-stock acquisition cost
+        hsnCode: lineHsn,
+        gstRate: lineGstRate,
         receiptKind: "receipt",
         stockOwnership: "consignment",
         principalPartyId: principal._id,
@@ -84,6 +122,7 @@ export async function receiveConsignmentInward(req: FastifyRequest, reply: Fasti
       },
       session,
     );
+    await pinActivePharmacyLocation(scope.locationId, session, true, true);
 
     await Medicine.updateOne(
       { _id: med._id },

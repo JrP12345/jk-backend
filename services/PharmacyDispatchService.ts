@@ -4,6 +4,7 @@ import { Invoice } from "../models/Invoice.ts";
 import { PharmacyDeliveryChallan } from "../models/PharmacyDeliveryChallan.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyPurchaseReturnCompliance } from "../models/PharmacyPurchaseReturnCompliance.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { calendarDate, identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { buildDispatchPackingPdf } from "../utilities/b2bInvoicePdf.ts";
@@ -13,6 +14,7 @@ import {
   normalizePinCode,
   normalizeTransporterId,
   normalizeVehicleNumber,
+  parseEwbTimestampMs,
   STATE_CODE_REGEX,
   TRANSPORT_MODES,
   validateDispatchPartBCompleteness,
@@ -180,7 +182,11 @@ export function parseDispatchFields(raw: unknown, allowStatus = true): DispatchF
   };
 }
 
-export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "invoice" | "challan", rawId: string) {
+export async function updateDocumentDispatch(
+  req: FastifyRequest,
+  targetKind: "invoice" | "challan" | "purchase_return",
+  rawId: string,
+) {
   const scope = await purchaseScope(req, (req.body as any)?.locationId || (req.query as any)?.locationId);
   const id = identifier(rawId);
   const raw = req.body as Record<string, any>;
@@ -188,15 +194,37 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
   const fields = parseDispatchFields(raw, true);
 
   return withTransaction(async session => {
-    const Model = targetKind === "invoice" ? Invoice : PharmacyDeliveryChallan;
-    const record: any = await (Model as any).findOne({
-      _id: id,
-      organizationId: scope.organizationId,
-      locationId: scope.locationId,
-      ...(targetKind === "invoice" ? { kind: "pharmacy", documentVersion: 4, deletedAt: null } : {}),
-    }).session(session);
+    const Model =
+      targetKind === "invoice"
+        ? Invoice
+        : targetKind === "challan"
+          ? PharmacyDeliveryChallan
+          : PharmacyPurchaseReturnCompliance;
+    const filter =
+      targetKind === "purchase_return"
+        ? {
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            $or: [{ purchaseReturnId: id }, { _id: id }],
+          }
+        : {
+            _id: id,
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            ...(targetKind === "invoice" ? { kind: "pharmacy", documentVersion: 4, deletedAt: null } : {}),
+          };
+    const record: any = await (Model as any).findOne(filter).session(session);
 
-    if (!record) throw new CommandError(404, `${targetKind === "invoice" ? "Wholesale B2B invoice" : "Delivery challan"} not found`);
+    if (!record) {
+      throw new CommandError(
+        404,
+        targetKind === "invoice"
+          ? "Wholesale B2B invoice not found"
+          : targetKind === "challan"
+            ? "Delivery challan not found"
+            : "Supplier return compliance record not found",
+      );
+    }
     if (["cancelled", "refunded", "returned"].includes(record.status)) {
       throw new CommandError(409, "Cancelled, refunded, or returned documents cannot be dispatched");
     }
@@ -208,7 +236,7 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
 
     const nextStatus = (fields.status || currentDisp.status || "not_dispatched") as DispatchStatus;
     if (record.transferId && ["dispatched", "in_transit", "delivered"].includes(nextStatus)) throw new CommandError(409, "Use the transfer custody stage to dispatch transfer stock");
-    if (fields.shippingStateCode) {
+    if (fields.shippingStateCode && targetKind !== "purchase_return") {
       const partyId = targetKind === "invoice" ? record.customerSnapshot?.partyId : record.buyerSnapshot?.partyId;
       if (partyId) {
         const buyer = await PharmacyParty.findOne({ _id: partyId, organizationId: scope.organizationId })
@@ -273,31 +301,90 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
           );
         }
       }
-      if (record.eWayBill?.applicable) {
+      if (record.eWayBill?.applicable && !record.eWayBill?.coveredByChallanEwbNo) {
         const enforceEwb = profile?.complianceConfig?.enforceEwbBeforeDispatch ?? true;
         if (enforceEwb) {
+          if (record.eWayBill.status === "reconciliation_required") {
+            throw new CommandError(
+              409,
+              "Dispatch blocked: E-Way Bill generation outcome is uncertain; reconcile with GST portal before moving goods.",
+            );
+          }
           if (!record.eWayBill.ewbNo || !["generated", "part_b_pending"].includes(record.eWayBill.status)) {
             throw new CommandError(
               409,
               "Dispatch blocked: mandatory GST E-Way Bill (Part A) must be generated before moving goods.",
             );
           }
+          const validUntilMs = parseEwbTimestampMs(record.eWayBill.validUntil);
+          const alreadyDispatched = ["dispatched", "in_transit"].includes(currentDisp.status || "");
+          if (validUntilMs !== null && validUntilMs < Date.now() && !(alreadyDispatched && nextStatus === "delivered")) {
+            throw new CommandError(
+              409,
+              `Dispatch blocked: E-Way Bill validity expired (${record.eWayBill.validUntil}). Extend E-Way Bill validity before dispatching or continuing transit.`,
+            );
+          }
           const partBErrs = validateDispatchPartBCompleteness(merged);
           if (partBErrs.length) {
             throw new CommandError(409, `Dispatch blocked: ${partBErrs[0]}`);
           }
-          if (record.eWayBill.providerMode === "gsp_api" && record.eWayBill.status === "part_b_pending") {
-            throw new CommandError(409, "Dispatch blocked: sync E-Way Bill Part B vehicle/conveyance update with GSP portal before dispatching.");
+          if (["gsp_api", "irp_integrated"].includes(record.eWayBill.providerMode) && record.eWayBill.status === "part_b_pending") {
+            throw new CommandError(
+              409,
+              "Dispatch blocked: sync E-Way Bill Part B vehicle/conveyance update with GST / IRP portal before dispatching.",
+            );
+          }
+          if (record.eWayBill.status === "generated") {
+            if (record.eWayBill.transMode && merged.transportMode && record.eWayBill.transMode !== merged.transportMode) {
+              throw new CommandError(
+                409,
+                "Dispatch blocked: active E-Way Bill Part B transport mode does not match dispatch transport mode; update Part B first.",
+              );
+            }
+            if (
+              merged.transportMode === "road" &&
+              record.eWayBill.vehicleNo &&
+              merged.vehicleNo &&
+              record.eWayBill.vehicleNo !== merged.vehicleNo
+            ) {
+              throw new CommandError(
+                409,
+                `Dispatch blocked: active E-Way Bill Part B vehicle (${record.eWayBill.vehicleNo}) does not match dispatch vehicle (${merged.vehicleNo}); update Part B first.`,
+              );
+            }
+            if (
+              merged.transportMode &&
+              merged.transportMode !== "road" &&
+              record.eWayBill.transDocNo &&
+              merged.consignmentRef &&
+              record.eWayBill.transDocNo !== merged.consignmentRef
+            ) {
+              throw new CommandError(
+                409,
+                "Dispatch blocked: active E-Way Bill Part B transport document number does not match dispatch consignment reference; update Part B first.",
+              );
+            }
           }
         }
       }
-      if (!merged.shippingAddress?.trim() && !(targetKind === "invoice" ? record.taxDocument?.recipient?.address : record.buyerSnapshot?.address)) {
-        throw new CommandError(409, "Dispatch blocked: buyer delivery address is missing");
+      if (!merged.shippingAddress?.trim()) {
+        let fallbackAddr =
+          targetKind === "invoice" ? record.taxDocument?.recipient?.address : targetKind === "challan" ? record.buyerSnapshot?.address : "";
+        if (targetKind === "purchase_return" && record.supplierId) {
+          const sup = await PharmacyParty.findOne({ _id: record.supplierId, organizationId: scope.organizationId })
+            .select("address")
+            .session(session)
+            .lean();
+          fallbackAddr = sup?.address || "";
+        }
+        if (!String(fallbackAddr || "").trim()) {
+          throw new CommandError(409, "Dispatch blocked: recipient delivery address is missing");
+        }
       }
     }
 
     const updated = await (Model as any).findOneAndUpdate(
-      { _id: id, organizationId: scope.organizationId, locationId: scope.locationId },
+      { _id: record._id, organizationId: scope.organizationId, locationId: scope.locationId },
       {
         $set: {
           dispatch: merged,
@@ -326,7 +413,12 @@ export async function updateDocumentDispatch(req: FastifyRequest, targetKind: "i
         userId: scope.actorId,
         action: "PHARMACY_DISPATCH_UPDATED",
         category: "BILLING",
-        targetModel: targetKind === "invoice" ? "Invoice" : "PharmacyDeliveryChallan",
+        targetModel:
+          targetKind === "invoice"
+            ? "Invoice"
+            : targetKind === "challan"
+              ? "PharmacyDeliveryChallan"
+              : "PharmacyPurchaseReturnCompliance",
         targetId: updated._id,
         details: {
           targetKind,

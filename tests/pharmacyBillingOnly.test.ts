@@ -29,6 +29,17 @@ async function fixture() {
 }
 
 describe("Whole-branch billing without stock accounting", () => {
+  it("reports missing counter details together on a branch-scoped product lookup", async () => {
+    const f = await fixture();
+    await settings(f, "billing_only");
+    await Medicine.updateOne({ _id: f.product.id }, { $unset: { billingSupply: "", taxClassification: "" } });
+    const result = await app.inject({ method: "GET", url: `/api/pharmacy/sales/products?locationId=${f.locationId}&medicineIds=${f.product.id}`, headers: f.headers });
+    expect(result.statusCode, result.body).toBe(200);
+    const [product] = result.json().data.items;
+    expect(product.counterSetupBlockers).toEqual(["tax_review", "billing_supply"]);
+    expect(product).not.toHaveProperty("taxClassification");
+    expect(product).not.toHaveProperty("billingSupply");
+  });
   it("requires settings authority, uses a revision CAS, preserves stock and rolls back when its required audit fails", async () => {
     const cashier = await pharmacyRetailFixture();
     expect((await settings(cashier, "billing_only")).statusCode).toBe(403);

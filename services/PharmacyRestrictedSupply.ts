@@ -28,6 +28,7 @@ export interface RestrictedSupplyContext {
   doctorId?: string | mongoose.Types.ObjectId;
   encounterId?: string | mongoose.Types.ObjectId;
   invoiceId?: string | mongoose.Types.ObjectId;
+  shipmentId?: string | mongoose.Types.ObjectId;
   challanId?: string | mongoose.Types.ObjectId;
   dispenseId?: string | mongoose.Types.ObjectId;
   dispensedBy?: string | mongoose.Types.ObjectId;
@@ -122,15 +123,13 @@ export async function prepareRestrictedSupply(
 
   const channel = resolveSupplyChannel(context);
   const organizationIdStr = context?.organizationId ? String(context.organizationId) : undefined;
-  const [taxProfile, location, organization] = await Promise.all([
-    organizationIdStr
-      ? PharmacyTaxProfile.findOne({ organizationId: organizationIdStr, locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").lean()
-      : PharmacyTaxProfile.findOne({ locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences organizationId").lean(),
-    Location.findById(locationId).select("organizationId pharmacyCapability").lean(),
-    organizationIdStr
-      ? Organization.findById(organizationIdStr).select("workspaceProfile").lean()
-      : null,
-  ]);
+  const taxProfile = organizationIdStr
+    ? await PharmacyTaxProfile.findOne({ organizationId: organizationIdStr, locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").lean()
+    : await PharmacyTaxProfile.findOne({ locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences organizationId").lean();
+  const location = await Location.findById(locationId).select("organizationId pharmacyCapability").lean();
+  const organization = organizationIdStr
+    ? await Organization.findById(organizationIdStr).select("workspaceProfile").lean()
+    : null;
   const effectiveOrgId = organizationIdStr || (location ? String(location.organizationId) : undefined);
   const orgProfile = organization ?? (effectiveOrgId ? await Organization.findById(effectiveOrgId).select("workspaceProfile").lean() : null);
 
@@ -339,7 +338,21 @@ export async function prepareRestrictedSupply(
     };
   }
 
-  if (medicine.scheduleType === "general") return null;
+  if (medicine.scheduleType === "general") {
+    // Shared/terminology-adopted medicines must never enter clinical supply without explicit branch classification review.
+    if (((medicine as any).globalProductId || (medicine as any).catalogueSource?.provider) &&
+        (!medicine.dispensingReview?.confirmedAt || !medicine.dispensingReview?.confirmedBy || (medicine.dispensingRevision || 0) < 1)) {
+      throw reviewRequired();
+    }
+    return null;
+  }
+  if (medicine.scheduleType === "otc" || medicine.scheduleType === "schedule_g") {
+    const review = medicine.dispensingReview;
+    if (!review || review.scheduleType !== medicine.scheduleType || !review.confirmedAt || !review.confirmedBy || !genuineDetail(review.reviewReference) || !Number.isSafeInteger(medicine.dispensingRevision) || medicine.dispensingRevision! < 1) {
+      throw reviewRequired();
+    }
+    return null;
+  }
   if (!(mongoose as any).transactionAsyncLocalStorage?.getStore()?.session?.inTransaction()) throw reviewRequired();
   if (context?.wholesaleSale) {
     const sourceDocId = context.invoiceId ?? context.challanId;
@@ -360,7 +373,8 @@ export async function prepareRestrictedSupply(
   const hYears = medicine.scheduleType === "schedule_h1" ? 3 : 2;
 
   if (context?.externalPrescriptionId) {
-    if (![context.organizationId, context.invoiceId, context.dispenseId, context.dispensedBy, context.externalPrescriptionId].every(id => mongoose.isValidObjectId(id)) || !context.dispensedAt || !Number.isFinite(context.dispensedAt.getTime())) throw reviewRequired();
+    const sourceDocId = context.invoiceId ?? context.shipmentId;
+    if (![context.organizationId, sourceDocId, context.dispenseId, context.dispensedBy, context.externalPrescriptionId].every(id => mongoose.isValidObjectId(id)) || !context.dispensedAt || !Number.isFinite(context.dispensedAt.getTime())) throw reviewRequired();
     const organizationId = String(context.organizationId), actorId = String(context.dispensedBy);
     const row = await readExternalPrescription({ organizationId, locationId }, context.externalPrescriptionId), source = externalPrescriptionDocument(row);
     const allowed = source.lines.find(line => line.medicineId === medicineId);
@@ -389,7 +403,7 @@ export async function prepareRestrictedSupply(
         doctorReviewReference: source.prescriberReviewReference, doctorReviewRevision: 1,
         dispensedBy: actorId, dispensedByName: pharmacist.person.name, pharmacistRegNumber: pharmacist.qualification.registrationNumber,
         pharmacistCouncil: pharmacist.qualification.council, pharmacistReviewReference: pharmacist.qualification.reviewReference, pharmacistReviewRevision: pharmacist.qualification.revision,
-        invoiceId: context.invoiceId, dispenseId: context.dispenseId, dispensedAt: context.dispensedAt, signatureMode: "reviewed_electronic_record",
+        ...(context.invoiceId ? { invoiceId: context.invoiceId } : {}), ...(context.shipmentId ? { shipmentId: context.shipmentId } : {}), dispenseId: context.dispenseId, dispensedAt: context.dispensedAt, signatureMode: "reviewed_electronic_record",
         ...sellerLicenceMeta,
       },
     };
@@ -590,7 +604,7 @@ export async function recordRestrictedSupply(
 export function registerEvidenceStatus(entry: any) {
   const missing = ["patientName", "patientAddress", "doctorName", "doctorAddress", "doctorRegNumber", "dispensedByName", "pharmacistRegNumber", "batchNumber"].filter(field => !genuineDetail(entry[field]));
   const source = entry.recordVersion === 2 ? entry.externalPrescriptionId && Number.isSafeInteger(entry.externalPrescriptionRevision) && entry.externalPrescriptionRevision > 0 : entry.recordVersion === 1 && entry.prescriptionId && entry.clinicalNoteId && entry.doctorId;
-  if (!source || !entry.dispenseId || !entry.invoiceId || !entry.dispensedBy) missing.push("captured_supply_evidence");
+  if (!source || !entry.dispenseId || !(entry.invoiceId || entry.shipmentId) || !entry.dispensedBy) missing.push("captured_supply_evidence");
   return { ...entry, registerKind: entry.scheduleType === "schedule_h" ? "prescription" : entry.scheduleType, requiresReview: missing.length > 0, missingEvidence: missing };
 }
 

@@ -26,6 +26,7 @@ import { invoiceBalancePaise } from "./InvoicePaymentService.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 import { requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
 import { lotExpiry, validateCapturedLot } from "../utilities/pharmacyLot.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
@@ -347,6 +348,7 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
     const prepared = await preparedReturn(scope, invoiceId, input, session), invoice = prepared.source.invoice;
     if (invoice.returnRevision !== input.expectedReturnRevision || invoice.paymentRevision !== input.expectedPaymentRevision || prepared.totals.payablePaise !== input.expectedCreditPaise) throw new CommandError(409, "Return or payment changed; refresh the return review");
     const returnId = new mongoose.Types.ObjectId(), creditNoteId = new mongoose.Types.ObjectId(), issuedAt = new Date(), lines: any[] = [];
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: invoice.invoiceNumber });
     for (const line of prepared.lines) {
       // Physically quarantine returned goods, but never invent an inventory receipt for an untracked sale.
       if (prepared.source.inventoryMode === "billing_only") { lines.push(line); continue; }
@@ -420,10 +422,37 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
     const revision = invoice.returnRevision + 1, creditNoteNumber = await allocateCreditNoteNumber(scope.locationId, issuedAt);
     await createWithSession(PharmacyReturn, { _id: returnId, inventoryMode: prepared.source.inventoryMode, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, invoiceNumber: invoice.invoiceNumber, creditNoteId, actorId: scope.actorId, approvedBy: scope.actorId, operationKey: key, revision, reason: input.reason, reviewReference: input.reviewReference, createdAt: issuedAt, disposition: prepared.disposition, lines }, session);
     const note = await createWithSession<InstanceType<typeof InvoiceCreditNote>>(InvoiceCreditNote, { _id: creditNoteId, organizationId: scope.organizationId, locationId: scope.locationId, invoiceId, returnId, creditNoteNumber, noteKind: prepared.noteKind, sourceInvoiceNumber: invoice.invoiceNumber, sourceIssuedAt: invoice.issuedAt, issuedAt, currency: "INR", policy: "source-credit-paise-v1", taxAdjustment: prepared.taxAdjustment, issuerSnapshot: invoice.taxDocument!.toObject(), actorId: scope.actorId, reason: input.reason, reviewReference: input.reviewReference, ...prepared.totals }, session);
+    const sellerProfile = prepared.source.isWholesale || prepared.noteKind === "gst_credit_note"
+      ? await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).session(session).lean()
+      : null;
+    const itemBySourceLineId = new Map<string, any>(
+      (invoice.items || []).map((item: any) => [String(item.pharmacyDispenseLineId || ""), item]),
+    );
+    const returnEvalLines = prepared.lines.map(rl => {
+      const srcItem = itemBySourceLineId.get(String(rl.sourceLineId));
+      const taxPaise = rl.cgstPaise + rl.sgstPaise + rl.utgstPaise + rl.igstPaise;
+      const gstRate = typeof srcItem?.gstRate === "number" ? srcItem.gstRate : taxPaise > 0 ? 12 : 0;
+      const taxTreatment = srcItem?.taxTreatment || (gstRate > 0 ? "taxable" : "exempt");
+      return { gstRate, taxTreatment, grossAmountPaise: rl.grossAmountPaise };
+    });
+    const buyerGstin = String(invoice.customerGstin || invoice.taxDocument?.recipient?.gstin || "").trim().toUpperCase();
+    const buyerReg = (invoice.taxDocument?.recipient as any)?.gstRegistration || (GSTIN_REGEX.test(buyerGstin) ? "registered" : "unregistered");
+    const physicalReturnEval = sellerProfile && prepared.source.isWholesale
+      ? evaluateCompliancePolicy({
+          sellerProfile,
+          documentKind: "credit_note",
+          invoiceType: invoice.invoiceType || "B2B",
+          buyerGstRegistration: buyerReg,
+          buyerGstin: buyerGstin || undefined,
+          isInterstate: Boolean(invoice.isInterstate),
+          physicalMovement: true,
+          lines: returnEvalLines,
+          roundOffPaise: prepared.totals.roundOffPaise,
+        })
+      : null;
+    const returnEwbApplicable = Boolean(physicalReturnEval?.eWayBillApplicable) || Boolean(input.returnEwbNo);
+    const returnEwbMode = input.returnEwbMode || (returnEwbApplicable ? "buyer_ewb" : "none");
     if (prepared.noteKind === "gst_credit_note") {
-      const sellerProfile = await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).session(session).lean();
-      const buyerGstin = String(invoice.customerGstin || invoice.taxDocument?.recipient?.gstin || "").trim().toUpperCase();
-      const buyerReg = (invoice.taxDocument?.recipient as any)?.gstRegistration || (GSTIN_REGEX.test(buyerGstin) ? "registered" : "unregistered");
       const crnPolicy = sellerProfile
         ? evaluateCompliancePolicy({
             sellerProfile,
@@ -432,10 +461,7 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
             buyerGstRegistration: buyerReg,
             buyerGstin: buyerGstin || undefined,
             isInterstate: Boolean(invoice.isInterstate),
-            lines: prepared.lines.map(rl => ({
-              taxTreatment: rl.cgstPaise + rl.sgstPaise + rl.utgstPaise + rl.igstPaise > 0 ? "taxable" : "exempt",
-              grossAmountPaise: rl.grossAmountPaise,
-            })),
+            lines: returnEvalLines,
             roundOffPaise: prepared.totals.roundOffPaise,
           })
         : null;
@@ -452,6 +478,10 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
           applicable: crnApplicable,
           status: !crnApplicable ? "not_applicable" : crnMode === "gsp_api" ? "pending_irp" : "pending_manual",
           ...(crnApplicable ? { providerMode: crnMode } : {}),
+          returnEwbApplicable,
+          ...(physicalReturnEval?.eWayBillReason ? { returnEwbMandatoryReason: physicalReturnEval.eWayBillReason } : {}),
+          returnEwbMode,
+          ...(input.returnEwbNo ? { returnEwbNo: input.returnEwbNo } : {}),
           updatedBy: scope.actorId,
         },
         session,
@@ -478,6 +508,10 @@ export async function commitPharmacyReturn(req: FastifyRequest, rawId: string) {
           creditNoteNumber,
           applicable: false,
           status: "not_applicable",
+          returnEwbApplicable,
+          ...(physicalReturnEval?.eWayBillReason ? { returnEwbMandatoryReason: physicalReturnEval.eWayBillReason } : {}),
+          returnEwbMode,
+          ...(input.returnEwbNo ? { returnEwbNo: input.returnEwbNo } : {}),
           updatedBy: scope.actorId,
         },
         session,
@@ -522,6 +556,7 @@ export async function commitUnlinkedExpiryReturn(req: FastifyRequest) {
         if (!location) throw new CommandError(404, "Branch not found");
         const inventoryMode = (location.pharmacyCapability?.inventoryMode || "tracked") as "tracked" | "billing_only";
         const issuedAt = new Date();
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: "unlinked_customer_return" });
         const timezone = await getLocationTimezone(scope.locationId);
 
         let party: any = null;

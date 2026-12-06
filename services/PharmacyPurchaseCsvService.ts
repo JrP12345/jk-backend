@@ -8,6 +8,10 @@ import { CommandError } from "./CommandReceiptService.ts";
 import { scopedParty } from "./PharmacyPurchaseDraftService.ts";
 import { PharmacyPurchaseCsvFormat, PharmacySupplierItemMapping } from "../models/PharmacyPurchaseCsvMapping.ts";
 import { purchaseCsvFormatId, purchaseCsvFormatKey, purchaseCsvIdentityHash, purchaseCsvItemId } from "../utilities/pharmacyPurchaseCsvMapping.ts";
+import { checkDpcoCeiling } from "./PharmacyDpcoService.ts";
+import { resolveEffectiveMedicineTax } from "../utilities/pharmacyTax.ts";
+import { resolveExpectedSupplierRate, evaluatePurchaseLineVariance } from "./PharmacySupplierContractService.ts";
+import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
 export const purchaseCsvFields = ["source", "outerPacks", "freeOuterPacks", "packs", "looseUnits", "freePacks", "freeLooseUnits", "baseAmount", "discount", "gst", "hsn", "sellingPrice", "mrp"] as const;
 const requiredFields = ["source", "baseAmount", "gst", "hsn", "sellingPrice"];
@@ -59,8 +63,8 @@ export async function previewPurchaseCsv(req: FastifyRequest, remembering = fals
       ...(match.expectedIdentityHash !== undefined ? { expectedIdentityHash: match.expectedIdentityHash } : {}) });
   }
   const medicines = await Medicine.find({ locationId: scope.locationId, deletedAt: null, _id: { $in: [...matches.values()].map(match => match.medicineId) } })
-    .select("name genericName strength manufacturer category price hsnCode unitDefinition").limit(100).maxTimeMS(3000).lean();
-  const rows = records.map(record => {
+    .select("name genericName strength manufacturer category price hsnCode gstRate taxClassification unitDefinition").limit(100).maxTimeMS(3000).lean();
+  const rows = await Promise.all(records.map(async record => {
     const cell = (field: string) => mapping[field] ? record.cells[mapping[field]].trim() : undefined;
     const sourceValue = cell("source") || "";
     try {
@@ -85,12 +89,62 @@ export async function previewPurchaseCsv(req: FastifyRequest, remembering = fals
         sellingPricePaise: unitPrice("sellingPrice"), ...(cell("mrp") ? { mrpPaise: unitPrice("mrp") } : {}) });
       const billed = toBaseUnits(line.packs, unit.unitsPerPack) + line.looseUnits, free = toBaseUnits(line.freePacks, unit.unitsPerPack) + line.freeLooseUnits;
       if (line.looseUnits >= unit.unitsPerPack || line.freeLooseUnits >= unit.unitsPerPack || !Number.isSafeInteger(billed + free) || billed + free <= 0 || billed === 0 && line.baseAmountPaise !== 0) throw new CommandError(400, "Check positive quantities, loose units smaller than one pack and free-only line amounts");
-      return { sourceLine: record.sourceLine, sourceValue, error: null, line, product: { id: String(medicine._id), name: medicine.name, genericName: medicine.genericName,
+
+      const warnings: string[] = [];
+      try {
+        const effTax = resolveEffectiveMedicineTax(medicine);
+        if (line.hsnCode && line.hsnCode !== effTax.hsnCode) {
+          warnings.push(`CSV HSN (${line.hsnCode}) differs from reviewed medicine HSN (${effTax.hsnCode})`);
+        }
+        if (!effTax.allowedBatchGstRates.has(line.gstRateBps / 100)) {
+          warnings.push(`CSV GST (${line.gstRateBps / 100}%) differs from reviewed medicine GST (${effTax.gstRate}%)`);
+        }
+      } catch {
+        // Medicine has not completed tax review yet; draft creation can still proceed cleanly.
+      }
+      const dpco = await checkDpcoCeiling({
+        organizationId: scope.organizationId,
+        genericName: medicine.genericName || medicine.name,
+        strength: medicine.strength || undefined,
+        dosageForm: medicine.category,
+        unitSellingPaiseInclTax: line.mrpPaise ?? line.sellingPricePaise,
+        gstRatePercent: line.gstRateBps / 100,
+      });
+      if (dpco.violated) {
+        throw new CommandError(400, `Selling/MRP exceeds NPPA DPCO 2013 ceiling (${dpco.notificationRef}: max ${(dpco.maxWithGstPaise! / 100).toFixed(2)} INR incl. ${dpco.gstRatePercent}% GST)`);
+      }
+      try {
+        const today = locationDateKey(new Date(), await getLocationTimezone(scope.locationId));
+        const expected = await resolveExpectedSupplierRate({
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          supplierId: body.supplierId,
+          medicineId: String(medicine._id),
+          invoiceDate: today,
+          unitVersion: unit.version,
+        });
+        const variance = evaluatePurchaseLineVariance({
+          baseAmountPaise: line.baseAmountPaise,
+          discountPaise: line.discountPaise,
+          billedBaseUnits: billed,
+          freeBaseUnits: free,
+          expected,
+        });
+        if (variance.snapshot?.exceeded) {
+          warnings.push(
+            `Rate Rs ${(variance.snapshot.effectiveUnitRatePaise / 100).toFixed(2)}/${unit.baseUnit} exceeds supplier contract rate Rs ${(variance.snapshot.expectedUnitRatePaise / 100).toFixed(2)} (supervisor variance approval required to post)`,
+          );
+        }
+      } catch {
+        // Contract lookup advisory should not block CSV line parsing.
+      }
+
+      return { sourceLine: record.sourceLine, sourceValue, error: null, ...(warnings.length ? { warnings } : {}), line, product: { id: String(medicine._id), name: medicine.name, genericName: medicine.genericName,
         strength: medicine.strength, manufacturer: medicine.manufacturer, category: medicine.category, price: medicine.price, hsnCode: medicine.hsnCode, unitDefinition: unit, identityHash: purchaseCsvIdentityHash(medicine) } };
     } catch (error) {
       if (!(error instanceof CommandError)) throw error;
       return { sourceLine: record.sourceLine, sourceValue, error: (error as Error).message, line: null, product: null };
     }
-  });
+  }));
   return { rows, ignoredColumns: headers.filter(header => !columns.includes(header)) };
 }

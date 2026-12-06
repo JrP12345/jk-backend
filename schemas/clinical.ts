@@ -51,13 +51,24 @@ export const createMedicineSchema = {
         batchNumber: { type: "string", minLength: 1, maxLength: 100 }, mrpPaise: { type: "integer", minimum: 0, maximum: 100_000_000_000 },
         expiry: { type: "object", additionalProperties: false, required: ["precision", "value"], properties: { precision: { type: "string", enum: ["day", "month"] }, value: { type: "string", minLength: 7, maxLength: 10 } } },
       } },
-      manufacturer: { type: "string", maxLength: 200 }, strength: { type: "string", maxLength: 80 },
+      manufacturer: { type: "string", maxLength: 200 },
+      marketer: { type: "string", maxLength: 200 },
+      composition: { type: "string", maxLength: 500 },
+      supplierName: { type: "string", maxLength: 200 },
+      dosageFormText: { type: "string", maxLength: 100 },
+      packSizeText: { type: "string", maxLength: 200 },
+      strength: { type: "string", maxLength: 80 },
       category: { type: "string", enum: ["tablet", "capsule", "syrup", "injection", "ointment", "drops", "inhaler", "other"] },
-      scheduleType: { type: "string", enum: ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] },
+      scheduleType: { type: "string", enum: ["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] },
       reorderLevel: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
       rackLocation: { type: "string", maxLength: 60 },
       hsnCode: { type: "string", pattern: "^\\d{4}(\\d{2})?(\\d{2})?$" }, gstRate: { type: "number", minimum: 0, maximum: 100 },
       barcodes: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 64 } },
+      packBarcodes: { type: "object", additionalProperties: false, properties: {
+        baseBarcode: { type: "string", maxLength: 64 },
+        packBarcode: { type: "string", maxLength: 64 },
+        outerPackBarcode: { type: "string", maxLength: 64 },
+      } },
       unitDefinition: { type: "object", additionalProperties: false, required: ["baseUnit", "packUnit", "unitsPerPack"], properties: {
         baseUnit: { type: "string", enum: ["tablet", "capsule", "ml", "g", "piece", "dose"] }, packUnit: { type: "string", enum: ["strip", "box", "bottle", "vial", "tube", "ampoule", "sachet", "pack", "piece"] },
         unitsPerPack: { type: "integer", minimum: 1, maximum: 1000000 },
@@ -76,6 +87,7 @@ export const medicineListSchema = { querystring: { type: "object", additionalPro
   page: { type: "integer", minimum: 1, maximum: 100000 }, limit: { type: "integer", minimum: 1, maximum: 100 },
   stockFilter: { type: "string", enum: ["all", "low", "out", "expired"] },
   barcodeFilter: { type: "string", enum: ["all", "assigned", "missing"] },
+  reviewStatus: { type: "string", enum: ["all", "pending_any", "pending_tax", "pending_dispensing", "missing_units", "reference_drift"] },
 } } };
 
 export const stockAdjustmentSchema = {
@@ -88,7 +100,7 @@ export const stockAdjustmentSchema = {
       expectedQuantity: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
       expectedRevision: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
       clientRequestId: { type: "string", pattern: "^[a-zA-Z0-9_-]{8,100}$" },
-      reason: { type: "string", enum: ["physical_audit", "damaged", "expired", "restock", "other"] },
+      reason: { type: "string", enum: ["physical_audit", "damaged", "expired", "recall_disposal", "restock", "other"] },
       notes: { type: "string", maxLength: 500 },
     },
   },

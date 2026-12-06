@@ -75,8 +75,10 @@ import { startDisruptionTimeoutJob, stopDisruptionTimeoutJob } from "./jobs/disr
 import { domainEventDeliveryWorker } from "./services/DomainEventDeliveryWorker.ts";
 import { startCrmReminderJob, stopCrmReminderJob } from './jobs/crmReminderJob.ts';
 import { startAppointmentReminderJob, stopAppointmentReminderJob } from './jobs/appointmentReminderJob.ts';
+import { startPharmacyReminderJob, stopPharmacyReminderJob } from "./jobs/pharmacyReminderJob.ts";
 import { notificationDeliveryWorker } from "./notifications/workers/NotificationDeliveryWorker.ts";
 import { startBillingReconciliationJob, stopBillingReconciliationJob } from "./jobs/billingReconciliationJob.ts";
+import { startComplianceReconciliationJob, stopComplianceReconciliationJob } from "./jobs/complianceReconciliationJob.ts";
 import upiWebhookRoutes from "./routes/upiWebhook.ts";
 import abdmRoutes from "./routes/abdm.ts";
 import syntheticHealthRoutes from "./routes/syntheticHealth.ts";
@@ -456,9 +458,11 @@ async function startServer(port = getServerPort()) {
       domainEventDeliveryWorker.start();
       startCrmReminderJob();
       startAppointmentReminderJob();
+      startPharmacyReminderJob();
       notificationDeliveryWorker.start();
       startDisruptionTimeoutJob();
       startBillingReconciliationJob();
+      startComplianceReconciliationJob();
       startOrganizationBrandingJob();
       whatsAppWebhookWorker.start();
       outboundMessageDeliveryWorker.start();
@@ -495,8 +499,8 @@ const gracefulShutdown = async (signal: string, exitCode = 0) => {
       app.log.info(`Draining inbound traffic for ${drainMs}ms before closing listeners...`);
     }
     await Promise.all([
-      stopDisruptionTimeoutJob(), stopCrmReminderJob(), stopAppointmentReminderJob(), domainEventDeliveryWorker.stop(), notificationDeliveryWorker.stop(),
-      stopBillingReconciliationJob(), stopOrganizationBrandingJob(), whatsAppWebhookWorker.stop(), outboundMessageDeliveryWorker.stop(),
+      stopDisruptionTimeoutJob(), stopCrmReminderJob(), stopAppointmentReminderJob(), stopPharmacyReminderJob(), domainEventDeliveryWorker.stop(), notificationDeliveryWorker.stop(),
+      stopBillingReconciliationJob(), stopComplianceReconciliationJob(), stopOrganizationBrandingJob(), whatsAppWebhookWorker.stop(), outboundMessageDeliveryWorker.stop(),
       drainMs > 0 ? new Promise(resolve => setTimeout(resolve, drainMs)) : Promise.resolve(),
     ]);
 

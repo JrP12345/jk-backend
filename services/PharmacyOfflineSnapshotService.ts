@@ -82,9 +82,9 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
         if (!products.length) break;
         scannedProducts += products.length;
         if (scannedProducts > MAX_PRODUCTS) throw new CommandError(409, "Branch exceeds the reviewed 10,000-product offline preparation bound");
-        const reviewed = products.filter(product => !saleBlocked(product) && product.scheduleType === "general" && !["compounding", "radiopharmacy"].includes((product as any).specialtyProfile?.mode || "standard") && product.dispensingRevision >= 1 && product.dispensingReview?.scheduleType === "general" &&
+        const reviewed = products.filter(product => !saleBlocked(product) && ["general", "otc", "schedule_g"].includes(product.scheduleType || "") && !["compounding", "radiopharmacy"].includes((product as any).specialtyProfile?.mode || "standard") && product.dispensingRevision >= 1 && product.dispensingReview?.scheduleType === product.scheduleType &&
           product.dispensingReview.confirmedBy && product.dispensingReview.confirmedAt && product.dispensingReview.reviewReference &&
-          evaluateSellerLicences(issuer, todayKey, { channel: "offline", scheduleType: "general", requiresScheduleC: Boolean((product as any).requiresScheduleC), locationId, stateCode: issuer.stateCode }).eligible);
+          evaluateSellerLicences(issuer, todayKey, { channel: "offline", scheduleType: product.scheduleType, requiresScheduleC: Boolean((product as any).requiresScheduleC), locationId, stateCode: issuer.stateCode }).eligible);
         const inventory = reviewed.length ? await MedicineBatch.find({ medicineId: { $in: reviewed.map(product => product._id) } }).sort({ expiryDate: 1, receivedAt: 1, _id: 1 }).limit(MAX_LOTS - scannedLots + 1) : [];
         scannedLots += inventory.length;
         if (scannedLots > MAX_LOTS) throw new CommandError(409, "Branch exceeds the reviewed 50,000-lot offline preparation bound");
@@ -120,8 +120,9 @@ export async function prepareOfflineAuthoritySnapshot(req: FastifyRequest, locat
       }
       flush();
       const document = await pharmacyDocumentSnapshot(issuer, { name: "Walk-in customer", address: "", state: issuer.stateCode }, scope.actorId, now, []);
-      const payload = JSON.stringify({ version: 1, purpose: PURPOSE, checkoutEnabled: false, ...scope, authorityId, deviceId: row.deviceId,
+      const payload = JSON.stringify({ version: 1, purpose: PURPOSE, checkoutEnabled: false, ...scope, mode: row.mode || "single", authorityId, deviceId: row.deviceId,
         enrollmentId: row.enrollmentId, inventoryMode: "tracked", calculation: grant.calculation, lease: grant.lease, drawer: grant.drawer,
+        ...(row.mode === "lan_coordinator" && row.lanOperators?.length ? { operators: row.lanOperators.map((op: any) => ({ id: op.id, counterId: op.counterId, actorId: String(op.actorId), shiftId: String(op.shiftId), drawerCode: op.drawerCode, validFrom: new Date(op.validFrom).toISOString(), validUntil: new Date(op.validUntil).toISOString(), permitDigest: op.permitDigest, publicKey: op.publicKey })) } : {}),
         preparedAt: now.toISOString(), validUntil: row.validUntil.toISOString(), issuer: document.issuer, issuerRevision: issuer.revision, issuerReviewReference: issuer.reviewReference,
         products: productCount, lots: lotCount, pages: pages.map(page => ({ page: page.page, sha256: page.sha256 })) });
       const signing = offlineReservationSigningKey(), signature = crypto.sign("RSA-SHA256", Buffer.from(`${PURPOSE}\n${payload}`), SERVICE_PRIVATE_KEY).toString("base64url");
@@ -149,4 +150,78 @@ export async function readOfflineSnapshotPage(req: FastifyRequest, locationId: s
   const row = await PharmacyOfflineSnapshotPage.findOne({ organizationId: scope.organizationId, locationId, authorityId, page }).lean();
   if (!row) throw new CommandError(404, "Complete offline preparation is not available");
   return present(row);
+}
+
+export async function readOfflineLanCoordinatorSeed(req: FastifyRequest, locationId: string, authorityId: string) {
+  if (!await pharmacyRequestAllows(req, "viewSales")) throw new CommandError(403, "Pharmacy history access is required");
+  const { scope, row } = await authorizedScope(req, locationId, authorityId);
+  if (row.mode !== "lan_coordinator" || !row.lanOperators?.length) {
+    throw new CommandError(409, "Offline authority was not provisioned with multi-till LAN operators");
+  }
+  const [device, pages] = await Promise.all([
+    PharmacyOfflineDevice.findOne({ organizationId: scope.organizationId, locationId, deviceId: row.deviceId, enrollmentId: row.enrollmentId }).select("publicKey").lean(),
+    PharmacyOfflineSnapshotPage.find({ organizationId: scope.organizationId, locationId, authorityId }).sort({ page: 1 }).lean(),
+  ]);
+  const manifestRow = pages.find(p => p.page === -1);
+  if (!device || !manifestRow) throw new CommandError(404, "Complete prepared snapshot is unavailable");
+  const manifest = JSON.parse(manifestRow.payload);
+  const dataPages = pages.filter(p => p.page >= 0);
+  const lotsByMed = new Map<string, string[]>();
+  const productsRaw: Array<Record<string, any>> = [];
+  const lots: Array<Record<string, any>> = [];
+  for (const page of dataPages) {
+    for (const rec of JSON.parse(page.payload).records) {
+      if (rec.kind === "product") productsRaw.push(rec);
+      else if (rec.kind === "lot") {
+        lots.push({
+          id: rec.id, medicineId: rec.medicineId, quantity: rec.quantity, revision: 0,
+          batchNumber: rec.batchNumber, expiryValue: rec.expiryValue, expiryPrecision: rec.expiryPrecision,
+          sellingPricePaise: rec.sellingPricePaise, mrpPaise: rec.mrpPaise, hsnCode: rec.hsnCode, gstRateBps: rec.gstRateBps,
+        });
+        const list = lotsByMed.get(rec.medicineId) || [];
+        list.push(rec.id);
+        lotsByMed.set(rec.medicineId, list);
+      }
+    }
+  }
+  const products = productsRaw.map(p => ({
+    id: p.id, name: p.name, ...(p.genericName ? { genericName: p.genericName } : {}), ...(p.barcodes ? { barcodes: p.barcodes } : {}),
+    unitDefinition: p.unitDefinition, hsnSacCode: p.hsnSacCode, unitCode: p.unitCode, gstRateBps: p.gstRateBps,
+    ...(p.classificationGstRateBps !== undefined ? { classificationGstRateBps: p.classificationGstRateBps } : {}),
+    taxTreatment: p.taxTreatment, taxReviewReference: p.taxReviewReference,
+    stockQuantity: p.stockQuantity, stockRevision: p.stockRevision, lotIds: lotsByMed.get(p.id) || [],
+  }));
+  const grantLease = manifest.lease;
+  if (!grantLease?.format) {
+    throw new CommandError(409, "Configure custom branch invoice numbering before provisioning multi-till LAN offline counters");
+  }
+  return {
+    seed: {
+      authorityId,
+      organizationId: scope.organizationId,
+      locationId,
+      deviceId: row.deviceId,
+      enrollmentId: row.enrollmentId,
+      manifestDigest: manifestRow.sha256,
+      coordinatorPublicKey: device.publicKey,
+      calculationEngineSha256: manifest.calculation.sha256,
+      documentEngineSha256: manifest.calculation.documentSha256,
+      validFrom: grantLease.validFrom || row.validFrom.toISOString(),
+      validUntil: row.validUntil.toISOString(),
+      lease: {
+        prefix: grantLease.prefix,
+        financialYear: grantLease.financialYear,
+        first: row.firstSequence,
+        last: row.lastSequence,
+        digits: grantLease.format.digits,
+        format: { version: 1, ...grantLease.format },
+      },
+      issuer: manifest.issuer,
+      issuerRevision: manifest.issuerRevision,
+      issuerReviewReference: manifest.issuerReviewReference,
+      operators: manifest.operators || [],
+      products,
+      lots,
+    },
+  };
 }

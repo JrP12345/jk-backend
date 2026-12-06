@@ -12,10 +12,22 @@ export type PharmacyLedgerMapping = Record<typeof pharmacyLedgerKeys[number], st
 export const pharmacyReceiptLedgerKeys = ["cash", "bank", "neft_rtgs", "cheque", "upi", "card", "salesReturn", "salesExempt", "customerAdvance"] as const;
 export type PharmacyReceiptLedgerMapping = Partial<Record<typeof pharmacyReceiptLedgerKeys[number], string>>;
 
+export const pharmacyPurchaseLedgerKeys = [
+  "purchase",
+  "purchaseReturn",
+  "inputCgst",
+  "inputSgst",
+  "inputUtgst",
+  "inputIgst",
+  "supplierPayable",
+] as const;
+export type PharmacyPurchaseLedgerMapping = Partial<Record<typeof pharmacyPurchaseLedgerKeys[number], string>>;
+
 export interface PharmacyAccountingOptions {
   partyByName?: boolean;
   companyName?: string;
   receiptLedgers?: PharmacyReceiptLedgerMapping;
+  purchaseLedgers?: PharmacyPurchaseLedgerMapping;
 }
 
 function cleanLedgerName(raw: unknown, errorMessage = "Ledger names must contain 1 to 100 printable characters") {
@@ -41,7 +53,7 @@ export function accountingExportOptions(raw: unknown, baseLedgers: PharmacyLedge
   if (typeof raw !== "object" || Array.isArray(raw)) throw new CommandError(400, "Invalid accounting export options");
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (!["partyByName", "companyName", "receiptLedgers"].includes(key)) {
+    if (!["partyByName", "companyName", "receiptLedgers", "purchaseLedgers"].includes(key)) {
       throw new CommandError(400, "Unsupported accounting export option");
     }
   }
@@ -138,7 +150,7 @@ function renderLedgerLine(params: {
 /** Accounting-view Tally Prime vouchers across sales, B2B GST invoices, credit notes, collections and receipts.
  * Canonical GUIDs/REMOTEIDs keep re-imports and overlapping reports (tax vs gstr1_b2b) strictly idempotent. */
 export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedgerMapping, options: PharmacyAccountingOptions = {}) {
-  const supported = ["tax", "gstr1_b2b", "sales_returns", "gstr1_cdn", "collections", "cash_events", "purchases", "delivery_challans"];
+  const supported = ["tax", "gstr1_b2b", "sales_returns", "gstr1_cdn", "collections", "cash_events", "purchases", "purchase_returns", "delivery_challans"];
   if (page.totalScope !== "complete" || page.nextCursor || !supported.includes(page.kind)) {
     throw new CommandError(400, "Load a complete tax, GSTR-1 B2B, credit note, collection, purchase or cash-event report before accounting export");
   }
@@ -150,7 +162,7 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
 
   const wrapVoucher = (params: {
     guidSeed: string;
-    vchType: "Sales" | "Credit Note" | "Receipt" | "Purchase" | "Delivery Note";
+    vchType: "Sales" | "Credit Note" | "Receipt" | "Purchase" | "Delivery Note" | "Payment" | "Debit Note";
     date: string;
     number: string;
     narration: string;
@@ -199,7 +211,8 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
       const customerName = typeof first.customer === "string" && first.customer && first.customer !== "Walk-in customer" ? first.customer : "";
       const customerGstin = typeof first.gstin === "string" ? first.gstin : "";
       const isB2b = first.channel === "B2B";
-      const partyLedger = options.partyByName && isB2b && customerName ? customerName : ledgers.receivable;
+      const isGenericWalkIn = !customerName || /^walk[- ]?in/i.test(customerName) || customerName.toLowerCase() === "customer";
+      const partyLedger = options.partyByName && !isGenericWalkIn ? customerName : ledgers.receivable;
 
       let totalPaise = 0;
       const assetEntries: Array<{ ledger: string; amount: number }> = [];
@@ -223,7 +236,9 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
           name: partyLedger,
           amountPaise: totalPaise,
           isParty: true,
-          billAllocations: [{ name: number, billType: "Against Ref", amountPaise: totalPaise }],
+          ...(isB2b || (options.partyByName && !isGenericWalkIn)
+            ? { billAllocations: [{ name: number, billType: "Against Ref", amountPaise: totalPaise }] }
+            : {}),
         }),
         ...assetEntries.map(e => renderLedgerLine({ name: e.ledger, amountPaise: e.amount })),
       ].join("");
@@ -243,32 +258,37 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
   } else if (page.kind === "cash_events") {
     for (const row of page.rows) {
       const kind = String(row.kind || "");
-      // Export only confirmed customer money receipts/advances; skip pending PDCs, bounces, non-cash advance adjustments & supplier docs to avoid duplicate bank entries.
-      if (!["customer_receipt", "customer_advance"].includes(kind)) continue;
+      const supportedKinds = ["customer_receipt", "customer_advance", "customer_refund", "supplier_payment", "supplier_refund"];
+      if (!supportedKinds.includes(kind)) continue;
       const recorded = row.recordedAt;
       const number = String(row.reference || row.id);
       if (typeof recorded !== "string" || !Number.isFinite(Date.parse(recorded)) || /[\p{Cc}\p{Cf}]/u.test(number)) {
-        throw new CommandError(409, "Customer receipt event date or reference requires review");
+        throw new CommandError(409, "Cash event date or reference requires review");
       }
-      const amt = amountField(row, "inPaise");
+      const isOutflow = kind === "customer_refund" || kind === "supplier_payment";
+      const flowKey = isOutflow ? "outPaise" : "inPaise";
+      const amt = row[flowKey] !== undefined ? amountField(row, flowKey) : amountField(row, "amountPaise");
       if (amt === 0) continue;
       const customerName = typeof row.customer === "string" && row.customer ? row.customer : "";
       const customerGstin = typeof row.gstin === "string" ? row.gstin : "";
-      const partyLedger = options.partyByName && customerName ? customerName : ledgers.receivable;
+      const isSupplierEv = kind === "supplier_payment" || kind === "supplier_refund";
+      const defaultPartyLedger = isSupplierEv ? options.purchaseLedgers?.supplierPayable || ledgers.receivable : ledgers.receivable;
+      const partyLedger = options.partyByName && customerName ? customerName : defaultPartyLedger;
       const assetLedger = defaultReceiptLedger(String(row.method || "bank"), options);
       const parsedAllocs = parseAllocations(row.billAllocations);
       const allocSum = parsedAllocs.reduce((s, a) => s + a.amountPaise, 0);
+      const signParty = isOutflow ? -1 : 1;
       const billAllocs: Array<{ name: string; billType: "Against Ref" | "Advance"; amountPaise: number }> = parsedAllocs.map(a => ({
         name: a.number,
         billType: "Against Ref" as const,
-        amountPaise: a.amountPaise,
+        amountPaise: signParty * a.amountPaise,
       }));
       const unalloc = amt - allocSum;
-      if (unalloc > 0) {
+      if (unalloc > 0 && (!isSupplierEv || allocSum > 0)) {
         billAllocs.push({
           name: number,
           billType: kind === "customer_advance" || allocSum > 0 ? "Advance" : "Against Ref",
-          amountPaise: unalloc,
+          amountPaise: signParty * unalloc,
         });
       }
 
@@ -276,16 +296,16 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
       const entriesXml = [
         renderLedgerLine({
           name: partyLedger,
-          amountPaise: amt,
+          amountPaise: signParty * amt,
           isParty: true,
-          billAllocations: billAllocs,
+          ...(billAllocs.length ? { billAllocations: billAllocs } : {}),
         }),
-        renderLedgerLine({ name: assetLedger, amountPaise: -amt }),
+        renderLedgerLine({ name: assetLedger, amountPaise: -signParty * amt }),
       ].join("");
 
       voucherMessages.push(wrapVoucher({
         guidSeed: `ekavyu:${page.locationId}:cash_event:${row.id}`,
-        vchType: "Receipt",
+        vchType: isOutflow ? "Payment" : "Receipt",
         date,
         number,
         partyLedger,
@@ -307,13 +327,13 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
       if (BigInt(base) + BigInt(cgst) + BigInt(sgst) + BigInt(utgst) + BigInt(igst) + BigInt(rounding) !== BigInt(payable)) throw new CommandError(409, "Purchase tax and payable do not reconcile");
       const supplierName = typeof row.supplier === "string" && row.supplier ? row.supplier : "Supplier Payable";
       const supplierGstin = typeof row.gstin === "string" ? row.gstin : "";
-      const partyLedger = options.partyByName ? supplierName : ledgers.receivable;
+      const partyLedger = options.partyByName ? supplierName : options.purchaseLedgers?.supplierPayable || ledgers.receivable;
       const lineEntries: Array<[string, number]> = [
-        [ledgers.sales, -base],
-        [ledgers.cgst, -cgst],
-        [ledgers.sgst, -sgst],
-        [ledgers.utgst, -utgst],
-        [ledgers.igst, -igst],
+        [options.purchaseLedgers?.purchase || ledgers.sales, -base],
+        [options.purchaseLedgers?.inputCgst || ledgers.cgst, -cgst],
+        [options.purchaseLedgers?.inputSgst || ledgers.sgst, -sgst],
+        [options.purchaseLedgers?.inputUtgst || ledgers.utgst, -utgst],
+        [options.purchaseLedgers?.inputIgst || ledgers.igst, -igst],
         [ledgers.rounding, -rounding],
       ];
       const entriesXml = [
@@ -340,10 +360,57 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
         entriesXml,
       }));
     }
+  } else if (page.kind === "purchase_returns") {
+    for (const row of page.rows) {
+      const number = String(row.documentNumber || row.number || "");
+      const recorded = String(row.recordedAt || "");
+      if (!number || !Number.isFinite(Date.parse(recorded))) {
+        throw new CommandError(409, "Purchase return accounting source identity requires review");
+      }
+      const totalCredit = amountField(row, "expectedCreditPaise");
+      if (totalCredit === 0) continue;
+      const cgst = amountField(row, "cgstPaise"), sgst = amountField(row, "sgstPaise"), utgst = amountField(row, "utgstPaise"), igst = amountField(row, "igstPaise");
+      const taxSum = cgst + sgst + utgst + igst;
+      const base = amountField(row, "taxablePaise") || totalCredit - taxSum;
+      const rounding = totalCredit - (base + taxSum);
+      const supplierName = typeof row.supplier === "string" && row.supplier ? row.supplier : "Supplier Payable";
+      const supplierGstin = typeof row.gstin === "string" ? row.gstin : "";
+      const partyLedger = options.partyByName ? supplierName : options.purchaseLedgers?.supplierPayable || ledgers.receivable;
+      const lineEntries: Array<[string, number]> = [
+        [options.purchaseLedgers?.purchaseReturn || options.purchaseLedgers?.purchase || ledgers.sales, base],
+        [options.purchaseLedgers?.inputCgst || ledgers.cgst, cgst],
+        [options.purchaseLedgers?.inputSgst || ledgers.sgst, sgst],
+        [options.purchaseLedgers?.inputUtgst || ledgers.utgst, utgst],
+        [options.purchaseLedgers?.inputIgst || ledgers.igst, igst],
+        [ledgers.rounding, rounding],
+      ];
+      const entriesXml = [
+        renderLedgerLine({
+          name: partyLedger,
+          amountPaise: -totalCredit,
+          isParty: true,
+          billAllocations: [{ name: String(row.number || number), billType: row.number && row.number !== "Unlinked" ? "Against Ref" : "New Ref", amountPaise: -totalCredit }],
+        }),
+        ...lineEntries.filter(([, v]) => v !== 0).map(([name, value]) => renderLedgerLine({ name, amountPaise: value })),
+      ].join("");
+      const dateStr = locationDateKey(new Date(recorded), page.timezone).replace(/-/g, "");
+      voucherMessages.push(wrapVoucher({
+        guidSeed: `ekavyu:${page.locationId}:purchase_returns:${row.id}`,
+        vchType: "Debit Note",
+        date: dateStr,
+        number,
+        partyLedger,
+        partyName: supplierName,
+        partyGstin: supplierGstin || undefined,
+        narration: `Ekavyu Purchase Return ${number} (${row.circularMode || "standard_return"}); report ${page.digest}`,
+        entriesXml,
+      }));
+    }
   } else {
     const isCredit = page.kind === "sales_returns" || page.kind === "gstr1_cdn";
     const canonicalKind = isCredit ? "sales_returns" : "tax";
     for (const row of page.rows) {
+      if (isCredit && row.noteType === "Debit Note") continue;
       const number = String(row.number || "");
       const issued = row[isCredit ? "recordedAt" : "issuedAt"];
       if (!number || typeof issued !== "string" || !Number.isFinite(Date.parse(issued)) || /[\p{Cc}\p{Cf}]/u.test(number)) {
@@ -368,8 +435,9 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
       const customerGstin = typeof row.gstin === "string" ? row.gstin : "";
       const hasValidGstin = GSTIN_PATTERN.test(customerGstin.trim().toUpperCase());
       const placeOfSupply = typeof row.placeOfSupply === "string" ? row.placeOfSupply : "";
-      const isB2b = row.channel === "B2B" || page.kind === "gstr1_b2b" || hasValidGstin;
-      const partyLedger = options.partyByName && isB2b && customerName ? customerName : ledgers.receivable;
+      const isB2b = row.channel === "B2B" || String(row.channel || "").startsWith("B2B") || page.kind === "gstr1_b2b" || hasValidGstin;
+      const isGenericWalkIn = !customerName || /^walk[- ]?in/i.test(customerName) || customerName.toLowerCase() === "customer";
+      const partyLedger = options.partyByName && !isGenericWalkIn ? customerName : ledgers.receivable;
       const salesLedger = isCredit
         ? (options.receiptLedgers?.salesReturn || ledgers.sales)
         : (cgst + sgst + utgst + igst === 0 && options.receiptLedgers?.salesExempt ? options.receiptLedgers.salesExempt : ledgers.sales);
@@ -420,6 +488,75 @@ export function pharmacyTallyXml(page: PharmacyReportPage, ledgers: PharmacyLedg
     ? `<STATICVARIABLES><SVCURRENTCOMPANY>${xml(options.companyName)}</SVCURRENTCOMPANY></STATICVARIABLES>`
     : "";
   return `<?xml version="1.0" encoding="UTF-8"?><ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME>${companyVar}</REQUESTDESC><REQUESTDATA>${voucherMessages.join("")}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
+}
+
+export function buildGstr3bJournalTallyXml(params: {
+  locationId: string;
+  periodKey: string;
+  endDate: string;
+  companyName?: string;
+  ledgers: {
+    outputIgst: string;
+    outputCgst: string;
+    outputSgst: string;
+    inputIgst: string;
+    inputCgst: string;
+    inputSgst: string;
+    gstCashPayable: string;
+  };
+  setOff: {
+    forwardLiability: { igstPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise: number };
+    rcmCashLiability: { igstPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise: number };
+    itcUtilized: {
+      igstPaidByIgst: number;
+      igstPaidByCgst: number;
+      igstPaidBySgstUtgst: number;
+      cgstPaidByIgst: number;
+      cgstPaidByCgst: number;
+      sgstUtgstPaidByIgst: number;
+      sgstUtgstPaidBySgstUtgst: number;
+    };
+    cashPayableForward: { igstPaise: number; cgstPaise: number; sgstPaise: number; utgstPaise: number };
+  };
+}) {
+  const identity = xml(`ekavyu:${params.locationId}:gstr3b_offset:${params.periodKey}`);
+  const dateStr = params.endDate.replace(/-/g, "");
+  const outIgst = params.setOff.forwardLiability.igstPaise;
+  const outCgst = params.setOff.forwardLiability.cgstPaise;
+  const outSgst = params.setOff.forwardLiability.sgstPaise + params.setOff.forwardLiability.utgstPaise;
+  const usedIgstItc = params.setOff.itcUtilized.igstPaidByIgst + params.setOff.itcUtilized.cgstPaidByIgst + params.setOff.itcUtilized.sgstUtgstPaidByIgst;
+  const usedCgstItc = params.setOff.itcUtilized.cgstPaidByCgst + params.setOff.itcUtilized.igstPaidByCgst;
+  const usedSgstItc = params.setOff.itcUtilized.sgstUtgstPaidBySgstUtgst + params.setOff.itcUtilized.igstPaidBySgstUtgst;
+  const cashForward =
+    params.setOff.cashPayableForward.igstPaise +
+    params.setOff.cashPayableForward.cgstPaise +
+    params.setOff.cashPayableForward.sgstPaise +
+    params.setOff.cashPayableForward.utgstPaise;
+  const rcmTotal =
+    params.setOff.rcmCashLiability.igstPaise +
+    params.setOff.rcmCashLiability.cgstPaise +
+    params.setOff.rcmCashLiability.sgstPaise +
+    params.setOff.rcmCashLiability.utgstPaise;
+
+  const lines: Array<[string, number]> = [
+    [params.ledgers.outputIgst, -outIgst],
+    [params.ledgers.outputCgst, -outCgst],
+    [params.ledgers.outputSgst, -outSgst],
+    [params.ledgers.inputIgst, usedIgstItc],
+    [params.ledgers.inputCgst, usedCgstItc],
+    [params.ledgers.inputSgst, usedSgstItc],
+    [params.ledgers.gstCashPayable, cashForward],
+  ];
+  const entriesXml = lines
+    .filter(([, v]) => v !== 0)
+    .map(([name, amountPaise]) => renderLedgerLine({ name, amountPaise }))
+    .join("");
+
+  const companyVar = params.companyName
+    ? `<STATICVARIABLES><SVCURRENTCOMPANY>${xml(params.companyName)}</SVCURRENTCOMPANY></STATICVARIABLES>`
+    : "";
+  const voucher = `<TALLYMESSAGE xmlns:UDF="TallyUDF"><VOUCHER REMOTEID="${identity}" VCHTYPE="Journal" ACTION="Create" OBJVIEW="Accounting Voucher View"><DATE>${dateStr}</DATE><GUID>${identity}</GUID><VOUCHERTYPENAME>Journal</VOUCHERTYPENAME><VOUCHERNUMBER>GSTR3B-${xml(params.periodKey)}</VOUCHERNUMBER><PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW><ISINVOICE>No</ISINVOICE><NARRATION>Ekavyu GSTR-3B Sec 49/Rule 88A GST Set-off Journal for ${xml(params.periodKey)} (RCM cash payable ${money(rcmTotal)})</NARRATION>${entriesXml}</VOUCHER></TALLYMESSAGE>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME>${companyVar}</REQUESTDESC><REQUESTDATA>${voucher}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
 }
 
 export function buildDeliveryChallanTallyXml(params: {

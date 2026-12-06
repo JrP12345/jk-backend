@@ -8,8 +8,10 @@ import { Medicine } from "../models/Medicine.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { PharmacyInventoryError } from "../utilities/pharmacyInventory.ts";
 import { purchaseScope, scopedParty, scopedPurchase, savePharmacyParty, savePharmacyPurchaseDraft } from "../services/PharmacyPurchaseDraftService.ts";
+import { decidePurchaseVarianceApproval, listSupplierContracts, saveSupplierContract } from "../services/PharmacySupplierContractService.ts";
 import { object, identifier } from "../schemas/pharmacyPurchases.ts";
 import { successResponse, errorResponse, escapeRegex } from "../utilities/helpers.ts";
+import { medicineSearchFilter } from "../utilities/pharmacySearch.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { UTGST_STATE_CODES } from "../utilities/pharmacyTax.ts";
 import { Location } from "../models/Location.ts";
@@ -31,9 +33,17 @@ export async function listPharmacyPurchaseProducts(req: FastifyRequest, reply: F
     const query = object(req.query, ["locationId", "limit", "cursor", "search", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
     const limit = query.limit === undefined ? 25 : Number(query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || query.search !== undefined && (typeof query.search !== "string" || query.search.length > 100)) throw new CommandError(400, "Invalid product search or page size");
-    const rows = await Medicine.find({ locationId: scope.locationId, deletedAt: null, unitDefinition: { $exists: true }, ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}),
-      ...(query.search?.trim() ? { $or: [{ name: { $regex: escapeRegex(query.search.trim()), $options: "i" } }, { genericName: { $regex: escapeRegex(query.search.trim()), $options: "i" } }, { barcodes: query.search.trim() }] } : {}) })
-      .select("name genericName strength manufacturer category unitDefinition price hsnCode").sort({ _id: 1 }).limit(limit + 1).lean();
+    const term = query.search?.trim() || "";
+    const idxFilter = term ? medicineSearchFilter(term) : {};
+    const rows = await Medicine.find({
+      locationId: scope.locationId,
+      deletedAt: null,
+      unitDefinition: { $exists: true },
+      ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}),
+      ...(term ? { $or: [...(idxFilter.$and ? [idxFilter] : []), { barcodes: term }] } : {}),
+    })
+      .select("name genericName composition strength manufacturer marketer category barcodes packBarcodes unitDefinition price hsnCode gstRate taxClassification dispensingRevision scheduleType")
+      .sort({ _id: 1 }).limit(limit + 1).maxTimeMS(3000).lean();
     const page = rows.slice(0, limit);
     return reply.send(successResponse({ items: page.map(dto), nextCursor: rows.length > limit ? String(page.at(-1)!._id) : null }));
   } catch (error) { return failure(reply, error); }
@@ -132,5 +142,20 @@ export async function listPurchaseReceipts(req: FastifyRequest, reply: FastifyRe
 async function write(req: FastifyRequest, reply: FastifyReply, parties: boolean) {
   reply.header("Cache-Control", "no-store");
   try { const id = (req.params as { id?: string }).id, row = parties ? await savePharmacyParty(req, id) : await savePharmacyPurchaseDraft(req, id); return reply.code(id ? 200 : 201).send(successResponse(dto(row))); }
+  catch (error) { return failure(reply, error); }
+}
+export async function getSupplierContracts(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try { return reply.send(successResponse(await listSupplierContracts(req))); }
+  catch (error) { return failure(reply, error); }
+}
+export async function putSupplierContract(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try { return reply.send(successResponse(await saveSupplierContract(req))); }
+  catch (error) { return failure(reply, error); }
+}
+export async function postPurchaseVarianceDecision(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try { return reply.send(successResponse(await decidePurchaseVarianceApproval(req, (req.params as { id: string }).id))); }
   catch (error) { return failure(reply, error); }
 }

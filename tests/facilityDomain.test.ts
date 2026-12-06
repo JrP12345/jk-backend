@@ -10,6 +10,9 @@ import { Doctor } from "../models/Doctor.ts";
 import { DoctorAssignment } from "../models/DoctorAssignment.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { ModuleRegistry } from "../models/ModuleRegistry.ts";
+import { SaaSPlan } from "../models/SaaSPlan.ts";
+import { Subscription } from "../models/Subscription.ts";
+import { calculateCommercialQuote } from "../utilities/commercialQuote.ts";
 
 let root: any, admin: any, foreignAdmin: any, organization: any, foreignOrganization: any, hospital: any, diagnostics: any;
 const cookies = async (user: any, org?: string) => ({ access_token: (await fixtureAccessToken({ id: user.id, email: user.email, role: user.role, organization_id: org })) });
@@ -19,7 +22,7 @@ beforeAll(async () => {
   root = await User.create({ name: "Facility Root", email: "root@facility-domain.test", role: "root" });
   for (const [name, facilityType] of [["Mixed Healthcare", "hospital"], ["Other Healthcare", "diagnostic_center"]]) {
     const response = await app.inject({ method: "POST", url: "/api/onboarding/organization", cookies: (await cookies(root)), payload: {
-      org_name: name, city: "Surat", facilityType, plan: "professional", admin_name: "Administrator", admin_email: `${facilityType}@facility-domain.test`, admin_password: "Password123!", sendWelcomeEmail: false,
+      org_name: name, city: "Surat", facilityType, plan: "professional", admin_name: "Administrator", admin_email: `${facilityType}@facility-domain.test`, admin_password: "Password123!", sendWelcomeEmail: false, isPublished: true,
     } });
     expect(response.statusCode, response.body).toBe(201);
     const org = await Organization.findById(response.json().data.organization.id);
@@ -50,9 +53,42 @@ describe("Organization tenant and physical facility contracts", () => {
     expect(diagnostics.facilityType).toBe("diagnostic_center");
     const response = await app.inject({ method: "POST", url: "/api/onboarding/locations", cookies: (await cookies(root)), payload: { organizationId: organization.id, name: "Neighborhood clinic", city: "Valsad", facilityType: "clinic" } });
     expect(response.statusCode, response.body).toBe(201);
-    expect(response.json().data).toMatchObject({ organizationId: organization.id, facilityType: "clinic" });
+    expect(response.json().data).toMatchObject({ organizationId: organization.id, facilityType: "clinic", isPublished: false });
     const list = await app.inject({ method: "GET", url: `/api/onboarding/locations?organizationId=${organization.id}`, cookies: (await cookies(root)) });
     expect(list.json().data.map((row: any) => row.facilityType).sort()).toEqual(["clinic", "hospital"]);
+  });
+
+  it("publishes an added branch only when publication is explicitly selected", async () => {
+    const response = await app.inject({ method: "POST", url: "/api/onboarding/locations", cookies: await cookies(root),
+      payload: { organizationId: foreignOrganization.id, name: "Published diagnostic branch", city: "Valsad", facilityType: "diagnostic_center", isPublished: true } });
+    expect(response.statusCode, response.body).toBe(201);
+    expect(response.json().data.isPublished).toBe(true);
+  });
+
+  it("preserves a current product subscription’s selected branches for Root", async () => {
+    const tenant = await Organization.create({ name: "Subscribed clinic", city: "Valsad", countryCode: "IN", currency: "INR", maxLocations: 1 });
+    const selected = await Location.create({ organizationId: tenant.id, name: "Current branch", city: "Valsad" });
+    const outside = await Location.create({ organizationId: tenant.id, name: "Archived branch", city: "Valsad", isActive: false });
+    const pricing = { revision: 1, monthly: { clinicPaise: 10000, pharmacyPaise: 10000, pharmacyAddonPaise: 10000, extraDoctorPaise: 10000 },
+      taxMode: "inclusive" as const, taxRateBps: 0, includedDoctors: 1, doctorsPerAdditionalClinic: 1 };
+    const plan = await SaaSPlan.create({ name: "Facility product plan", slug: "facility-product-plan", commercialFamily: "location_products",
+      legacyTier: "starter", commercialPricing: pricing, description: "One selected clinic", monthlyPrice: 100, annualPrice: 1200,
+      limits: { maxLocations: 2, maxDoctors: 2, maxStaff: 5 }, currency: "INR" });
+    const quote = calculateCommercialQuote(tenant.id, { ...plan.toObject(), id: plan.id }, { billingCycle: "monthly", priceRevision: 1, doctorSeats: 1,
+      locations: [{ locationId: selected.id, clinic: true, pharmacy: false, capabilityRevision: 0 }] });
+    const end = new Date(Date.now() + 86_400_000);
+    await Subscription.create({ organizationId: tenant.id, planId: plan.id, commercialQuote: quote, status: "trialing", entitlementSource: "trial",
+      trialEndsAt: end, currentPeriodEnd: end });
+    const auth = await cookies(root);
+    const responses = await Promise.all([
+      app.inject({ method: "POST", url: "/api/onboarding/locations", cookies: auth, payload: { organizationId: tenant.id, name: "Unquoted branch", city: "Valsad" } }),
+      app.inject({ method: "DELETE", url: `/api/onboarding/locations/${selected.id.toUpperCase()}?organizationId=${tenant.id}`, cookies: auth }),
+      app.inject({ method: "POST", url: `/api/onboarding/locations/${outside.id}/reactivate?organizationId=${tenant.id}`, cookies: auth }),
+    ]);
+    for (const response of responses) expect(response.statusCode, response.body).toBe(409);
+    expect(await Location.countDocuments({ organizationId: tenant.id })).toBe(2);
+    expect(await Location.findById(selected.id)).toMatchObject({ isActive: true });
+    expect(await Location.findById(outside.id)).toMatchObject({ isActive: false });
   });
 
   it("keeps existing type on a partial edit and rejects unknown types without modifying it", async () => {
@@ -76,7 +112,7 @@ describe("Organization tenant and physical facility contracts", () => {
     expect(profile.json().data.locations.find((row: any) => row.id === unclassified.id).facilityType).toBeNull();
     const detail = await app.inject({ method: "GET", url: `/api/public/locations/${await providerFixtureSlug("location", hospital.id)}` });
     expect(detail.statusCode, detail.body).toBe(200);
-    expect(detail.json().data).toMatchObject({ id: hospital.id, facilityType: "hospital", organizationLocationCount: 3 });
+    expect(detail.json().data).toMatchObject({ id: hospital.id, facilityType: "hospital", organizationLocationCount: 2 });
     const slug = await app.inject({ method: "GET", url: `/api/public/locations/${detail.json().data.slug}` });
     expect(slug.json().data.id).toBe(hospital.id);
     const catalog = await app.inject({ method: "GET", url: "/api/public/locations?limit=100" });
@@ -94,6 +130,19 @@ describe("Organization tenant and physical facility contracts", () => {
       const response = await app.inject({ method: "POST", url: "/api/onboarding/locations", cookies: (await cookies(admin, organization.id)), payload: { name: "New diagnostics", city: "Surat", facilityType: "diagnostic_center" } });
       expect(response.statusCode, response.body).toBe(403);
       expect(await Location.countDocuments({ organizationId: organization.id, isActive: true })).toBe(count);
+    } finally { await Organization.updateOne({ _id: organization.id }, { maxLocations: 20 }); }
+  });
+
+  it("allocates a final branch slot only once on concurrent requests", async () => {
+    const count = await Location.countDocuments({ organizationId: organization.id, isActive: true });
+    await Organization.updateOne({ _id: organization.id }, { maxLocations: count + 1 });
+    try {
+      const auth = await cookies(admin, organization.id);
+      const outcomes = await Promise.all(["Service A", "Service B"].map(name => app.inject({
+        method: "POST", url: "/api/onboarding/locations", cookies: auth, payload: { name, city: "Valsad", facilityType: "medical_center" },
+      })));
+      expect(outcomes.map(response => response.statusCode).sort((a, b) => a - b)).toEqual([201, 403]);
+      expect(await Location.countDocuments({ organizationId: organization.id, isActive: true })).toBe(count + 1);
     } finally { await Organization.updateOne({ _id: organization.id }, { maxLocations: 20 }); }
   });
 

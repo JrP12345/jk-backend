@@ -47,7 +47,7 @@ it.each([1, 10, 20])("profiles a %i-line paid save with historical lots", async 
     } finally { mongoose.set("debug", previous); }
     expect(response.statusCode, response.body).toBe(201);
     expect(response.json().data).toMatchObject({ status: "paid", totalPaise: total });
-    expect(lotReads).toBe(lineCount);
+    expect(lotReads).toBe(1);
     expect(medicineReads).toBe(lineCount + 1);
     samples.push({ elapsedMs: Math.round(performance.now() - started), queries, medicineReads, lotReads, timing: response.headers["server-timing"] });
   }

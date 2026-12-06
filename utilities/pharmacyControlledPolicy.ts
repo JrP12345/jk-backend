@@ -15,12 +15,27 @@ export interface ControlledCapabilityLike {
   } | null;
 }
 
+export const MEDICINE_SCHEDULE_TYPES = ["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] as const;
+export type MedicineScheduleType = (typeof MEDICINE_SCHEDULE_TYPES)[number];
+
 export function isControlledWorkflowEnvEnabled(): boolean {
   return process.env.PHARMACY_CONTROLLED_WORKFLOWS_ENABLED === "true";
 }
 
 export function isControlledSchedule(scheduleType?: string | null): scheduleType is "schedule_x" | "narcotic" {
   return scheduleType === "schedule_x" || scheduleType === "narcotic";
+}
+
+export function isOrdinaryCounterSchedule(scheduleType?: string | null): scheduleType is "general" | "otc" | "schedule_g" {
+  return scheduleType === "general" || scheduleType === "otc" || scheduleType === "schedule_g";
+}
+
+export function requiresPrescriptionSchedule(scheduleType?: string | null): boolean {
+  return scheduleType === "schedule_h" || scheduleType === "schedule_h1" || scheduleType === "schedule_x" || scheduleType === "narcotic";
+}
+
+export function requiresMedicalSupervisionSchedule(scheduleType?: string | null): boolean {
+  return scheduleType === "schedule_g";
 }
 
 /**

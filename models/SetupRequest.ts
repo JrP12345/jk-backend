@@ -10,6 +10,7 @@ const schema = new Schema({
   planName: { type: String, default: "Help me choose a plan" },
   status: { type: String, enum: ["new", "contacted", "closed"], default: "new" },
   reviewedBy: { type: Schema.Types.ObjectId, ref: "User" },
+  organizationId: { type: Schema.Types.ObjectId, ref: "Organization" },
 }, { timestamps: true });
 schema.index({ status: 1, _id: -1 });
 export const SetupRequest = mongoose.model("SetupRequest", schema);

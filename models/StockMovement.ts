@@ -19,7 +19,7 @@ const schema = new Schema({
   afterQuantity: safeQuantity,
   quantityDelta: { type: Number, required: true, validate: Number.isSafeInteger },
   allocations: { type: [allocationSchema], default: [] },
-  reason: { type: String, enum: ["opening_baseline", "opening_receipt", "receipt", "dispense", "physical_audit", "damaged", "expired", "restock", "other", "sales_return", "purchase_return", "transfer_out", "transfer_in", "transfer_return", "challan_out", "challan_return"], required: true },
+  reason: { type: String, enum: ["opening_baseline", "opening_receipt", "receipt", "dispense", "physical_audit", "damaged", "expired", "recall_disposal", "restock", "other", "sales_return", "purchase_return", "transfer_out", "transfer_in", "transfer_return", "challan_out", "challan_return"], required: true },
   disposition: { type: String, enum: ["opening_checkpoint", "opening_receipt", "receipt", "dispense", "count_correction", "write_off", "quarantine_return", "restock_return", "supplier_return", "transfer_out", "transfer_in", "transfer_return", "challan_out", "challan_return"], required: true },
   transferSource: { type: new Schema({ transferId: { type: Schema.Types.ObjectId, required: true }, eventId: { type: Schema.Types.ObjectId, required: true } }, { _id: false }), default: undefined },
   returnId: { type: Schema.Types.ObjectId },

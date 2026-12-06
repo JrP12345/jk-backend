@@ -310,7 +310,7 @@ export function requiredSellerFormsForSupply(opts: {
     return requiresScheduleC ? ["21"] : ["20"];
   }
 
-  if (scheduleType === "general") {
+  if (scheduleType === "general" || scheduleType === "otc" || scheduleType === "schedule_g") {
     if (channel === "wholesale") return requiresScheduleC ? ["21B"] : ["20B"];
     if (channel === "transfer") {
       if (transferDistinctGstin) return requiresScheduleC ? ["21B"] : ["20B"];
@@ -329,7 +329,7 @@ export function evaluateSellerLicences(
 ): SellerLicenceValidationResult {
   const channel: PharmacyBusinessChannel = opts.channel ?? (opts.isWholesale ? "wholesale" : "retail");
   const schedule = opts.scheduleType || "general";
-  if (!["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(schedule)) {
+  if (!["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(schedule)) {
     return {
       eligible: false,
       reasons: ["Explicit reviewed schedule classification is required before dispensing"],

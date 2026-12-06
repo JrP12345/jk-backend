@@ -147,36 +147,52 @@ export function settlementInput(raw: unknown, kind: SettlementKind): SettlementI
     if (!Array.isArray(body.allocations) || !body.allocations.length || body.allocations.length > 100) {
       throw new CommandError(400, "Allocate the actual amount to 1 to 100 supplier sources");
     }
-    const ids = new Set<string>();
+    const seenKeys = new Set<string>();
     const allocations = body.allocations.map((rawLine: unknown) => {
       const line = object(rawLine, [
-        isSupplierCredit ? "purchaseReturnId" : "purchaseId",
-        "openingBalanceId",
-        ...(isSupplierCredit ? ["financialNoteId"] : []),
+        ...(isSupplierCredit ? ["purchaseReturnId", "financialNoteId", "purchaseId", "openingBalanceId"] : ["purchaseId", "openingBalanceId"]),
         "amountPaise",
         "expectedSettlementRevision",
       ]);
-      const chosen = [
-        line.openingBalanceId !== undefined ? "openingBalanceId" : null,
-        isSupplierCredit && line.purchaseReturnId !== undefined ? "purchaseReturnId" : null,
-        isSupplierCredit && line.financialNoteId !== undefined ? "financialNoteId" : null,
-        !isSupplierCredit && line.purchaseId !== undefined ? "purchaseId" : null,
-      ].filter(Boolean);
-      if (chosen.length !== 1) {
-        throw new CommandError(400, "Select exactly one purchase, return, financial note, or opening balance source");
+      const targetKey = line.openingBalanceId !== undefined
+        ? "openingBalanceId"
+        : line.purchaseId !== undefined
+          ? "purchaseId"
+          : null;
+      const creditDocKey = isSupplierCredit
+        ? line.purchaseReturnId !== undefined
+          ? "purchaseReturnId"
+          : line.financialNoteId !== undefined
+            ? "financialNoteId"
+            : null
+        : null;
+      if (isSupplierCredit) {
+        if (!creditDocKey && targetKey !== "openingBalanceId") {
+          throw new CommandError(400, "Select a supplier return, financial note, or opening balance source");
+        }
+        if (creditDocKey && line.openingBalanceId !== undefined) {
+          throw new CommandError(400, "Specify a target supplier bill (purchaseId), not openingBalanceId, for return/financial note claims");
+        }
+      } else {
+        const chosenCount = (line.openingBalanceId !== undefined ? 1 : 0) + (line.purchaseId !== undefined ? 1 : 0);
+        if (chosenCount !== 1) {
+          throw new CommandError(400, "Select exactly one purchase or opening balance source");
+        }
       }
-      const id = identifier(line.openingBalanceId ?? line.purchaseReturnId ?? line.financialNoteId ?? line.purchaseId);
+      const primaryId = identifier(line.purchaseReturnId ?? line.financialNoteId ?? line.openingBalanceId ?? line.purchaseId);
+      const targetPurchaseId = isSupplierCredit && line.purchaseId !== undefined ? identifier(line.purchaseId) : undefined;
+      const dedupeKey = `${primaryId}:${targetPurchaseId || ""}`;
       const lineAmount = whole(line.amountPaise, "allocated amount");
-      if (!lineAmount || ids.has(id)) throw new CommandError(400, "Use distinct source allocations and positive amounts");
-      ids.add(id);
+      if (!lineAmount || seenKeys.has(dedupeKey)) throw new CommandError(400, "Use distinct source allocations and positive amounts");
+      seenKeys.add(dedupeKey);
       return {
         ...(line.openingBalanceId !== undefined
-          ? { openingBalanceId: id }
+          ? { openingBalanceId: primaryId }
           : isSupplierCredit && line.financialNoteId !== undefined
-            ? { financialNoteId: id }
-            : isSupplierCredit
-              ? { purchaseReturnId: id }
-              : { purchaseId: id }),
+            ? { financialNoteId: primaryId, ...(targetPurchaseId ? { purchaseId: targetPurchaseId } : {}) }
+            : isSupplierCredit && line.purchaseReturnId !== undefined
+              ? { purchaseReturnId: primaryId, ...(targetPurchaseId ? { purchaseId: targetPurchaseId } : {}) }
+              : { purchaseId: primaryId }),
         amountPaise: lineAmount,
         expectedSettlementRevision: whole(line.expectedSettlementRevision, "settlement revision", Number.MAX_SAFE_INTEGER - 1),
       };

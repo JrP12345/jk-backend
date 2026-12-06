@@ -23,6 +23,9 @@ import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { CommandError, commandHash } from "./CommandReceiptService.ts";
 import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
 import { normalizeMedicineSearch, medicineSearchAnchor } from "../utilities/medicineSearchIndex.ts";
+import { MEDICINE_SCHEDULE_TYPES } from "../utilities/pharmacyControlledPolicy.ts";
+import { PHARMACY_TAX_TREATMENTS, evaluateHsnGstAdvisory } from "../utilities/pharmacyTax.ts";
+import { checkDpcoCeiling } from "./PharmacyDpcoService.ts";
 
 export interface ImportRow { sourceLine: number; sourceId: string; sourceKey: string; fields: Record<string, string>; error?: string; data?: Record<string, any> }
 export interface ImportUnit { sourceKey: string; rows: number[]; invalid: boolean; factHash: string; facts: Record<string, any> | Record<string, any>[] }
@@ -41,7 +44,12 @@ export async function inspectPharmacyImport(req: FastifyRequest) {
   const body = req.body as Record<string, unknown>, kind = importKind(body?.kind);
   await requireImportScope(req, body.locationId, kind);
   const parsed = parsePharmacyCsv(body.csv);
-  return { headers: parsed.headers, rowCount: parsed.records.length, fields: PHARMACY_IMPORT_FIELDS[kind], optionalFields: ["barcode", "manufacturer", "strength", "reorderLevel", "rackLocation"] };
+  return {
+    headers: parsed.headers,
+    rowCount: parsed.records.length,
+    fields: PHARMACY_IMPORT_FIELDS[kind],
+    optionalFields: ["composition", "marketer", "outerPackUnit", "packsPerOuter", "barcode", "manufacturer", "strength", "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment"],
+  };
 }
 
 export async function previewPharmacyImport(req: FastifyRequest) {
@@ -62,11 +70,42 @@ export async function previewPharmacyImport(req: FastifyRequest) {
     try {
       sourceId = importReference(sourceId, "source row ID"); row.sourceId = sourceId;
       if (input.kind === "catalogue") {
-        if (!["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(fields.scheduleType)) throw new CommandError(400, "An explicit source schedule classification is required; sale approval remains separate");
-        const metadata = catalogueFields({ name: fields.name, genericName: fields.genericName, category: fields.category, ...(fields.barcode ? { barcodes: [fields.barcode] } : {}),
-          ...(fields.manufacturer ? { manufacturer: fields.manufacturer } : {}), ...(fields.strength ? { strength: fields.strength } : {}), ...(fields.rackLocation ? { rackLocation: fields.rackLocation } : {}), ...(fields.reorderLevel ? { reorderLevel: csvWhole(fields.reorderLevel, "reorder level") } : {}) });
+        if (!(MEDICINE_SCHEDULE_TYPES as readonly string[]).includes(fields.scheduleType)) throw new CommandError(400, "An explicit source schedule classification is required; sale approval remains separate");
+        const metadata = catalogueFields({
+          name: fields.name,
+          genericName: fields.genericName,
+          category: fields.category,
+          ...(fields.composition ? { composition: fields.composition } : {}),
+          ...(fields.barcode ? { barcodes: [fields.barcode] } : {}),
+          ...(fields.manufacturer ? { manufacturer: fields.manufacturer } : {}),
+          ...(fields.marketer ? { marketer: fields.marketer } : {}),
+          ...(fields.strength ? { strength: fields.strength } : {}),
+          ...(fields.rackLocation ? { rackLocation: fields.rackLocation } : {}),
+          ...(fields.reorderLevel ? { reorderLevel: csvWhole(fields.reorderLevel, "reorder level") } : {}),
+        });
         const unitDefinition = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000), ...(fields.outerPackUnit || fields.packsPerOuter ? { outerPackUnit: fields.outerPackUnit, packsPerOuter: csvWhole(fields.packsPerOuter, "packs per outer", 1_000_000) } : {}) }, 1);
-        row.data = { ...metadata, unitDefinition, scheduleType: fields.scheduleType, price: csvPaise(fields.sellingPrice, "selling price") / 100 };
+        const hsnCode = fields.hsnCode?.trim();
+        if (hsnCode && !/^\d{4}(\d{2})?(\d{2})?$/.test(hsnCode)) throw new CommandError(400, "HSN code must be 4, 6 or 8 digits");
+        let parsedGstRate: number | undefined;
+        if (fields.gstRate !== undefined && fields.gstRate.trim() !== "") {
+          parsedGstRate = Number(fields.gstRate.trim());
+          if (!Number.isFinite(parsedGstRate) || parsedGstRate < 0 || parsedGstRate > 28) throw new CommandError(400, "GST rate must be between 0 and 28");
+        }
+        const treatment = fields.taxTreatment?.trim();
+        if (treatment && !(PHARMACY_TAX_TREATMENTS as readonly string[]).includes(treatment)) {
+          throw new CommandError(400, "Tax treatment must be taxable, exempt, nil_rated, zero_rated or non_gst");
+        }
+        if (hsnCode && parsedGstRate !== undefined && treatment) {
+          evaluateHsnGstAdvisory(hsnCode, parsedGstRate, treatment as any, today);
+        }
+        row.data = {
+          ...metadata,
+          unitDefinition,
+          scheduleType: fields.scheduleType,
+          price: csvPaise(fields.sellingPrice, "selling price") / 100,
+          ...(hsnCode ? { hsnCode } : {}),
+          ...(parsedGstRate !== undefined ? { gstRate: parsedGstRate } : {}),
+        };
       } else if (input.kind === "opening_stock") {
         const medicineId = identifier(fields.medicineId), unit = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000), ...(fields.outerPackUnit || fields.packsPerOuter ? { outerPackUnit: fields.outerPackUnit, packsPerOuter: csvWhole(fields.packsPerOuter, "packs per outer", 1_000_000) } : {}) }, 1);
         const receipt = normalizeStockReceipt({ locationId: scope.locationId, medicineId, receiptLineId: commandHash({ sourceReference: input.sourceReference, sourceId }), kind: "opening", expectedUnitVersion: 1,
@@ -104,9 +143,23 @@ export async function previewPharmacyImport(req: FastifyRequest) {
     if (uncoded.length) {
       const names = uncoded.map(row => normalizeMedicineSearch(row.data!.name));
       const candidates = await Medicine.find({ locationId: scope.locationId, deletedAt: null, "searchIndex.name.grams": { $in: [...new Set(names.map(medicineSearchAnchor))] }, "searchIndex.name.value": { $in: names } })
-        .select("name genericName strength manufacturer category unitDefinition").limit(1001).lean();
+        .select("name genericName strength manufacturer marketer category unitDefinition").limit(1001).lean();
       const known = new Set(candidates.map(catalogueIdentity));
       for (const row of uncoded) if (!row.error && (candidates.length > 1000 || identities.get(catalogueIdentity(row.data!))! > 1 || known.has(catalogueIdentity(row.data!)))) row.error = "Identical medicine and pack may already exist in this branch or file. Review the source; use the existing product rather than creating a duplicate.";
+    }
+    for (const row of rows.filter(item => item.data && !item.error)) {
+      const dpco = await checkDpcoCeiling({
+        organizationId: scope.organizationId,
+        genericName: row.data!.genericName || row.data!.name,
+        strength: row.data!.strength || undefined,
+        dosageForm: row.data!.category,
+        effectiveDateKey: today,
+        unitSellingPaiseInclTax: Math.round(Number(row.data!.price || 0) * 100),
+        gstRatePercent: typeof row.data!.gstRate === "number" ? row.data!.gstRate : undefined,
+      });
+      if (dpco.violated) {
+        row.error = `Selling price exceeds NPPA DPCO 2013 ceiling (${dpco.notificationRef}: max ${(dpco.maxWithGstPaise! / 100).toFixed(2)} INR/unit incl. ${dpco.gstRatePercent}% GST)`;
+      }
     }
   } else if (input.kind === "opening_stock") {
     const ids = rows.filter(row => row.data).map(row => row.data!.medicineId);

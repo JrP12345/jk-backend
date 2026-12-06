@@ -9,6 +9,7 @@ import { createWithSession, withTransaction } from "../utilities/transaction.ts"
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { PharmacyInventoryError, requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
 import { executeRecordedCommand } from "./CommandReceiptService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 
 interface StockSnapshot {
   _id: mongoose.Types.ObjectId;
@@ -53,7 +54,7 @@ export async function appendStockMovement(
   return createWithSession<InstanceType<typeof StockMovement>>(StockMovement, {
     ...common, kind, stockMode, revision: revision + 1, beforeQuantity: medicine.stockQuantity, afterQuantity,
     quantityDelta: afterQuantity - medicine.stockQuantity, allocations, reason,
-    disposition: options.disposition ?? (kind === "adjustment" ? (["damaged", "expired"].includes(reason) ? "write_off" : "count_correction") : kind === "sales_return" ? "quarantine_return" : kind === "purchase_return" ? "supplier_return" : kind),
+    disposition: options.disposition ?? (kind === "adjustment" ? (["damaged", "expired", "recall_disposal"].includes(reason) ? "write_off" : "count_correction") : kind === "sales_return" ? "quarantine_return" : kind === "purchase_return" ? "supplier_return" : kind),
     notes: options.notes, clientRequestId: options.clientRequestId, purchaseSource: options.purchaseSource, returnId: options.returnId, transferSource: options.transferSource,
     ...(options.wholesaleSupply ? { wholesaleSupply: options.wholesaleSupply } : {}),
   }, session);
@@ -66,7 +67,7 @@ export interface StockAdjustmentInput {
   expectedQuantity: number;
   expectedRevision: number;
   clientRequestId: string;
-  reason: "physical_audit" | "damaged" | "expired" | "restock" | "other";
+  reason: "physical_audit" | "damaged" | "expired" | "recall_disposal" | "restock" | "other";
   notes?: string;
 }
 
@@ -77,10 +78,10 @@ export async function adjustMedicineStock(
   if (![input.newQuantity, input.expectedQuantity, input.expectedRevision].every(value => Number.isSafeInteger(value) && value >= 0)) {
     throw new PharmacyInventoryError("Count quantities and revision must be non-negative safe integers", 400);
   }
-  if (!["physical_audit", "damaged", "expired", "restock", "other"].includes(input.reason) ||
+  if (!["physical_audit", "damaged", "expired", "recall_disposal", "restock", "other"].includes(input.reason) ||
       (input.notes !== undefined && (typeof input.notes !== "string" || input.notes.length > 500)) ||
-      (input.reason === "other" && !input.notes?.trim())) {
-    throw new PharmacyInventoryError("A valid adjustment reason and explanatory notes for 'other' are required", 400);
+      (["other", "recall_disposal"].includes(input.reason) && !input.notes?.trim())) {
+    throw new PharmacyInventoryError("A valid adjustment reason and explanatory notes for 'other' or 'recall_disposal' are required", 400);
   }
   const payload = { ...input, notes: input.notes?.trim() || null, actorId: authority.actorId };
   const scope = `pharmacy-stock-adjustment:${authority.organizationId}:${authority.locationId}:${input.medicineId}`;
@@ -108,15 +109,15 @@ export async function adjustMedicineStock(
     const delta = input.newQuantity - oldQuantity;
     const afterQuantity = medicine.stockQuantity + delta;
     if (!Number.isSafeInteger(afterQuantity) || afterQuantity < 0) throw new PharmacyInventoryError("Adjustment exceeds available stock or safe quantity limits");
-    if ((["damaged", "expired"].includes(input.reason) && delta >= 0) || (input.reason === "restock" && delta <= 0)) {
+    if ((["damaged", "expired", "recall_disposal"].includes(input.reason) && delta >= 0) || (input.reason === "restock" && delta <= 0)) {
       throw new PharmacyInventoryError("Write-offs must reduce stock and restock must increase stock", 400);
     }
     const expiry = batch ? batch.expiryDate : medicine.expiryDate;
     if (delta > 0 && (!expiry || !Number.isFinite(new Date(expiry).getTime()) || new Date(expiry) <= new Date() || batch?.status === "expired")) {
       throw new PharmacyInventoryError("Cannot increase stock with expired or unknown expiry; review inventory");
     }
-    const quarantineDisposal = batch?.status === "quarantined" && delta < 0 && ["damaged", "expired"].includes(input.reason) && (input.notes?.trim().length || 0) >= 3;
-    if (batch && !["active", "expired", "depleted"].includes(batch.status) && !quarantineDisposal) throw new PharmacyInventoryError("Quarantined goods may only be reduced through a reviewed damaged/expired disposal with a source reference; they cannot be released for sale here");
+    const quarantineDisposal = batch?.status === "quarantined" && delta < 0 && ["damaged", "expired", "recall_disposal"].includes(input.reason) && (input.notes?.trim().length || 0) >= 3;
+    if (batch && !["active", "expired", "depleted"].includes(batch.status) && !quarantineDisposal) throw new PharmacyInventoryError("Quarantined goods may only be reduced through a reviewed damaged/expired/recall disposal with a source reference; they cannot be released for sale here");
     const allocations: StockAllocation[] = [];
     if (batch) {
       const totals = await MedicineBatch.aggregate([
@@ -149,9 +150,27 @@ export async function adjustMedicineStock(
       action: "MEDICINE_STOCK_ADJUSTMENT", targetId: medicine._id, targetModel: "Medicine",
       details: { movementId: movement._id, oldQuantity, newQuantity: input.newQuantity, adjustmentDelta: delta,
         revision: movement.revision, reason: input.reason, notes: input.notes?.trim() || null } }, session);
-    if ((input.reason === "damaged" || input.reason === "expired") && delta < 0) {
+    if ((input.reason === "damaged" || input.reason === "expired" || input.reason === "recall_disposal") && delta < 0) {
+      await assertAccountingDateOpen({
+        organizationId: authority.organizationId,
+        locationId: authority.locationId,
+        date: new Date(),
+        session,
+        actorId: authority.actorId,
+        reference: String(movement._id),
+      });
       const { recordWriteOffItcReversalInTransaction } = await import("./PharmacyItcService.ts");
-      const unitCostPaise = Math.max(0, Math.round(Number((batch as any)?.unitCostPaise ?? ((medicine as any).costPrice ?? 0) * 100)));
+      const qtyAbs = Math.abs(delta);
+      const basis = (batch as any)?.costBasis;
+      const costPaise =
+        basis && Number.isSafeInteger(basis.totalPaise) && Number.isSafeInteger(basis.receivedBaseUnits) && basis.receivedBaseUnits > 0
+          ? Math.max(0, Math.round((basis.totalPaise * qtyAbs) / basis.receivedBaseUnits))
+          : Math.max(
+              0,
+              Math.round(
+                Number((batch as any)?.unitCostPaise ?? ((batch as any)?.purchaseCost ? Number((batch as any).purchaseCost) * 100 : undefined) ?? ((medicine as any).costPrice ?? 0) * 100),
+              ) * qtyAbs,
+            );
       const gstRatePercent = Math.max(0, Number(medicine.gstRate ?? 0));
       await recordWriteOffItcReversalInTransaction({
         organizationId: authority.organizationId,
@@ -159,7 +178,7 @@ export async function adjustMedicineStock(
         actorId: authority.actorId,
         movementId: String(movement._id),
         reason: input.reason,
-        costPaise: unitCostPaise * Math.abs(delta),
+        costPaise,
         gstRatePercent,
         notes: input.notes?.trim(),
       }, session);

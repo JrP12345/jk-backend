@@ -3,14 +3,20 @@ import type { FastifyRequest } from "fastify";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { PharmacyPurchaseReceipt } from "../models/PharmacyPurchaseReceipt.ts";
 import { PharmacyPurchaseReturn } from "../models/PharmacyPurchaseReturn.ts";
+import { PharmacyPurchaseReturnCompliance } from "../models/PharmacyPurchaseReturnCompliance.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { Medicine } from "../models/Medicine.ts";
+import { PharmacyRecall } from "../models/PharmacyRecall.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { purchaseReturnInput, unlinkedSupplierReturnInput } from "../schemas/pharmacyPurchaseReturns.ts";
 import { identifier } from "../schemas/pharmacyPurchases.ts";
 import { allocateDeliveryChallanNumber } from "../utilities/invoiceNumber.ts";
+import { evaluateCompliancePolicy } from "../utilities/pharmacyCompliance.ts";
+import { resolveWholesaleTaxContext } from "../utilities/pharmacyWholesaleGst.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { allocateSourceCredit } from "./InvoiceCalculationService.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
@@ -89,6 +95,128 @@ export async function quotePurchaseReturn(req: FastifyRequest, rawId: string) {
         lines: prepared.lines.map(({ receiptId, receiptLineId, quantity, expectedStockRevision }) => ({ receiptId, receiptLineId, quantity, expectedStockRevision })) } };
   }, { readConcern: { level: "snapshot" } });
 }
+async function createPurchaseReturnComplianceInTx(params: {
+  scope: Scope;
+  returnId: mongoose.Types.ObjectId;
+  purchaseId?: string;
+  supplierId: mongoose.Types.ObjectId;
+  returnKind: "purchase_linked" | "unlinked_expiry";
+  circularMode: "standard_return" | "circular_72_option_a_tax_invoice" | "circular_72_option_b_challan";
+  documentNumber: string;
+  expectedCreditPaise: number;
+  lines?: Array<{ gstRate?: number; taxTreatment?: string; grossAmountPaise?: number }>;
+  session: mongoose.ClientSession;
+}) {
+  const [sellerProfile, supplierParty] = await Promise.all([
+    PharmacyTaxProfile.findOne({ organizationId: params.scope.organizationId, locationId: params.scope.locationId }).session(params.session).lean(),
+    PharmacyParty.findOne({ _id: params.supplierId, organizationId: params.scope.organizationId }).session(params.session).lean(),
+  ]);
+  const supplierState = String(supplierParty?.stateCode || supplierParty?.licence?.stateCode || sellerProfile?.stateCode || "").trim();
+  const isInterstate = Boolean(sellerProfile?.stateCode && supplierState && sellerProfile.stateCode !== supplierState);
+  let optionATaxFields: Record<string, unknown> = {};
+  if (params.circularMode === "circular_72_option_a_tax_invoice" && sellerProfile) {
+    const taxMode = resolveWholesaleTaxContext({
+      sellerStateCode: sellerProfile.stateCode,
+      sellerRegistration: sellerProfile.registration,
+      buyerBillingStateCode: supplierState || sellerProfile.stateCode,
+    }).taxMode;
+    let taxablePaise = 0, cgstPaise = 0, sgstPaise = 0, utgstPaise = 0, igstPaise = 0, dominantRate = 0;
+    const srcLines = params.lines?.length ? params.lines : [{ taxTreatment: "taxable", grossAmountPaise: params.expectedCreditPaise, gstRate: 0 }];
+    for (const l of srcLines) {
+      const gross = Math.max(0, Math.round(Number(l.grossAmountPaise || 0)));
+      const rate = l.taxTreatment === "taxable" ? Math.max(0, Number(l.gstRate || 0)) : 0;
+      if (rate > dominantRate) dominantRate = rate;
+      if (rate === 0 || gross === 0) {
+        taxablePaise += gross;
+        continue;
+      }
+      const rateBps = BigInt(Math.round(rate * 100));
+      const base = Number((BigInt(gross) * 10000n + (10000n + rateBps) / 2n) / (10000n + rateBps));
+      const tax = Math.max(0, gross - base);
+      taxablePaise += base;
+      if (taxMode === "igst") igstPaise += tax;
+      else if (taxMode === "utgst") {
+        const half = Math.floor(tax / 2);
+        cgstPaise += tax - half;
+        utgstPaise += half;
+      } else {
+        const half = Math.floor(tax / 2);
+        cgstPaise += tax - half;
+        sgstPaise += half;
+      }
+    }
+    optionATaxFields = {
+      taxablePaise,
+      cgstPaise,
+      sgstPaise,
+      utgstPaise,
+      igstPaise,
+      gstRate: dominantRate,
+      supplyType: isInterstate ? "inter_state" : taxMode === "utgst" ? "intra_ut" : "intra_state",
+    };
+  }
+  const policyEval = sellerProfile
+    ? evaluateCompliancePolicy({
+        sellerProfile,
+        documentKind: params.circularMode === "circular_72_option_a_tax_invoice" ? "tax_invoice" : "purchase_return",
+        invoiceType: "B2B",
+        buyerGstRegistration: supplierParty?.gstRegistration,
+        buyerGstin: supplierParty?.gstin || undefined,
+        isInterstate,
+        physicalMovement: true,
+        lines: params.lines?.length ? params.lines : [{ taxTreatment: "taxable", grossAmountPaise: params.expectedCreditPaise }],
+        roundOffPaise: 0,
+      })
+    : null;
+  const eWayBillState = {
+    applicable: Boolean(policyEval?.eWayBillApplicable),
+    ...(policyEval?.eWayBillReason ? { mandatoryReason: policyEval.eWayBillReason } : {}),
+    ...(policyEval?.eWayBillThresholdPaise !== undefined ? { thresholdPaise: policyEval.eWayBillThresholdPaise } : {}),
+    status: policyEval?.eWayBillApplicable ? ("pending" as const) : ("not_applicable" as const),
+    providerMode: policyEval?.eWayBillApplicable ? policyEval.eWayBillMode : ("none" as const),
+  };
+  const dispatchState = {
+    mode: "delivery" as const,
+    status: "not_dispatched" as const,
+    revision: 0,
+    ...(supplierParty?.address ? { shippingAddress: supplierParty.address } : {}),
+    ...(supplierParty?.city ? { shippingCity: supplierParty.city } : {}),
+    ...(supplierState ? { shippingStateCode: supplierState } : {}),
+    ...(supplierParty?.pincode ? { shippingPinCode: supplierParty.pincode } : {}),
+  };
+  await createWithSession(
+    PharmacyPurchaseReturnCompliance,
+    {
+      organizationId: params.scope.organizationId,
+      locationId: params.scope.locationId,
+      purchaseReturnId: params.returnId,
+      ...(params.purchaseId ? { purchaseId: params.purchaseId } : {}),
+      supplierId: params.supplierId,
+      returnKind: params.returnKind,
+      circularMode: params.circularMode,
+      documentNumber: params.documentNumber,
+      ...optionATaxFields,
+      eWayBill: eWayBillState,
+      dispatch: dispatchState,
+      updatedBy: params.scope.actorId,
+    },
+    params.session,
+  );
+  return { documentNumber: params.documentNumber, eWayBill: eWayBillState, dispatch: dispatchState };
+}
+
+export async function readPurchaseReturnCompliance(req: FastifyRequest, rawId: string) {
+  const scope = await purchaseScope(req, (req.query as { locationId?: string })?.locationId);
+  const id = identifier(rawId);
+  const comp = await PharmacyPurchaseReturnCompliance.findOne({
+    organizationId: scope.organizationId,
+    locationId: scope.locationId,
+    $or: [{ purchaseReturnId: id }, { _id: id }],
+  }).lean();
+  if (!comp) throw new CommandError(404, "Supplier return compliance record not found");
+  return comp;
+}
+
 export async function recoverPurchaseReturn(req: FastifyRequest, locationId: unknown, key: string) {
   const scope = await purchaseScope(req, locationId);
   if (!/^[a-zA-Z0-9_-]{8,100}$/.test(key)) throw new CommandError(400, "Invalid supplier return reference");
@@ -106,10 +234,25 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
     requireStockTransaction(session);
     const prepared = await prepare(scope, purchaseId, input, session), purchase = prepared.source.purchase;
     if (purchase.revision !== input.expectedPurchaseRevision || purchase.settlementRevision !== input.expectedSettlementRevision || prepared.expectedCreditPaise !== input.expectedCreditPaise || input.lines.some(line => prepared.lines.find(row => row.receiptId === line.receiptId && row.receiptLineId === line.receiptLineId)!.expectedStockRevision !== line.expectedStockRevision)) throw new CommandError(409, "Supplier source, stock or settlement changed; refresh the return review");
-    const returnId = new mongoose.Types.ObjectId(), lines: any[] = [];
+    let activeRecall: any = null;
+    if ((input as any).recallId) {
+      activeRecall = await PharmacyRecall.findOne({ _id: (input as any).recallId, organizationId: scope.organizationId, status: { $ne: "closed" } }).session(session);
+      if (!activeRecall) throw new CommandError(409, "Active open recall record is required to return quarantined recall lots");
+    }
+    const allowedBatchStatuses = activeRecall ? ["active", "expired", "depleted", "quarantined"] : ["active", "expired", "depleted"];
+    const returnId = new mongoose.Types.ObjectId(), lines: any[] = [], complianceLines: Array<{ gstRate?: number; taxTreatment?: string; grossAmountPaise: number }> = [];
     for (const line of prepared.lines) {
       const medicine = await Medicine.findOne({ _id: line.medicineId, locationId: scope.locationId }).session(session), batch = await MedicineBatch.findOne({ _id: line.batchId, organizationId: scope.organizationId, locationId: scope.locationId }).session(session);
-      if (!medicine?.unitDefinition || !batch || !["active", "expired", "depleted"].includes(batch.status) || batch.quantity < line.quantity) throw new CommandError(409, "Received supplier stock needs review");
+      if (!medicine?.unitDefinition || !batch || !allowedBatchStatuses.includes(batch.status) || batch.quantity < line.quantity) throw new CommandError(409, "Received supplier stock needs review");
+      if (batch.status === "quarantined" && activeRecall) {
+        const recallMatches = activeRecall.branchScopes?.some((b: any) => String(b.locationId) === scope.locationId && (b.batchIds?.some((bid: any) => String(bid) === String(batch._id)) || (activeRecall.batchNumber && batch.batchNumber === activeRecall.batchNumber)));
+        if (!recallMatches) throw new CommandError(409, "Quarantined batch is not part of the referenced recall");
+      }
+      complianceLines.push({
+        gstRate: typeof medicine.gstRate === "number" ? medicine.gstRate : typeof batch.gstRate === "number" ? batch.gstRate : 0,
+        taxTreatment: medicine.taxClassification?.treatment || "taxable",
+        grossAmountPaise: line.expectedCreditPaise,
+      });
       const inventory = await MedicineBatch.find({ medicineId: medicine._id }).limit(5001).session(session);
       if (inventory.length > 5000 || inventory.some(lot => lot.lotVersion !== 1 || String(lot.locationId) !== scope.locationId)) throw new CommandError(409, "Supplier lot history needs inventory review");
       for (const lot of inventory) validateCapturedLot(lot, medicine.unitDefinition, scope.organizationId);
@@ -123,7 +266,16 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
       const { expectedStockRevision: _stock, ...captured } = line; lines.push({ ...captured, movementId: movement._id });
     }
     purchase.settlementRevision++; await purchase.save({ session });
+    if (activeRecall) {
+      const returnedQty = lines.reduce((sum, l) => sum + Number(l.quantity || 0), 0);
+      await PharmacyRecall.updateOne(
+        { _id: activeRecall._id, organizationId: scope.organizationId },
+        { $inc: { "summary.supplierReturnedUnits": returnedQty, revision: 1 } },
+        { session },
+      );
+    }
     const issuedAt = new Date();
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: purchase.supplierInvoiceNumber });
     const circularDocumentNumber =
       input.circularDocumentNumber ||
       (input.circularMode === "circular_72_option_b_challan"
@@ -154,7 +306,7 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
     );
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_PURCHASE_RETURN", category: "BILLING", targetModel: "PharmacyPurchaseReturn", targetId: returnId, details: { purchaseId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, circularDocumentNumber, settlementRevision: purchase.settlementRevision, supplierCreditConfirmed: false } }, session);
     const calcTotals = (purchase.posting as any)?.calculation?.totals;
-    if (prepared.expectedCreditPaise > 0 && calcTotals && calcTotals.payablePaise > 0 &&
+    if (input.circularMode !== "circular_72_option_a_tax_invoice" && prepared.expectedCreditPaise > 0 && calcTotals && calcTotals.payablePaise > 0 &&
         purchase.supplierSnapshot?.gstRegistration === "registered") {
       const ratio = prepared.expectedCreditPaise / calcTotals.payablePaise;
       await recordSupplierReturnItcReversalInTransaction({
@@ -173,8 +325,21 @@ export async function commitPurchaseReturn(req: FastifyRequest, rawId: string) {
         reason: input.reason,
       }, session);
     }
+    const complianceDocNumber = (circularDocumentNumber || `PR-${String(returnId).slice(-10).toUpperCase()}`).slice(0, 16);
+    const prCompliance = await createPurchaseReturnComplianceInTx({
+      scope,
+      returnId,
+      purchaseId,
+      supplierId: purchase.supplierId,
+      returnKind: "purchase_linked",
+      circularMode: input.circularMode,
+      documentNumber: complianceDocNumber,
+      expectedCreditPaise: prepared.expectedCreditPaise,
+      lines: complianceLines,
+      session,
+    });
     await pinPharmacyContinuityLocation(scope.locationId, session);
-    const data = { returnId: String(returnId), purchaseId, locationId: scope.locationId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, ...(circularDocumentNumber ? { circularDocumentNumber } : {}), supplierCreditConfirmed: false, settlementRevision: purchase.settlementRevision, requestKey: key };
+    const data = { returnId: String(returnId), purchaseId, locationId: scope.locationId, expectedCreditPaise: prepared.expectedCreditPaise, circularMode: input.circularMode, ...(circularDocumentNumber ? { circularDocumentNumber } : {}), supplierCreditConfirmed: false, settlementRevision: purchase.settlementRevision, eWayBill: prCompliance.eWayBill, dispatch: prCompliance.dispatch, documentNumber: prCompliance.documentNumber, requestKey: key };
     const saved = await OperationReceipt.updateOne({ scope: operationScope(scope), key }, { $set: { responseCiphertext: JSON.stringify({ version: 1, actorId: scope.actorId, data }) } }).session(session);
     if (saved.matchedCount !== 1) throw new CommandError(409, "Supplier return reservation changed; keep the same reference");
     return String(returnId);
@@ -208,7 +373,15 @@ export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
 
         const returnId = new mongoose.Types.ObjectId();
         const issuedAt = new Date();
+        let activeRecall: any = null;
+        if ((input as any).recallId) {
+          activeRecall = await PharmacyRecall.findOne({ _id: (input as any).recallId, organizationId: scope.organizationId, status: { $ne: "closed" } }).session(session);
+          if (!activeRecall) throw new CommandError(409, "Active open recall record is required to return quarantined recall lots");
+        }
+        const allowedUnlinkedStatuses = activeRecall ? ["active", "expired", "quarantined"] : ["active", "expired"];
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: "unlinked_purchase_return" });
         const lines: any[] = [];
+        const lineTaxMeta: Array<{ gstRate: number; taxTreatment: string }> = [];
 
         for (const reqLot of input.lots) {
           const batch = await MedicineBatch.findOne({
@@ -216,8 +389,12 @@ export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
             organizationId: scope.organizationId,
             locationId: scope.locationId,
           }).session(session);
-          if (!batch || batch.lotVersion !== 1 || !["active", "expired"].includes(batch.status) || batch.quantity < reqLot.quantity) {
+          if (!batch || batch.lotVersion !== 1 || !allowedUnlinkedStatuses.includes(batch.status) || batch.quantity < reqLot.quantity) {
             throw new CommandError(409, "Unlinked return lot unavailable, insufficient quantity, or requires review");
+          }
+          if (batch.status === "quarantined" && activeRecall) {
+            const recallMatches = activeRecall.branchScopes?.some((b: any) => String(b.locationId) === scope.locationId && (b.batchIds?.some((bid: any) => String(bid) === String(batch._id)) || (activeRecall.batchNumber && batch.batchNumber === activeRecall.batchNumber)));
+            if (!recallMatches) throw new CommandError(409, "Quarantined batch is not part of the referenced recall");
           }
           const medicine = await Medicine.findOne({
             _id: batch.medicineId,
@@ -268,6 +445,18 @@ export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
             expectedCreditPaise: reqLot.expectedCreditPaise,
             movementId: movement._id,
           });
+          lineTaxMeta.push({
+            gstRate: typeof medicine.gstRate === "number" ? medicine.gstRate : typeof batch.gstRate === "number" ? batch.gstRate : 0,
+            taxTreatment: medicine.taxClassification?.treatment || "taxable",
+          });
+        }
+        if (activeRecall) {
+          const returnedQty = input.lots.reduce((sum, l) => sum + Number(l.quantity || 0), 0);
+          await PharmacyRecall.updateOne(
+            { _id: activeRecall._id, organizationId: scope.organizationId },
+            { $inc: { "summary.supplierReturnedUnits": returnedQty, revision: 1 } },
+            { session },
+          );
         }
 
         const totalLineExpected = lines.reduce((sum, l) => sum + l.expectedCreditPaise, 0);
@@ -322,17 +511,92 @@ export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
           },
           session,
         );
+        const complianceLines = lines.map((l, idx) => ({
+          gstRate: lineTaxMeta[idx]?.gstRate ?? 0,
+          taxTreatment: lineTaxMeta[idx]?.taxTreatment || "taxable",
+          grossAmountPaise: l.expectedCreditPaise,
+        }));
+        const unlinkedDocNumber = (circularDocumentNumber || `PR-${String(returnId).slice(-10).toUpperCase()}`).slice(0, 16);
+        await createPurchaseReturnComplianceInTx({
+          scope,
+          returnId,
+          supplierId: party._id,
+          returnKind: "unlinked_expiry",
+          circularMode: input.circularMode,
+          documentNumber: unlinkedDocNumber,
+          expectedCreditPaise: reconciledExpected,
+          lines: complianceLines,
+          session,
+        });
+        if (input.circularMode !== "circular_72_option_a_tax_invoice" && reconciledExpected > 0 && party.gstRegistration === "registered") {
+          const sellerProfile = await PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).session(session).lean();
+          if (sellerProfile?.registration === "regular") {
+            const supplierState = String(party.stateCode || party.licence?.stateCode || sellerProfile.stateCode || "").trim();
+            const taxMode = resolveWholesaleTaxContext({
+              sellerStateCode: sellerProfile.stateCode,
+              sellerRegistration: sellerProfile.registration,
+              buyerBillingStateCode: supplierState || sellerProfile.stateCode,
+            }).taxMode;
+            let taxablePaise = 0, cgstPaise = 0, sgstPaise = 0, utgstPaise = 0, igstPaise = 0;
+            for (const cl of complianceLines) {
+              const gross = Math.max(0, Math.round(Number(cl.grossAmountPaise || 0)));
+              const rate = cl.taxTreatment === "taxable" ? Math.max(0, Number(cl.gstRate || 0)) : 0;
+              if (rate === 0 || gross === 0) {
+                taxablePaise += gross;
+                continue;
+              }
+              const rateBps = BigInt(Math.round(rate * 100));
+              const base = Number((BigInt(gross) * 10000n + (10000n + rateBps) / 2n) / (10000n + rateBps));
+              const tax = Math.max(0, gross - base);
+              taxablePaise += base;
+              if (taxMode === "igst") igstPaise += tax;
+              else if (taxMode === "utgst") {
+                const half = Math.floor(tax / 2);
+                cgstPaise += tax - half;
+                utgstPaise += half;
+              } else {
+                const half = Math.floor(tax / 2);
+                cgstPaise += tax - half;
+                sgstPaise += half;
+              }
+            }
+            if (cgstPaise + sgstPaise + utgstPaise + igstPaise > 0) {
+              await recordSupplierReturnItcReversalInTransaction({
+                organizationId: scope.organizationId,
+                locationId: scope.locationId,
+                actorId: scope.actorId,
+                returnId: String(returnId),
+                supplierId: party._id,
+                supplierGstin: party.gstin || undefined,
+                invoiceNumber: unlinkedDocNumber,
+                taxablePaise,
+                cgstPaise,
+                sgstPaise,
+                utgstPaise,
+                igstPaise,
+                reason: input.reason,
+              }, session);
+            }
+          }
+        }
         await pinPharmacyContinuityLocation(scope.locationId, session);
         return String(returnId);
       }),
     { writeConcern: { w: "majority" } },
   );
 
-  const saved = await PharmacyPurchaseReturn.findOne({
-    _id: command.resultId,
-    organizationId: scope.organizationId,
-    locationId: scope.locationId,
-  }).lean();
+  const [saved, compSaved] = await Promise.all([
+    PharmacyPurchaseReturn.findOne({
+      _id: command.resultId,
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+    }).lean(),
+    PharmacyPurchaseReturnCompliance.findOne({
+      purchaseReturnId: command.resultId,
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+    }).lean(),
+  ]);
   if (!saved) throw new CommandError(409, "Committed unlinked supplier return is not visible");
   return {
     returnId: String(saved._id),
@@ -343,6 +607,7 @@ export async function commitUnlinkedSupplierReturn(req: FastifyRequest) {
     ...(saved.circularDocumentNumber ? { circularDocumentNumber: saved.circularDocumentNumber } : {}),
     expectedCreditPaise: saved.expectedCreditPaise,
     createdAt: saved.createdAt,
+    ...(compSaved ? { documentNumber: compSaved.documentNumber, eWayBill: compSaved.eWayBill, dispatch: compSaved.dispatch } : {}),
     replayed: command.replayed,
   };
 }

@@ -43,6 +43,7 @@ export interface IScheduleH1Register {
   prescriptionId?: mongoose.Types.ObjectId;
   encounterId?: mongoose.Types.ObjectId;
   invoiceId?: mongoose.Types.ObjectId;
+  shipmentId?: mongoose.Types.ObjectId;
   dispensedBy?: mongoose.Types.ObjectId;
   dispensedByName?: string;
   dispensedAt: Date;
@@ -83,6 +84,7 @@ const ScheduleH1RegisterSchema = new Schema<IScheduleH1Register>(
     prescriptionId: { type: Schema.Types.ObjectId, ref: "Prescription" },
     encounterId: { type: Schema.Types.ObjectId, ref: "Encounter" },
     invoiceId: { type: Schema.Types.ObjectId, ref: "Invoice" },
+    shipmentId: { type: Schema.Types.ObjectId, ref: "PharmacyCourierShipment" },
     dispensedBy: { type: Schema.Types.ObjectId, ref: "User" },
     dispensedByName: { type: String, trim: true },
     dispensedAt: { type: Date, default: Date.now, index: true },
@@ -103,7 +105,7 @@ ScheduleH1RegisterSchema.pre("validate", function () {
     this.doctorCouncil, this.dispensedByName, this.pharmacistRegNumber, this.pharmacistCouncil, this.pharmacistReviewReference, this.doctorReviewReference, this.classificationReviewReference, this.batchNumber];
   const source = this.recordVersion === 2 ? this.externalPrescriptionId && Number.isSafeInteger(this.externalPrescriptionRevision) && this.externalPrescriptionRevision! > 0 && !this.patientId && !this.doctorId && !this.prescriptionId && !this.encounterId && !this.clinicalNoteId : this.recordVersion === 1 && !this.externalPrescriptionId && this.prescriptionId && this.encounterId && this.clinicalNoteId && this.doctorId;
   if (!source || !["schedule_h", "schedule_h1"].includes(this.scheduleType) || !Number.isSafeInteger(this.quantityDispensed) ||
-      !this.dispenseId || !this.invoiceId || !this.dispensedBy || !this.expiryDate || !this.batchKey ||
+      !this.dispenseId || !(this.invoiceId || this.shipmentId) || !this.dispensedBy || !this.expiryDate || !this.batchKey ||
       ![this.doctorReviewRevision, this.pharmacistReviewRevision].every(value => Number.isSafeInteger(value) && value! > 0) ||
       this.signatureMode !== "reviewed_electronic_record" || fields.some(value => !genuineDetail(value))) throw new Error("Complete captured restricted-supply evidence is required");
   const dispensedAt = this.dispensedAt instanceof Date ? this.dispensedAt : new Date();

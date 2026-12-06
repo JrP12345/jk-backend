@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import mongoose from "mongoose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { app } from "../index.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { Location } from "../models/Location.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { Role } from "../models/Role.ts";
 import { User } from "../models/User.ts";
 import { createAuthSession } from "../utilities/helpers.ts";
@@ -17,6 +18,10 @@ const uid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 12);
 beforeAll(async () => {
   await app.ready();
   await Promise.all(Object.values(mongoose.models).map(m => m.init()));
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 async function setupOrg(
@@ -96,10 +101,14 @@ describe("Phase 7 Specialty Formats & Multi-Country Tax", () => {
     expect(bookRes.statusCode).toBe(201);
     expect(bookRes.json().data.status).toBe("booked");
 
+    vi.stubEnv("PHARMACY_COURIER_WEBHOOK_SECRET", "p7-courier-secret");
+    const hookBody = { awbNumber: "AWB-2026-77", provider: "manual", status: "delivered", remarks: "Signed at gate" };
+    const hookSig = crypto.createHmac("sha256", "p7-courier-secret").update(JSON.stringify(hookBody)).digest("hex");
     const hookRes = await app.inject({
       method: "POST",
       url: "/api/public/pharmacy-courier/webhook",
-      payload: { awbNumber: "AWB-2026-77", provider: "manual", status: "delivered", remarks: "Signed at gate" },
+      headers: { "x-courier-signature": hookSig },
+      payload: hookBody,
     });
     expect(hookRes.statusCode).toBe(200);
     expect(hookRes.json().data.status).toBe("delivered");
@@ -108,6 +117,20 @@ describe("Phase 7 Specialty Formats & Multi-Country Tax", () => {
   it("7B: creates HQ-franchisee governance agreements and computes royalty & pooled rebate accruals", async () => {
     const hq = await setupOrg("HQ Org");
     const franchisee = await setupOrg("Franchisee Org");
+
+    await PharmacyParty.create({
+      organizationId: franchisee.organizationId,
+      locationIds: [franchisee.locationId],
+      kinds: ["supplier"],
+      name: "HQ Franchisor",
+      normalizedName: `hq_franchisor_${uid()}`,
+      address: "SG Highway, Ahmedabad",
+      linkedOrganizationId: hq.organizationId,
+      linkedLocationId: hq.locationId,
+      gstRegistration: "unregistered",
+      createdBy: franchisee.userId,
+      updatedBy: franchisee.userId,
+    });
 
     await Invoice.collection.insertOne({
       _id: new mongoose.Types.ObjectId(),

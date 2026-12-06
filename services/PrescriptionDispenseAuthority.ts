@@ -61,14 +61,34 @@ export async function authorizePrescriptionDispense(authority: PharmacyDispenseA
     const total = mappings.filter(rx => rx.medicineId === item.medicineId).reduce((sum, rx) => sum + rx.quantity, 0);
     if (!Number.isSafeInteger(total) || total !== item.quantity) throw new CommandError(409, "Prescription allocations must exactly cover the supplied stock quantities");
   }
+  await requirePharmacyDispenseIndexes();
+  const allocatedMedIds = [...new Set(mappings.map(mapping => mapping.medicineId))];
+  const allocatedMedicines = await Medicine.find({ _id: { $in: allocatedMedIds }, locationId: authority.locationId, deletedAt: null })
+    .select("name genericName scheduleType unitDefinition").lean();
+  const normRx = (value: unknown) => (typeof value === "string" ? value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ") : "");
+  for (const rx of prescriptions) {
+    const mapping = mappings.find(item => item.prescriptionId === String(rx._id))!;
+    const selectedMed = allocatedMedicines.find(m => String(m._id) === mapping.medicineId);
+    if (!selectedMed) throw stale();
+    // Rule 65(11A), Drugs and Cosmetics Rules 1945: no silent pharmacist substitution of prescribed medicine.
+    if (rx.medicineId && String(rx.medicineId) !== mapping.medicineId) {
+      throw new CommandError(409, "Rule 65(11A): prescribed medicine cannot be substituted without a revised prescription");
+    }
+    if (!rx.medicineId) {
+      const rxName = normRx((rx as any).medicineName);
+      const medName = normRx(selectedMed.name);
+      const medGeneric = normRx(selectedMed.genericName);
+      if (rxName && !medName.includes(rxName) && !medGeneric.includes(rxName) && !rxName.includes(medName) && (!medGeneric || !rxName.includes(medGeneric))) {
+        throw new CommandError(409, "Rule 65(11A): dispensed medicine does not match the prescribed formulation");
+      }
+    }
+  }
   const quantitySnapshots = prescriptions.map(rx => prescriptionSupplySnapshot(rx, mappings.find(mapping => mapping.prescriptionId === String(rx._id))!));
   const bounded = quantitySnapshots.filter(snapshot => snapshot.mode === "quantity");
   if (bounded.length) {
-    await requirePharmacyDispenseIndexes();
-    const stocks = await Medicine.find({ _id: { $in: mappings.map(mapping => mapping.medicineId) }, locationId: authority.locationId, deletedAt: null }).select("unitDefinition").lean();
     for (const snapshot of bounded) {
       const mapping = mappings.find(item => item.prescriptionId === snapshot.prescriptionId)!;
-      const medicine = stocks.find(item => String(item._id) === mapping.medicineId);
+      const medicine = allocatedMedicines.find(item => String(item._id) === mapping.medicineId);
       if (!medicine?.unitDefinition || medicine.unitDefinition.baseUnit !== snapshot.baseUnit) throw new CommandError(409, "Selected stock units differ from the actual authorized prescription quantity");
     }
   }

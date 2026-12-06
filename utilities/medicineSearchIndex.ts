@@ -3,11 +3,17 @@ import type { Schema } from "mongoose";
 export const medicineSearchFields = ["name", "genericName", "strength", "manufacturer"] as const;
 export const normalizeMedicineSearch = (value: string) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 
-/** Small literal substring keys, with an exact normalized residual match at read time. */
+/** Small literal substring keys, keeping exact normalized `value` intact while indexing compact separator-free grams. */
 export function medicineSearchValue(input: unknown) {
   const value = normalizeMedicineSearch(typeof input === "string" ? input : "");
-  const letters = Array.from(value), grams = new Set<string>();
-  for (let size = 1; size <= 3; size++) for (let at = 0; at + size <= letters.length; at++) grams.add(letters.slice(at, at + size).join(""));
+  const grams = new Set<string>();
+  const addGrams = (text: string) => {
+    const letters = Array.from(text);
+    for (let size = 1; size <= 3; size++) for (let at = 0; at + size <= letters.length; at++) grams.add(letters.slice(at, at + size).join(""));
+  };
+  addGrams(value);
+  const compact = value.replace(/[-\s]+/g, "");
+  if (compact && compact !== value) addGrams(compact);
   return { value, grams: [...grams] };
 }
 export const medicineSearchAnchor = (term: string) => Array.from(term).slice(0, 3).join("");

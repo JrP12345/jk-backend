@@ -5,6 +5,7 @@ export interface IPharmacyIpdRequisition extends Document {
   locationId: mongoose.Types.ObjectId;
   patientId?: mongoose.Types.ObjectId;
   encounterId?: mongoose.Types.ObjectId;
+  prescriberDoctorId?: mongoose.Types.ObjectId;
   admissionRef: string;
   wardName: string;
   bedNumber?: string;
@@ -19,7 +20,7 @@ export interface IPharmacyIpdRequisition extends Document {
     requestedQty: number;
     issuedQty: number;
     returnedQty: number;
-    batchAllocations: Array<{ batchId: mongoose.Types.ObjectId; quantity: number }>;
+    batchAllocations: Array<{ batchId: mongoose.Types.ObjectId; quantity: number; returnedQuantity?: number }>;
     marEntries: Array<{
       administeredAt: Date;
       administeredBy: mongoose.Types.ObjectId;
@@ -53,7 +54,7 @@ const lineSchema = new Schema(
     issuedQty: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
     returnedQty: { type: Number, default: 0, min: 0, validate: Number.isSafeInteger },
     batchAllocations: {
-      type: [new Schema({ batchId: { type: Schema.Types.ObjectId, required: true }, quantity: { type: Number, required: true, min: 1 } }, { _id: false })],
+      type: [new Schema({ batchId: { type: Schema.Types.ObjectId, required: true }, quantity: { type: Number, required: true, min: 1 }, returnedQuantity: { type: Number, default: 0, min: 0 } }, { _id: false })],
       default: [],
     },
     marEntries: { type: [marSchema], default: [] },
@@ -67,6 +68,7 @@ const schema = new Schema<IPharmacyIpdRequisition>(
     locationId: { type: Schema.Types.ObjectId, ref: "Location", required: true },
     patientId: { type: Schema.Types.ObjectId, ref: "Patient" },
     encounterId: { type: Schema.Types.ObjectId, ref: "Encounter" },
+    prescriberDoctorId: { type: Schema.Types.ObjectId, ref: "User" },
     admissionRef: { type: String, required: true, trim: true, maxlength: 80 },
     wardName: { type: String, required: true, trim: true, maxlength: 100 },
     bedNumber: { type: String, trim: true, maxlength: 40 },

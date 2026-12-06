@@ -48,8 +48,11 @@ export async function ingestB2bExchangeMessage(req: FastifyRequest, reply: Fasti
   const secret = process.env.PHARMACY_B2B_EXCHANGE_SECRET;
   if (secret) {
     const authSig = String(req.headers["x-b2b-signature"] || "");
-    const expected = crypto.createHmac("sha256", secret).update(JSON.stringify(req.body || {})).digest("hex");
-    if (authSig !== expected) {
+    const payloadBytes = (req as any).rawBody || JSON.stringify(req.body || {});
+    const expected = crypto.createHmac("sha256", secret).update(payloadBytes).digest("hex");
+    const sigBuf = Buffer.from(authSig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       throw new CommandError(401, "Invalid B2B exchange authentication signature");
     }
   }
@@ -132,17 +135,28 @@ export async function ingestB2bExchangeMessage(req: FastifyRequest, reply: Fasti
     if (!session) throw new CommandError(503, "B2B exchange ingestion requires transaction support");
     let linkedPartnerOrderId: mongoose.Types.ObjectId | undefined;
     if (messageType === "order" && parsedLines.length > 0) {
+      const partyName = typeof input.partnerName === "string" && input.partnerName.trim() ? input.partnerName.trim() : `${provider} Partner`;
+      const matchedParty = await (await import("../models/PharmacyParty.ts")).PharmacyParty.findOne({
+        organizationId: scope.organizationId,
+        locationIds: scope.locationId,
+        archived: false,
+        normalizedName: partyName.toLowerCase(),
+      })
+        .select("_id gstin")
+        .session(session)
+        .lean();
       const poDoc = await createWithSession(
         PharmacyPartnerOrder,
         {
           buyerOrganizationId: new mongoose.Types.ObjectId(scope.organizationId),
           buyerLocationId: new mongoose.Types.ObjectId(scope.locationId),
-          buyerPartyName: typeof input.partnerName === "string" && input.partnerName.trim() ? input.partnerName.trim() : `${provider} Partner`,
+          buyerPartyName: partyName,
+          ...(matchedParty?.gstin ? { buyerGstin: matchedParty.gstin } : {}),
           buyerOrderId: new mongoose.Types.ObjectId(),
           buyerOrderNumber: externalMessageId,
           supplierOrganizationId: new mongoose.Types.ObjectId(scope.organizationId),
           supplierLocationId: new mongoose.Types.ObjectId(scope.locationId),
-          supplierPartyId: new mongoose.Types.ObjectId(),
+          supplierPartyId: matchedParty?._id || new mongoose.Types.ObjectId(),
           status: "received",
           lines: productMappings.map((pm, idx) => ({
             lineId: `b2b_${idx + 1}`,

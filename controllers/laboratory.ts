@@ -7,6 +7,8 @@ import { Patient } from "../models/Patient.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { Encounter } from "../models/Encounter.ts";
+import { Doctor } from "../models/Doctor.ts";
+import { User } from "../models/User.ts";
 import { successResponse, errorResponse, getPaginationParams, setPaginationHeaders } from "../utilities/helpers.ts";
 import { OrdersService } from "../services/OrdersService.ts";
 import { CommandError } from '../services/CommandReceiptService.ts';
@@ -16,6 +18,8 @@ import { requestHasAnyPermission } from "../utilities/permissions.ts";
 import { isVerifiedClinicalAttachment } from '../utilities/uploadPolicy.ts';
 import { syncDiagnosticHandoff } from '../services/DiagnosticHandoffService.ts';
 import { withClinicalTransaction } from '../utilities/transaction.ts';
+import { resolveStaffLocationGrant } from "../services/LocationAccessService.ts";
+import { allocateInvoiceNumber } from "../utilities/invoiceNumber.ts";
 
 function sendTenantError(reply: FastifyReply, check: { allowed: false; statusCode: number; message: string }) {
   return reply.code(check.statusCode).send(errorResponse(check.message));
@@ -294,6 +298,8 @@ export async function createLabOrder(req: FastifyRequest, reply: FastifyReply) {
 
     const locationAccess = await checkLocationAccess(req, locationId);
     if (!locationAccess.allowed) return sendTenantError(reply, locationAccess);
+    const organizationId = locationAccess.organizationId;
+    if (!organizationId) return reply.code(403).send(errorResponse("Organization context is required"));
 
     // Verify patient
     const patient = await Patient.findById(patientId);
@@ -303,11 +309,6 @@ export async function createLabOrder(req: FastifyRequest, reply: FastifyReply) {
     if (patient.organizationId && locationAccess.organizationId && patient.organizationId.toString() !== locationAccess.organizationId) {
       return reply.code(404).send(errorResponse("Patient profile not found"));
     }
-    if (!patient.organizationId && locationAccess.organizationId) {
-      patient.organizationId = new mongoose.Types.ObjectId(locationAccess.organizationId);
-      await patient.save();
-    }
-
     // Verify lab test
     const test = await LabTest.findById(testId);
     if (!test) {
@@ -321,12 +322,22 @@ export async function createLabOrder(req: FastifyRequest, reply: FastifyReply) {
       let invoice: any = null;
       let createdOrder: any = null;
       try {
-        const year = new Date().getFullYear();
-        const count = await Invoice.countDocuments({}, session ? { session } : undefined);
-        const invoiceNumber = `INV-${year}-${(count + 1).toString().padStart(5, "0")}`;
+        const doctor = await Doctor.exists({ userId: doctorId, organizationId, isActive: { $ne: false } });
+        const enabledAccount = doctor && await User.exists({ _id: doctorId, isActive: true, deletedAt: null });
+        if (!enabledAccount) throw new CommandError(404, "Choose an active ordering clinician for this branch");
+        const allowedBranches = await resolveStaffLocationGrant(doctorId, organizationId, "doctor", true);
+        if (allowedBranches && !allowedBranches.includes(locationId)) {
+          throw new CommandError(404, "Choose an active ordering clinician for this branch");
+        }
+
+        if (!patient.organizationId) {
+          const claim = await Patient.updateOne({ _id: patientId, organizationId: null }, { $set: { organizationId } });
+          if (claim.matchedCount !== 1) throw new CommandError(404, "Patient profile not found");
+        }
+        const numbering = await allocateInvoiceNumber(locationId);
 
         invoice = await createWithSession(Invoice, {
-          invoiceNumber,
+          ...numbering,
           patientId,
           locationId,
           organizationId: locationAccess.organizationId || undefined,
@@ -359,7 +370,7 @@ export async function createLabOrder(req: FastifyRequest, reply: FastifyReply) {
           action: "LAB_ORDER_CREATE",
           targetId: createdOrder._id,
           targetModel: "LabOrder",
-          details: { testCode: test.code, testName: test.name, invoiceNumber: invoice.invoiceNumber }
+          details: { testCode: test.code, testName: test.name, invoiceNumber: numbering.invoiceNumber }
         }, session);
 
         await syncDiagnosticHandoff(createdOrder.id, userId);
@@ -377,6 +388,7 @@ export async function createLabOrder(req: FastifyRequest, reply: FastifyReply) {
 
     return reply.code(201).send(successResponse(labOrder, "Diagnostic laboratory order created successfully"));
   } catch (err) {
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("createLabOrder error:", safeError(err));
     return reply.code(500).send(errorResponse("Internal server error"));
   }

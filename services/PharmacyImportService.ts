@@ -16,6 +16,8 @@ import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { escapeCsv } from "./ReportExportService.ts";
 import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
 import { normalizeMedicineSearch, medicineSearchAnchor } from "../utilities/medicineSearchIndex.ts";
+import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
+import { assertFranchiseCatalogCompliance } from "./PharmacyFranchiseService.ts";
 
 export async function commitPharmacyImport(req: FastifyRequest, id: string) {
   const input = importCommitInput(req.body), { scope, manifest, payload } = await loadPharmacyImport(req, id, input.locationId);
@@ -40,10 +42,24 @@ export async function commitPharmacyImport(req: FastifyRequest, id: string) {
         if (payload.kind === "catalogue") {
           await pinActivePharmacyLocation(scope.locationId, session);
           const fields = rows[0].data!;
+          await assertDpcoCeilingCompliance({
+            organizationId: scope.organizationId,
+            genericName: fields.genericName || fields.name,
+            strength: fields.strength || undefined,
+            dosageForm: fields.category,
+            unitSellingPaiseInclTax: Math.round(Number(fields.price || 0) * 100),
+            gstRatePercent: typeof fields.gstRate === "number" ? fields.gstRate : undefined,
+          });
+          await assertFranchiseCatalogCompliance({
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            genericName: fields.genericName || fields.name,
+            pricePaise: Math.round(Number(fields.price || 0) * 100),
+          });
           if (!fields.barcodes?.length) {
             const name = normalizeMedicineSearch(fields.name);
             const candidates = await Medicine.find({ locationId: scope.locationId, deletedAt: null, "searchIndex.name.grams": medicineSearchAnchor(name), "searchIndex.name.value": name })
-              .select("name genericName strength manufacturer category unitDefinition").limit(101).session(session).lean();
+              .select("name genericName strength manufacturer marketer category unitDefinition").limit(101).session(session).lean();
             if (candidates.length > 100 || candidates.some(row => catalogueIdentity(row) === catalogueIdentity(fields))) throw new CommandError(409, "Medicine identity and pack already exist; review the existing branch product");
           }
           const record = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...rows[0].data!, locationId: scope.locationId, stockQuantity: 0 }, session);

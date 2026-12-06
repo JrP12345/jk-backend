@@ -11,7 +11,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { CommandError, commandHash } from "./CommandReceiptService.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY, type CalculationLine } from "./InvoiceCalculationService.ts";
-import { createCounterStockPreparer, type CounterStockPreparation } from "./PharmacyInventoryService.ts";
+import { createCounterStockPreparer, loadActiveReservedBatchMap, type CounterStockPreparation } from "./PharmacyInventoryService.ts";
 import { normalizeUnitDefinition, toBaseUnits } from "../utilities/medicineCatalogue.ts";
 import { createCapturedLotValidator, lotExpiry } from "../utilities/pharmacyLot.ts";
 import { normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
@@ -21,7 +21,8 @@ import { withTransaction } from "../utilities/transaction.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { B2B_CUSTOMER_TYPES, validateBuyerWholesaleEligibility, validateSellerWholesaleAuthorisation } from "../utilities/pharmacyWholesaleEligibility.ts";
 import { evaluateSellerLicences, resolveSellerWholesaleLicenceNumbers, validateSellerLicences } from "../utilities/pharmacyLicences.ts";
-import { assertControlledWorkflowAllowed, isControlledSchedule, isControlledWorkflowEnvEnabled } from "../utilities/pharmacyControlledPolicy.ts";
+import { assertControlledWorkflowAllowed, isControlledSchedule, isControlledWorkflowEnvEnabled, isOrdinaryCounterSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
 import { resolveWholesaleTaxContext } from "../utilities/pharmacyWholesaleGst.ts";
 import { assertMandatoryRegistrationForCompliance, evaluateCompliancePolicy } from "../utilities/pharmacyCompliance.ts";
 import { identifier, object, text } from "../schemas/pharmacyPurchases.ts";
@@ -87,8 +88,8 @@ function resolveWholesaleEligibleMedicine(medicine: any, minimumHsnDigits: numbe
     throw new CommandError(409, `Configure base and pack units for ${medicine?.name || "product"} before wholesale quoting`);
   }
   const allowedSchedules = allowScheduleX
-    ? ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"]
-    : ["general", "schedule_h", "schedule_h1"];
+    ? ["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"]
+    : ["general", "otc", "schedule_g", "schedule_h", "schedule_h1"];
   if (!allowedSchedules.includes(medicine.scheduleType || "") || !medicine.dispensingReview?.confirmedAt || (medicine.dispensingRevision || 0) < 1) {
     throw new CommandError(409, `${medicine.name} requires a reviewed dispensing classification (general, Schedule H, or Schedule H1; Schedule X requires vault custody & signed indent) for wholesale quoting`);
   }
@@ -120,7 +121,7 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
       ...(barcode ? { barcodes: barcode } : medicineSearchFilter(search)),
       ...(query.cursor ? { _id: { $gt: identifier(query.cursor) } } : {}),
     })
-      .select(`name genericName strength manufacturer rackLocation barcodes unitDefinition stockQuantity stockRevision price hsnCode gstRate taxClassification scheduleType requiresScheduleC dispensingRevision dispensingReview saleControl wholesalePricing billingSupply specialtyProfile${canViewCost ? " costPrice" : ""}`)
+      .select(`name genericName composition strength manufacturer marketer dosageFormText rackLocation barcodes packBarcodes unitDefinition stockQuantity stockRevision price hsnCode gstRate taxClassification scheduleType requiresScheduleC dispensingRevision dispensingReview saleControl wholesalePricing billingSupply specialtyProfile${canViewCost ? " costPrice" : ""}`)
       .sort({ _id: 1 })
       .limit(26)
       .maxTimeMS(3000)
@@ -158,6 +159,12 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
         .lean()
     : [];
 
+  const reservedMap = await loadActiveReservedBatchMap({
+    organizationId: scope.organizationId,
+    locationId: scope.locationId,
+    medicineIds: medIds,
+  });
+
   const batchesByMed = new Map<string, any[]>();
   for (const batch of batches) {
     const key = String(batch.medicineId);
@@ -167,16 +174,22 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
   }
 
   const items = page.map((row: any) => {
+    let medReserved = 0;
     const eligibleBatches = (batchesByMed.get(String(row._id)) || []).map((batch: any) => {
       const lotMrp = batch.mrpPaise ?? (typeof batch.mrp === "number" ? (() => { try { return toPaise(batch.mrp); } catch { return undefined; } })() : undefined);
       const lotCost = canViewCost ? (lotEffectiveCostPaise(batch, 1) ?? undefined) : undefined;
+      const reservedQty = reservedMap.get(String(batch._id)) ?? 0;
+      const availableQty = Math.max(0, batch.quantity - reservedQty);
+      medReserved += Math.min(batch.quantity, reservedQty);
       return {
         id: String(batch._id),
         batchNumber: batch.batchNumber,
         expiryValue: batch.expirySnapshot?.value || batch.expiryDate.toISOString().slice(0, 10),
         expiryPrecision: batch.expirySnapshot?.precision || "day",
         expiryDate: batch.expiryDate.toISOString(),
-        quantity: batch.quantity,
+        quantity: availableQty,
+        physicalQuantity: batch.quantity,
+        ...(reservedQty > 0 ? { reservedQuantity: reservedQty } : {}),
         ...(lotMrp !== undefined ? { mrpPaise: lotMrp } : {}),
         ...(batch.ptrPaise !== undefined ? { ptrPaise: batch.ptrPaise } : {}),
         ...(batch.ptsPaise !== undefined ? { ptsPaise: batch.ptsPaise } : {}),
@@ -184,7 +197,7 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
         gstRate: batch.gstRate ?? 0,
         ...(canViewCost && lotCost !== undefined ? { effectiveCostPaise: lotCost } : {}),
       };
-    });
+    }).filter((b: { quantity: number }) => b.quantity > 0);
 
     const firstBatch = eligibleBatches[0];
     let retailPricePaise: number | undefined;
@@ -221,12 +234,23 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
     const eligible = Boolean(
       !row.saleControl?.blocked &&
       row.unitDefinition &&
-      ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(row.scheduleType || "") &&
+      (isOrdinaryCounterSchedule(row.scheduleType) || ["schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(row.scheduleType || "")) &&
       controlledAllowed &&
       row.dispensingReview?.confirmedAt &&
       (row.dispensingRevision || 0) >= 1 &&
       row.taxClassification?.confirmedAt,
     );
+
+    let effectiveTax: { hsnCode: string; gstRate: number; treatment: string; effectiveFrom?: string };
+    try {
+      effectiveTax = resolveEffectiveMedicineTax(row, todayKey);
+    } catch {
+      effectiveTax = {
+        hsnCode: row.taxClassification?.hsnCode || row.hsnCode || "",
+        gstRate: row.taxClassification?.gstRate ?? row.gstRate ?? 0,
+        treatment: row.taxClassification?.treatment || "taxable",
+      };
+    }
 
     let effectiveCostPaise: number | undefined;
     if (canViewCost) {
@@ -241,16 +265,22 @@ export async function searchWholesaleProducts(req: FastifyRequest) {
       id: String(row._id),
       name: row.name,
       genericName: row.genericName,
+      ...((row as any).composition ? { composition: (row as any).composition } : {}),
       strength: row.strength,
       manufacturer: row.manufacturer,
+      ...((row as any).marketer ? { marketer: (row as any).marketer } : {}),
+      ...((row as any).dosageFormText ? { dosageFormText: (row as any).dosageFormText } : {}),
       rackLocation: row.rackLocation,
       barcodes: row.barcodes || [],
+      ...((row as any).packBarcodes ? { packBarcodes: (row as any).packBarcodes } : {}),
       unitDefinition: row.unitDefinition,
-      stockQuantity: row.stockQuantity,
+      stockQuantity: Math.max(0, row.stockQuantity - medReserved),
+      physicalStockQuantity: row.stockQuantity,
+      ...(medReserved > 0 ? { reservedQuantity: medReserved } : {}),
       stockRevision: row.stockRevision ?? 0,
-      hsnCode: row.taxClassification?.hsnCode || row.hsnCode || "",
-      gstRate: row.taxClassification?.gstRate ?? row.gstRate ?? 0,
-      taxTreatment: row.taxClassification?.treatment || "taxable",
+      hsnCode: effectiveTax.hsnCode,
+      gstRate: effectiveTax.gstRate,
+      taxTreatment: effectiveTax.treatment,
       scheduleType: row.scheduleType || "general",
       requiresScheduleC: Boolean((row as any).requiresScheduleC),
       ...(row.specialtyProfile ? { specialtyProfile: row.specialtyProfile } : {}),
@@ -397,8 +427,9 @@ export async function prepareWholesaleSale(params: {
   canViewCost: boolean;
   retainStock: boolean;
   enforceStockRevision: boolean;
+  excludeReservationSourceId?: string;
 }) {
-  const { input, scope, issuer, location, party, session, canViewCost, retainStock, enforceStockRevision } = params;
+  const { input, scope, issuer, location, party, session, canViewCost, retainStock, enforceStockRevision, excludeReservationSourceId } = params;
 
   const branchMode = (location.pharmacyCapability?.inventoryMode || "tracked") as "tracked" | "billing_only";
   if (input.expectedInventoryMode && input.expectedInventoryMode !== branchMode) {
@@ -447,7 +478,7 @@ export async function prepareWholesaleSale(params: {
 
   const validateLot = createCapturedLotValidator();
   const prepareStock = billingOnly
-    ? null
+      ? null
     : await createCounterStockPreparer(
         medicines,
         scope,
@@ -456,6 +487,7 @@ export async function prepareWholesaleSale(params: {
         validateLot,
         retainStock,
         retainStock ? { actorId: scope.actorId, organizationId: scope.organizationId } : undefined,
+        excludeReservationSourceId,
       );
 
   const stockPreparations = new Map<string, CounterStockPreparation>();
@@ -840,6 +872,20 @@ export async function prepareWholesaleSale(params: {
         const billedReduced = reduceFraction(weightedBilledNumerator, BigInt(billedQuantity));
         billedRateNumeratorPaise = billedReduced.numerator;
         billedRateDenominatorUnits = billedReduced.denominator;
+      }
+      const billedUnitRateExcl = billedQuantity > 0
+        ? Number(halfUp(BigInt(billedRateNumeratorPaise), BigInt(billedRateDenominatorUnits)))
+        : 0;
+      if (billedUnitRateExcl > 0) {
+        await assertDpcoCeilingCompliance({
+          organizationId: scope.organizationId,
+          genericName: medicine.genericName || medicine.name,
+          strength: medicine.strength || undefined,
+          dosageForm: (medicine as any).dosageFormText || medicine.category,
+          effectiveDateKey: todayKey,
+          unitSellingPaiseExclTax: billedUnitRateExcl,
+          gstRatePercent: taxClass.gstRate,
+        });
       }
       const calcReduced = freeQuantity === 0
         ? { numerator: billedRateNumeratorPaise, denominator: billedRateDenominatorUnits }

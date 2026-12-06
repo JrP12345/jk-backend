@@ -56,10 +56,22 @@ const schema = new Schema({
   linkedOrganizationId: { type: Schema.Types.ObjectId, ref: "Organization", default: undefined },
   linkedLocationId: { type: Schema.Types.ObjectId, ref: "Location", default: undefined },
   partnerLinkStatus: { type: String, enum: ["pending", "active", "revoked"], default: undefined },
+  communicationConsent: {
+    type: new Schema({
+      whatsappOptIn: { type: Boolean, default: false },
+      whatsappOptInAt: Date,
+      whatsappOptInRef: String,
+      whatsappOptOut: { type: Boolean, default: false },
+      whatsappOptOutAt: Date,
+      phoneHash: String,
+    }, { _id: false }),
+    default: undefined,
+  },
   createdBy: { type: Schema.Types.ObjectId, required: true }, updatedBy: { type: Schema.Types.ObjectId, required: true },
 }, { timestamps: true });
 schema.index({ organizationId: 1, locationIds: 1, archived: 1, _id: 1 });
 schema.index({ organizationId: 1, customerType: 1, archived: 1, _id: 1 });
+schema.index({ "communicationConsent.phoneHash": 1 }, { sparse: true });
 // Retain GST identity after archive; one party can carry both business roles.
 schema.index({ organizationId: 1, gstin: 1 }, { unique: true, partialFilterExpression: { gstin: { $type: "string" } } });
 export const PharmacyParty = mongoose.model("PharmacyParty", schema);

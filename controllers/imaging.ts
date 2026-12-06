@@ -6,6 +6,8 @@ import { Patient } from "../models/Patient.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { successResponse, errorResponse, getPaginationParams, setPaginationHeaders } from "../utilities/helpers.ts";
 import { checkLocationAccess, checkOperationalRecordAccess, checkPatientAccess, getRequestLocationIds } from "../utilities/tenant.ts";
+import { withTransaction, createWithSession } from "../utilities/transaction.ts";
+import { CommandError } from "../services/CommandReceiptService.ts";
 
 function sendTenantError(reply: FastifyReply, check: { allowed: false; statusCode: number; message: string }) {
   return reply.code(check.statusCode).send(errorResponse(check.message));
@@ -32,23 +34,13 @@ export async function createImagingStudy(req: FastifyRequest, reply: FastifyRepl
 
     const locationAccess = await checkLocationAccess(req, locationId);
     if (!locationAccess.allowed) return sendTenantError(reply, locationAccess);
+    const organizationId = locationAccess.organizationId;
+    if (!organizationId) return reply.code(403).send(errorResponse("Organization context is required"));
 
-    const patient = await Patient.findById(patientId).setOptions({ bypassTenantFilter: true });
-    if (!patient) {
-      return reply.code(404).send(errorResponse("Patient profile not found"));
-    }
-    if (patient.organizationId && locationAccess.organizationId && patient.organizationId.toString() !== locationAccess.organizationId) {
-      return reply.code(404).send(errorResponse("Patient profile not found"));
-    }
-    if (!patient.organizationId && locationAccess.organizationId) {
-      patient.organizationId = new mongoose.Types.ObjectId(locationAccess.organizationId);
-      await patient.save();
-    }
-
-    const studyInstanceUid = `1.2.840.113619.2.55.3.${Date.now()}.${Math.floor(Math.random() * 100000)}`;
+    // Order registration and authenticated image preview use separate provider settings.
     const configuredPacsUrl = dicomWebUrl?.trim() || process.env.PACS_BASE_URL?.trim();
     if (!configuredPacsUrl && process.env.NODE_ENV !== "test") {
-      return reply.code(503).send(errorResponse("PACS/DICOM service is not configured; imaging study was not registered"));
+      return reply.code(503).send(errorResponse("PACS/DICOM registration is not configured; imaging study was not registered"));
     }
     if (configuredPacsUrl) {
       try {
@@ -59,28 +51,42 @@ export async function createImagingStudy(req: FastifyRequest, reply: FastifyRepl
       }
     }
 
-    const study = await ImagingStudy.create({
-      studyInstanceUid,
-      patientId,
-      locationId,
-      modality,
-      studyDescription: studyDescription.trim(),
-      dicomWebUrl: configuredPacsUrl
-        ? `${configuredPacsUrl.replace(/\/$/, "")}?studyUID=${encodeURIComponent(studyInstanceUid)}`
-        : undefined,
-      status: "requested",
-    });
+    const studyInstanceUid = `1.2.840.113619.2.55.3.${Date.now()}.${Math.floor(Math.random() * 100000)}`;
+    const study = await withTransaction(async session => {
+      const patient = await Patient.findOne({ _id: patientId, $or: [{ organizationId }, { organizationId: null }] })
+        .setOptions({ bypassTenantFilter: true }).select("organizationId").lean();
+      if (!patient) throw new CommandError(404, "Patient profile not found");
+      if (!patient.organizationId) {
+        const claim = await Patient.updateOne({ _id: patientId, organizationId: null }, { $set: { organizationId } })
+          .setOptions({ bypassTenantFilter: true });
+        if (claim.matchedCount !== 1) throw new CommandError(404, "Patient profile not found");
+      }
+      const registered = await createWithSession(ImagingStudy, {
+        studyInstanceUid,
+        patientId,
+        locationId,
+        modality,
+        studyDescription: studyDescription.trim(),
+        dicomWebUrl: configuredPacsUrl
+          ? `${configuredPacsUrl.replace(/\/$/, "")}?studyUID=${encodeURIComponent(studyInstanceUid)}`
+          : undefined,
+        status: "requested",
+      }, session);
 
-    await AuditLog.create({
-      userId,
-      action: "PACS_STUDY_CREATE",
-      targetId: study._id,
-      targetModel: "ImagingStudy",
-      details: { studyInstanceUid, modality, studyDescription }
+      await createWithSession(AuditLog, {
+        userId,
+        organizationId,
+        action: "PACS_STUDY_CREATE",
+        targetId: registered._id,
+        targetModel: "ImagingStudy",
+        details: { studyInstanceUid, modality, studyDescription }
+      }, session);
+      return registered;
     });
 
     return reply.code(201).send(successResponse(study, "PACS DICOM imaging study registered successfully"));
   } catch (err) {
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
     console.error("createImagingStudy error:", safeError(err));
     return reply.code(500).send(errorResponse("Internal server error"));
   }

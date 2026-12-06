@@ -5,9 +5,11 @@ import { app } from "../index.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { Location } from "../models/Location.ts";
 import { Medicine } from "../models/Medicine.ts";
+import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { Organization } from "../models/Organization.ts";
 import { PharmacyGlobalProduct } from "../models/PharmacyGlobalProduct.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyProfessionalReview } from "../models/PharmacyProfessionalReview.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { Role } from "../models/Role.ts";
@@ -106,6 +108,20 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
   it("enforces HQ catalog lock on franchisee adoption and reconciles royalty/pooled rebates", async () => {
     const hq = await setupOrg("HQ");
     const franchisee = await setupOrg("Franchisee");
+
+    await PharmacyParty.create({
+      organizationId: franchisee.organizationId,
+      locationIds: [franchisee.locationId],
+      kinds: ["supplier"],
+      name: "HQ Franchisor",
+      normalizedName: `hq_franchisor_${uid()}`,
+      address: "SG Highway, Ahmedabad",
+      linkedOrganizationId: hq.organizationId,
+      linkedLocationId: hq.locationId,
+      gstRegistration: "unregistered",
+      createdBy: franchisee.userId,
+      updatedBy: franchisee.userId,
+    });
 
     const agRes = await app.inject({
       method: "POST",
@@ -212,8 +228,21 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
       dispensingReview: { scheduleType: "schedule_h", confirmedAt: new Date(), confirmedBy: ctx.userId, reviewReference: "DISP-FD-A" },
       binLocation: "B-04",
       price: 100,
+      expiryDate: new Date("2028-12-31"),
       stockQuantity: 10,
       unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+    });
+    await MedicineBatch.create({
+      organizationId: ctx.organizationId,
+      locationId: ctx.locationId,
+      medicineId: medA._id,
+      batchNumber: "DS-A1",
+      expiryDate: new Date("2028-12-31"),
+      quantity: 10,
+      sellingPrice: 100,
+      purchaseCost: 60,
+      receiptKind: "receipt",
+      status: "active",
     });
     const medB = await Medicine.create({
       locationId: ctx.locationId,
@@ -223,8 +252,21 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
       scheduleType: "general",
       binLocation: "A-01",
       price: 50,
+      expiryDate: new Date("2028-12-31"),
       stockQuantity: 10,
       unitDefinition: { version: 1, baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 },
+    });
+    await MedicineBatch.create({
+      organizationId: ctx.organizationId,
+      locationId: ctx.locationId,
+      medicineId: medB._id,
+      batchNumber: "DS-B1",
+      expiryDate: new Date("2028-12-31"),
+      quantity: 10,
+      sellingPrice: 50,
+      purchaseCost: 25,
+      receiptKind: "receipt",
+      status: "active",
     });
 
     const unapprovedWave = await app.inject({
@@ -309,6 +351,8 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
     expect(waveRes.statusCode, waveRes.body).toBe(201);
     expect(waveRes.json().data.pickLines[0].binLocation).toBe("A-01");
     expect(waveRes.json().data.pickLines[1].binLocation).toBe("B-04");
+    expect((await Medicine.findById(medA.id).lean())?.stockQuantity).toBe(8);
+    expect((await Medicine.findById(medB.id).lean())?.stockQuantity).toBe(9);
     const shipmentId = waveRes.json().data._id;
 
     const packRes = await app.inject({
@@ -339,5 +383,7 @@ describe("Phase 7 Franchise Governance & Dark-Store Fulfilment", () => {
     expect(failRes.json().data.status).toBe("rto");
     expect(failRes.json().data.returnRestocked).toBe(true);
     expect(failRes.json().data.paymentReconciled).toBe(true);
+    expect((await Medicine.findById(medA.id).lean())?.stockQuantity).toBe(10);
+    expect((await Medicine.findById(medB.id).lean())?.stockQuantity).toBe(10);
   });
 });

@@ -125,10 +125,10 @@ export async function getExecutiveAnalytics(req: FastifyRequest, reply: FastifyR
     const outstandingBilling = revenueStatusList.reduce((sum: number, row: any) => sum + row.balance, 0);
     const bedOccupancyRate = 0;
 
-    // 4. Low Stock Medicines Aggregation
+    // 4. Low Stock Medicines Aggregation (Medicine is branch-scoped by locationIds)
     const lowStockMedicines = await Medicine.countDocuments({
-      ...organizationMatch,
       locationId: { $in: locationIds },
+      deletedAt: null,
       stockQuantity: { $lt: 10 },
     });
 

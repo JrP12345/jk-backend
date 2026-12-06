@@ -7,6 +7,7 @@ const schema = new Schema({
   name: { type: String, required: true, maxlength: 200 }, genericName: { type: String, maxlength: 500, default: "" },
   composition: { type: String, maxlength: 500, default: "" }, strength: { type: String, maxlength: 80, default: "" },
   dosageForm: { type: String, maxlength: 100, default: "" }, manufacturer: { type: String, maxlength: 200, default: "" },
+  marketer: { type: String, maxlength: 200, default: "" },
   supplierName: { type: String, maxlength: 200, default: "" },
   sourceIds: { product: String, generic: String, supplier: String, substances: [String], dosageForms: [String], routes: [String] },
   sourceUpdatedOn: { type: String, default: "" },

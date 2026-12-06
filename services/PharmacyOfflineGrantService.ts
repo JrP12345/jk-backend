@@ -80,9 +80,20 @@ export async function activateOfflineCheckout(req: FastifyRequest, locationId: s
     if (pinnedDevice.modifiedCount !== 1) throw new CommandError(409, "Original device changed during activation");
     await withVerifiedOfflineOwnership({ ...scope, authorityId: row.authorityId, drawerId: String(row.drawerId) }, () => pinActivePharmacyLocation(locationId, session));
     if (!await CashierShift.exists({ _id: row.drawerId, organizationId: scope.organizationId, locationId, cashierId: scope.actorId, status: "active", kind: "drawer", pharmacyOfflineOwner: row.authorityId })) throw new CommandError(409, "Original owned drawer changed");
+    if (row.mode === "lan_coordinator" && row.lanOperators?.length) {
+      for (const op of row.lanOperators) {
+        const opActor = await User.findById(op.actorId).select("authVersion isActive").lean();
+        if (!opActor || opActor.isActive === false || (opActor.authVersion ?? 0) !== op.actorAuthVersion) throw new CommandError(403, "Paired LAN operator changed during activation");
+        if (!await CashierShift.exists({ _id: op.shiftId, organizationId: scope.organizationId, locationId, cashierId: op.actorId, status: "active", kind: "drawer", pharmacyOfflineOwner: row.authorityId })) {
+          throw new CommandError(409, "Paired LAN cashier drawer changed during activation");
+        }
+      }
+    }
     const existingBills = await Invoice.countDocuments({ organizationId: scope.organizationId, locationId, "payments.shiftId": row.drawerId });
     if (existingBills + row.lastSequence - row.firstSequence + 1 > 1000) throw new CommandError(409, "Reserved invoices exceed this drawer's review bound; use a smaller allocation or a fresh drawer");
     const signing = offlineReservationSigningKey(), payload = JSON.stringify({ version: 1, purpose: "ekavyu.pharmacy.checkout-grant.v1", checkoutEnabled: true, ...scope,
+      mode: row.mode || "single",
+      ...(row.mode === "lan_coordinator" && row.lanOperators?.length ? { operators: row.lanOperators.map((op: any) => ({ id: op.id, counterId: op.counterId, actorId: String(op.actorId), shiftId: String(op.shiftId), drawerCode: op.drawerCode, validFrom: new Date(op.validFrom).toISOString(), validUntil: new Date(op.validUntil).toISOString(), permitDigest: op.permitDigest, publicKey: op.publicKey })) } : {}),
       authorityId: row.authorityId, deviceId: row.deviceId, enrollmentId: row.enrollmentId, actorAuthVersion: row.actorAuthVersion, manifestDigest: intent.manifestDigest,
       calculation: prepared.calculation, inventoryMode: "tracked", lease: prepared.lease, drawer: prepared.drawer, validFrom: now.toISOString(), validUntil: row.validUntil.toISOString() });
     const signature = crypto.sign("RSA-SHA256", Buffer.from(`ekavyu.pharmacy.checkout-grant.v1\n${payload}`), SERVICE_PRIVATE_KEY).toString("base64url"), sha256 = crypto.createHash("sha256").update(payload).digest("hex");

@@ -6,6 +6,7 @@ import { Appointment } from "../models/Appointment.ts";
 import { Doctor } from "../models/Doctor.ts";
 import { User } from "../models/User.ts";
 import { AuditLog } from "../models/AuditLog.ts";
+import { Location } from "../models/Location.ts";
 import { summarizeSubscription } from "./billing/subscriptionSummary.ts";
 
 const DAY = 86400000;
@@ -32,10 +33,10 @@ export async function loadPlatformDashboard(range: DashboardRange, now = new Dat
   const period = dashboardPeriod(range, now);
   const inactivityStart = new Date(now.getTime() - 30 * DAY);
   const scanStart = new Date(Math.min(period.previousStart.getTime(), period.rangeStart.getTime(), inactivityStart.getTime()));
-  const organizations = await Organization.find({}).select("name city plan status isActive isOnboarded onboardingStatus createdAt").lean();
+  const organizations = await Organization.find({}).select("name city plan status isActive workspaceProfile createdAt").lean();
   const organizationIds = organizations.map(org => org._id);
   const organizationMatch = { organizationId: { $in: organizationIds } };
-  const [subscriptions, plans, payments, paymentProof, reviewCount, undatedCaptures, bookings, visits, doctors, audit, comparison, recentPayments] = await Promise.all([
+  const [subscriptions, plans, payments, paymentProof, reviewCount, undatedCaptures, bookings, visits, doctors, audit, comparison, recentPayments, clinicBranches, retailBranches] = await Promise.all([
     Subscription.aggregate([
       { $match: organizationMatch },
       { $sort: { createdAt: -1, _id: -1 } },
@@ -91,6 +92,8 @@ export async function loadPlatformDashboard(range: DashboardRange, now = new Dat
       } },
     ]),
     SubscriptionPayment.find({ status: "captured", paidAt: { $ne: null, $lte: now } }).sort({ paidAt: -1 }).limit(6).select("organizationId paidAt").lean(),
+    Location.distinct("organizationId", { ...organizationMatch, isActive: { $ne: false }, facilityType: { $nin: ["diagnostic_center", "pharmacy", "other"] } }),
+    Location.distinct("organizationId", { ...organizationMatch, isActive: { $ne: false }, "pharmacyCapability.enabled": true, "pharmacyCapability.retailEnabled": { $ne: false } }),
   ]);
 
   const planMap = new Map(plans.map(plan => [String(plan._id), plan]));
@@ -124,7 +127,9 @@ export async function loadPlatformDashboard(range: DashboardRange, now = new Dat
   const attention: { key: string; title: string; count: number; destination: "organizations" | "billing" }[] = [];
   const activity = audit.map(entry => ({ id: `audit-${entry._id}`, kind: "audit", title: String(entry.action).replaceAll("_", " ").toLowerCase(), organizationId: entry.organizationId ? String(entry.organizationId) : null, createdAt: iso(entry.createdAt)! }));
   for (const payment of recentPayments) activity.push({ id: `payment-${payment._id}`, kind: "payment", title: "Subscription payment captured", organizationId: String(payment.organizationId), createdAt: iso(payment.paidAt)! });
-  let trialEnding = 0, renewalEnding = 0, missingDoctors = 0, incomplete = 0, lowUsage = 0;
+  const clinicalLocations = new Set(clinicBranches.map(String));
+  const retailLocations = new Set(retailBranches.map(String));
+  let trialEnding = 0, renewalEnding = 0, missingDoctors = 0, missingRetail = 0, lowUsage = 0;
   const rows = organizations.map(org => {
     const id = String(org._id);
     const sub = subscriptionMap.get(id);
@@ -139,9 +144,10 @@ export async function loadPlatformDashboard(range: DashboardRange, now = new Dat
     const configuredDoctors = doctorMap.get(id) || 0;
     const usage = bookingMap.get(id) || { month: 0, last30Days: 0 };
     const enabled = org.isActive !== false && org.status !== "inactive";
-    if (enabled && !configuredDoctors) missingDoctors++;
-    if (enabled && !org.isOnboarded && org.onboardingStatus !== "COMPLETED") incomplete++;
-    if (enabled && new Date(org.createdAt) <= inactivityStart && usage.last30Days === 0) lowUsage++;
+    const usesBooking = org.workspaceProfile !== "pharmacy" && clinicalLocations.has(id);
+    if (enabled && usesBooking && !configuredDoctors) missingDoctors++;
+    if (enabled && org.workspaceProfile === "pharmacy" && !retailLocations.has(id)) missingRetail++;
+    if (enabled && usesBooking && new Date(org.createdAt) <= inactivityStart && usage.last30Days === 0) lowUsage++;
     if (org.createdAt && org.createdAt <= now) activity.push({ id: `organization-${id}`, kind: "organization", title: "Organization created", organizationId: id, createdAt: iso(org.createdAt)! });
     return {
       id, name: org.name, city: org.city, createdAt: iso(org.createdAt),
@@ -157,9 +163,9 @@ export async function loadPlatformDashboard(range: DashboardRange, now = new Dat
     ["renewals", "Plans end within 7 days", renewalEnding, "billing"],
     ["expired", "Expired subscriptions", health.expired, "billing"],
     ["unavailable", "Organizations without a subscription", health.unavailable, "organizations"],
-    ["doctors", "Organizations without enabled doctors", missingDoctors, "organizations"],
-    ["setup", "Organization setup incomplete", incomplete, "organizations"],
-    ["usage", "No bookings in the last 30 days", lowUsage, "organizations"],
+    ["doctors", "Clinical organizations without enabled doctors", missingDoctors, "organizations"],
+    ["setup", "Pharmacies without an enabled retail branch", missingRetail, "organizations"],
+    ["usage", "Clinical organizations without bookings in the last 30 days", lowUsage, "organizations"],
   ];
   for (const [key, title, count, destination] of issues) if (count) attention.push({ key, title, count, destination });
   const trend = [];

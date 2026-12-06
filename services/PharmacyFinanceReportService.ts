@@ -4,6 +4,8 @@ import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { PharmacyPurchaseReturn } from "../models/PharmacyPurchaseReturn.ts";
+import { PharmacyPurchaseReturnCompliance } from "../models/PharmacyPurchaseReturnCompliance.ts";
+import { PharmacyFinancialNote } from "../models/PharmacyFinancialNote.ts";
 import { PharmacyOpeningBalance } from "../models/PharmacyOpeningBalance.ts";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
 import { StockMovement } from "../models/StockMovement.ts";
@@ -132,7 +134,7 @@ export async function financeReport(ctx: ReportContext): Promise<ReportResult> {
     const invoices = await Invoice.find({ ...owner, kind: "pharmacy", _id: { $in: page.map(row => row.invoiceId) } }).select("invoiceNumber documentVersion customerGstin customerSnapshot taxDocument.recipient.name currency payments totalAmount amountPaid balanceDue creditedPaise creditAdjustedInPaise creditAdjustedOutPaise refundedPaise kind").limit(26).maxTimeMS(5000).session(session).lean();
     requireReportBound(invoices.flatMap((invoice: any) => invoice.payments || []));
     for (const receipt of page as any[]) {
-      const bankOnlyEntries = Array.isArray(receipt.entries) && receipt.entries.length > 0 && receipt.entries.every((row: any) => ["bank", "neft_rtgs", "cheque"].includes(row.paymentMethod));
+      const bankOnlyEntries = Array.isArray(receipt.entries) && receipt.entries.length > 0 && receipt.entries.every((row: any) => ["bank", "neft_rtgs", "cheque", "insurance"].includes(row.paymentMethod));
       if (receipt.currency !== "INR" || (!bankOnlyEntries && !receipt.shiftId) || !receipt.entries?.length || new Set(receipt.entries.map((row: any) => row.componentId)).size !== receipt.entries.length || receipt.entries.reduce((sum: number, row: any) => sum + row.amountPaise, 0) !== receipt.collectedPaise) throw new CommandError(409, "Collection receipt report evidence needs review");
       const invoice: any = invoices.find(row => String(row._id) === String(receipt.invoiceId));
       if (!invoice || invoice.currency !== "INR" || invoice.invoiceNumber !== receipt.invoiceNumber) throw new CommandError(409, "Collection invoice source needs review");
@@ -300,10 +302,17 @@ export async function financeReport(ctx: ReportContext): Promise<ReportResult> {
     const { page, nextCursor: more } = sourcePage(sources, input), ids = page.map(row => row._id), field = opening ? "allocations.openingBalanceId" : "allocations.purchaseId";
     const events = await PharmacyCashEvent.find({ ...owner, [field]: { $in: ids } }).select("partyId kind allocations").limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(events);
     const returns = opening ? [] : await PharmacyPurchaseReturn.find({ ...owner, purchaseId: { $in: ids } }).select("purchaseId expectedCreditPaise").limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(returns);
+    const financialNotes = opening ? [] : await PharmacyFinancialNote.find({ ...owner, partyRole: "supplier", sourcePurchaseId: { $in: ids } }).select("sourcePurchaseId totalPaise").limit(2001).maxTimeMS(5000).session(session).lean(); requireReportBound(financialNotes);
     const rows: ReportRow[] = [];
     for (const source of page as any[]) {
       const related = events.filter(event => event.allocations.some(row => String(opening ? row.openingBalanceId : row.purchaseId) === String(source._id)));
-      const balance = opening ? await supplierOpeningBalance(source, scope, session, related) : await supplierPurchaseBalance(source, scope, session, { events: related, returns: returns.filter(row => String(row.purchaseId) === String(source._id)) });
+      const balance = opening
+        ? await supplierOpeningBalance(source, scope, session, related)
+        : await supplierPurchaseBalance(source, scope, session, {
+            events: related,
+            returns: returns.filter(row => String(row.purchaseId) === String(source._id)),
+            financialNotes: (financialNotes as any[]).filter(row => String(row.sourcePurchaseId) === String(source._id)),
+          });
       if (!balance.duePaise && !balance.supplierRefundReceivablePaise && !balance.pendingCreditPaise) continue;
       rows.push({ id: String(source._id), number: opening ? source.statementNumber : source.supplierInvoiceNumber, supplierId: String(opening ? source.partyId : source.supplierId), source: opening ? "Opening due" : "Posted bill", payablePaise: balance.payablePaise, confirmedCreditPaise: balance.confirmedCreditPaise, pendingCreditPaise: balance.pendingCreditPaise, paidPaise: balance.paidPaise, duePaise: balance.duePaise, receivablePaise: balance.supplierRefundReceivablePaise });
     }
@@ -362,7 +371,7 @@ export async function financeReport(ctx: ReportContext): Promise<ReportResult> {
   const config = input.kind === "purchases"
     ? { model: PharmacyPurchase, filter: { status: "posted", "posting.postedAt": dates }, select: "supplierInvoiceNumber invoiceDate supplierSnapshot.name supplierSnapshot.gstin posting.postedAt posting.payablePaise posting.calculation.totals currency" }
     : input.kind === "purchase_returns"
-      ? { model: PharmacyPurchaseReturn, filter: { createdAt: dates }, select: "supplierInvoiceNumber purchaseId createdAt expectedCreditPaise" }
+      ? { model: PharmacyPurchaseReturn, filter: { createdAt: dates }, select: "supplierId supplierInvoiceNumber purchaseId circularMode circularDocumentNumber createdAt expectedCreditPaise" }
       : {
           model: PharmacyCashEvent,
           filter: {
@@ -379,8 +388,52 @@ export async function financeReport(ctx: ReportContext): Promise<ReportResult> {
     columns = reportColumns([["number", "Supplier bill"], ["supplier", "Supplier"], ["gstin", "Supplier GSTIN"], ["invoiceDate", "Source invoice date"], ["postedAt", "Posted", "date"], ["baseAmountPaise", "Taxable base (INR)", "paise"], ["cgstPaise", "CGST (INR)", "paise"], ["sgstPaise", "SGST (INR)", "paise"], ["utgstPaise", "UTGST (INR)", "paise"], ["igstPaise", "IGST (INR)", "paise"], ["roundOffPaise", "Round-off (INR)", "paise"], ["payablePaise", "Original payable (INR)", "paise"]]);
     rows = page.map((row: any) => ({ id: String(row._id), number: row.supplierInvoiceNumber, supplier: row.supplierSnapshot?.name || "", gstin: row.supplierSnapshot?.gstin || "", invoiceDate: row.invoiceDate, postedAt: reportDate(row.posting?.postedAt), ...Object.fromEntries(["baseAmountPaise", "cgstPaise", "sgstPaise", "utgstPaise", "igstPaise", "roundOffPaise"].map(key => [key, row.posting?.calculation?.totals?.[key] ?? null])), payablePaise: row.posting?.payablePaise ?? null })); basis = "Immutable posted supplier obligations by posting time; these are not stock receipts or supplier payments.";
   } else if (input.kind === "purchase_returns") {
-    columns = reportColumns([["number", "Original supplier bill"], ["purchaseId", "Purchase ID"], ["recordedAt", "Goods returned", "date"], ["expectedCreditPaise", "Expected credit (INR)", "paise"]]);
-    rows = page.map((row: any) => ({ id: String(row._id), number: row.supplierInvoiceNumber, purchaseId: String(row.purchaseId), recordedAt: reportDate(row.createdAt), expectedCreditPaise: row.expectedCreditPaise })); basis = "Physical supplier returns and expected credit by return time. Expected credit is not confirmed credit, money received or a tax adjustment.";
+    const supIds = Array.from(new Set(page.map((r: any) => r.supplierId).filter(Boolean)));
+    const prIds = page.map((r: any) => r._id);
+    const [parties, comps] = page.length
+      ? await Promise.all([
+          supIds.length ? PharmacyParty.find({ _id: { $in: supIds }, organizationId: scope.organizationId }).select("name gstin").limit(26).maxTimeMS(5000).session(session).lean() : [],
+          PharmacyPurchaseReturnCompliance.find({ ...owner, purchaseReturnId: { $in: prIds } }).select("purchaseReturnId documentNumber taxablePaise cgstPaise sgstPaise utgstPaise igstPaise").limit(26).maxTimeMS(5000).session(session).lean(),
+        ])
+      : [[], []];
+    const supMap = new Map((parties as any[]).map(p => [String(p._id), p]));
+    const compMap = new Map((comps as any[]).map(c => [String(c.purchaseReturnId), c]));
+    columns = reportColumns([
+      ["number", "Original supplier bill"],
+      ["documentNumber", "Return document"],
+      ["supplier", "Supplier"],
+      ["gstin", "Supplier GSTIN"],
+      ["circularMode", "Compliance mode"],
+      ["purchaseId", "Purchase ID"],
+      ["recordedAt", "Goods returned", "date"],
+      ["taxablePaise", "Taxable value (INR)", "paise"],
+      ["cgstPaise", "CGST (INR)", "paise"],
+      ["sgstPaise", "SGST (INR)", "paise"],
+      ["utgstPaise", "UTGST (INR)", "paise"],
+      ["igstPaise", "IGST (INR)", "paise"],
+      ["expectedCreditPaise", "Expected credit (INR)", "paise"],
+    ]);
+    rows = page.map((row: any) => {
+      const sup = row.supplierId ? supMap.get(String(row.supplierId)) : null;
+      const comp = compMap.get(String(row._id));
+      return {
+        id: String(row._id),
+        number: row.supplierInvoiceNumber || "Unlinked",
+        documentNumber: comp?.documentNumber || row.circularDocumentNumber || `PR-${String(row._id).slice(-8).toUpperCase()}`,
+        supplier: sup?.name || "",
+        gstin: sup?.gstin || "",
+        circularMode: row.circularMode || "standard_return",
+        purchaseId: row.purchaseId ? String(row.purchaseId) : "",
+        recordedAt: reportDate(row.createdAt),
+        taxablePaise: comp?.taxablePaise ?? 0,
+        cgstPaise: comp?.cgstPaise ?? 0,
+        sgstPaise: comp?.sgstPaise ?? 0,
+        utgstPaise: comp?.utgstPaise ?? 0,
+        igstPaise: comp?.igstPaise ?? 0,
+        expectedCreditPaise: row.expectedCreditPaise,
+      };
+    });
+    basis = "Physical supplier returns (linked and unlinked Circular 72) and expected credit by return time.";
   } else {
     const partyIds = Array.from(new Set(page.map((r: any) => r.partyId).filter(Boolean)));
     const invIds = Array.from(new Set(page.flatMap((r: any) => (r.allocations || []).map((a: any) => a.invoiceId).filter(Boolean))));

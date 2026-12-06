@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { removeOrganizationMember, updateGlobalUserStatus, updateMemberLocationAccess } from "../controllers/organizationMembers.ts";
 import { getPlatformDashboard } from "../controllers/platformDashboard.ts";
+import { getOrganizationReadiness } from "../controllers/organizationReadiness.ts";
 import { authenticate, checkPermission, requirePlatformRoot } from "../middleware/auth.ts";
 import {
   createOrganizationSchema,
@@ -13,8 +14,6 @@ import {
   getAllOrganizations,
   updateOrganizationById,
   deleteOrganizationById,
-  saveDraft,
-  getDraft,
   setupOnboardingTOTP,
   verifyOnboardingTOTP,
   getOrganizationSettings,
@@ -34,10 +33,6 @@ export default async function onboardingRoutes(app: FastifyInstance) {
     preHandler: [authenticate, requirePlatformRoot()],
   }, createOrganization);
 
-  // Draft persistence
-  app.post("/api/onboarding/draft", saveDraft);
-  app.get("/api/onboarding/draft", getDraft);
-
   // 2FA Google Authenticator (TOTP)
   const totpAccess = { preHandler: [authenticate], config: { rateLimit: { max: process.env.NODE_ENV === "test" ? 1000 : 5, timeWindow: "1 minute" } } };
   app.post("/api/onboarding/totp/setup", totpAccess, setupOnboardingTOTP);
@@ -48,6 +43,7 @@ export default async function onboardingRoutes(app: FastifyInstance) {
   const manageOrg = { preHandler: [authenticate, checkPermission("MANAGE_ORGANIZATION")] };
 
   app.get("/api/organizations", manageOrg, getAllOrganizations);
+  app.get("/api/onboarding/locations/:locationId/readiness", manageOrg, getOrganizationReadiness);
   app.get(
     "/api/onboarding/organizations/:id/members",
     { ...manageOrg, schema: organizationIdParamSchema },

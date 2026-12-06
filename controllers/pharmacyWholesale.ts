@@ -13,10 +13,13 @@ import {
   cancelFinancialNoteIrn,
   cancelWholesaleInvoiceIrn,
   complianceGatewaySettings,
+  extendDocumentEwayBill,
   generateDocumentEwayBill,
   generateOrRecordCreditNoteIrn,
   generateOrRecordFinancialNoteIrn,
   generateOrRetryWholesaleIrn,
+  getComplianceGatewayCapabilities,
+  getComplianceGatewayStatus,
   getCreditNoteComplianceStatus,
   getCreditNoteNicEinvoiceJson,
   getDocumentNicEwbJson,
@@ -24,10 +27,13 @@ import {
   getFinancialNoteNicEinvoiceJson,
   getWholesaleInvoiceNicEinvoiceJson,
   reconcileCreditNoteIrn,
+  reconcileDocumentEwayBill,
   reconcileFinancialNoteIrn,
   reconcileWholesaleInvoiceIrn,
   recordManualDocumentEwayBill,
   recordManualWholesaleInvoiceIrn,
+  resetComplianceGatewaySession,
+  testComplianceGatewayConnection,
   updateDocumentEwayBillPartB,
 } from "../services/PharmacyComplianceService.ts";
 import { getWholesaleDispatchPdfData, updateDocumentDispatch } from "../services/PharmacyDispatchService.ts";
@@ -127,6 +133,42 @@ export function pharmacyComplianceGatewayController(write = false) {
       return failure(reply, error, req);
     }
   };
+}
+
+export async function getPharmacyComplianceGatewayCapabilities(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await getComplianceGatewayCapabilities(req)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function getPharmacyComplianceGatewayStatus(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await getComplianceGatewayStatus(req)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function postPharmacyComplianceGatewayTest(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await testComplianceGatewayConnection(req)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
+}
+
+export async function postPharmacyComplianceGatewayResetSession(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  try {
+    return reply.send(successResponse(await resetComplianceGatewaySession(req)));
+  } catch (error) {
+    return failure(reply, error, req);
+  }
 }
 
 export function putWholesaleDispatch(targetKind: "invoice" | "challan") {
@@ -232,6 +274,17 @@ export function postDocumentEwbGenerate(targetKind: "invoice" | "challan") {
   };
 }
 
+export function postDocumentEwbReconcile(targetKind: "invoice" | "challan") {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return reply.send(successResponse(await reconcileDocumentEwayBill(req, targetKind, (req.params as { id: string }).id)));
+    } catch (error) {
+      return failure(reply, error, req);
+    }
+  };
+}
+
 export function postDocumentEwbManual(targetKind: "invoice" | "challan") {
   return async (req: FastifyRequest, reply: FastifyReply) => {
     reply.header("Cache-Control", "no-store");
@@ -248,6 +301,17 @@ export function postDocumentEwbPartB(targetKind: "invoice" | "challan") {
     reply.header("Cache-Control", "no-store");
     try {
       return reply.send(successResponse(await updateDocumentEwayBillPartB(req, targetKind, (req.params as { id: string }).id)));
+    } catch (error) {
+      return failure(reply, error, req);
+    }
+  };
+}
+
+export function postDocumentEwbExtend(targetKind: "invoice" | "challan") {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return reply.send(successResponse(await extendDocumentEwayBill(req, targetKind, (req.params as { id: string }).id)));
     } catch (error) {
       return failure(reply, error, req);
     }

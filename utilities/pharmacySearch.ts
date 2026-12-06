@@ -4,13 +4,18 @@ import { medicineSearchAnchor, medicineSearchFields, normalizeMedicineSearch } f
 export const normalizePharmacySearch = normalizeMedicineSearch;
 export const escapePharmacySearch = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Literal terms, never fuzzy substitution or a source of dispensing authority. */
+/** Literal terms (with separator-tolerant hyphen/letter-digit matching), never fuzzy substitution or dispensing authority. */
 export function medicineSearchFilter(search: string) {
   const terms = [...new Set(normalizePharmacySearch(search).split(" ").filter(Boolean))];
   if (terms.length > 8) throw new CommandError(400, "Search medicines with up to eight words");
   return terms.length ? { $and: terms.map(term => {
-    const match = new RegExp(escapePharmacySearch(term));
-    return { $or: medicineSearchFields.map(field => ({ [`searchIndex.${field}.grams`]: medicineSearchAnchor(term), [`searchIndex.${field}.value`]: match })) };
+    const flexSource = escapePharmacySearch(term).replace(
+      /-|([a-z])(\d)|(\d)([a-z])/g,
+      (_m, a1, d1, d2, a2) => (a1 ? `${a1}[-\\s]*${d1}` : d2 ? `${d2}[-\\s]*${a2}` : "[-\\s]*"),
+    );
+    const match = new RegExp(flexSource);
+    const anchorSource = term.replace(/-/g, "");
+    return { $or: medicineSearchFields.map(field => ({ [`searchIndex.${field}.grams`]: medicineSearchAnchor(anchorSource || term), [`searchIndex.${field}.value`]: match })) };
   }) } : {};
 }
 

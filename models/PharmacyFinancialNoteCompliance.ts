@@ -15,6 +15,7 @@ const schema = new Schema({
     required: true,
   },
   providerMode: { type: String, enum: ["blocked", "manual_portal", "gsp_api"] },
+  gatewayEnvironment: { type: String, enum: ["sandbox", "production"] },
   irn: { type: String, trim: true },
   ackNo: { type: String, trim: true },
   ackDt: { type: String, trim: true },

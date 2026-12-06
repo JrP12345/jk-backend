@@ -16,6 +16,7 @@ export function purchaseReturnInput(raw: unknown, commit = false) {
     "reviewReference",
     "circularMode",
     "circularDocumentNumber",
+    "recallId",
     ...(commit ? ["expectedPurchaseRevision", "expectedSettlementRevision", "expectedCreditPaise"] : []),
     "organizationId",
     "organization_id",
@@ -28,6 +29,7 @@ export function purchaseReturnInput(raw: unknown, commit = false) {
     typeof body.circularDocumentNumber === "string" && body.circularDocumentNumber.trim()
       ? text(body.circularDocumentNumber, "Circular 72 return document reference", 2, 60)
       : undefined;
+  const recallId = body.recallId !== undefined ? identifier(body.recallId) : undefined;
   if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 100) throw new CommandError(400, "Select 1 to 100 actual received source lots");
   const ids = new Set<string>(), lines = body.lines.map((rawLine: unknown) => {
     const line = object(rawLine, ["receiptId", "receiptLineId", "quantity", ...(commit ? ["expectedStockRevision"] : [])]);
@@ -35,7 +37,7 @@ export function purchaseReturnInput(raw: unknown, commit = false) {
     if (!quantity || !/^[a-zA-Z0-9_-]+$/.test(receiptLineId) || ids.has(`${receiptId}:${receiptLineId}`)) throw new CommandError(400, "Return distinct received source lots with positive whole quantities"); ids.add(`${receiptId}:${receiptLineId}`);
     return { receiptId, receiptLineId, quantity, ...(commit ? { expectedStockRevision: whole(line.expectedStockRevision, "stock revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };
   });
-  return { locationId: identifier(body.locationId), circularMode, ...(circularDocumentNumber ? { circularDocumentNumber } : {}), reason: text(body.reason, "supplier return reason", 3, 500), reviewReference: text(body.reviewReference, "supplier return source/approval", 3, 200), lines,
+  return { locationId: identifier(body.locationId), circularMode, ...(circularDocumentNumber ? { circularDocumentNumber } : {}), ...(recallId ? { recallId } : {}), reason: text(body.reason, "supplier return reason", 3, 500), reviewReference: text(body.reviewReference, "supplier return source/approval", 3, 200), lines,
     ...(commit ? { expectedPurchaseRevision: whole(body.expectedPurchaseRevision, "purchase revision", Number.MAX_SAFE_INTEGER - 1), expectedSettlementRevision: whole(body.expectedSettlementRevision, "settlement revision", Number.MAX_SAFE_INTEGER - 1), expectedCreditPaise: whole(body.expectedCreditPaise, "confirmed expected credit") } : {}) };
 }
 
@@ -49,6 +51,7 @@ export function unlinkedSupplierReturnInput(raw: unknown) {
     "circularDocumentNumber",
     "reason",
     "reviewReference",
+    "recallId",
     "organizationId",
     "organization_id",
   ]);
@@ -78,11 +81,13 @@ export function unlinkedSupplierReturnInput(raw: unknown) {
     };
   });
   const totalExpected = body.expectedCreditPaise === undefined ? lots.reduce((s, l) => s + l.expectedCreditPaise, 0) : whole(body.expectedCreditPaise, "total expected recovery credit");
+  const recallId = body.recallId !== undefined ? identifier(body.recallId) : undefined;
   return {
     locationId: identifier(body.locationId),
     supplierId: identifier(body.supplierId),
     circularMode,
     ...(circularDocumentNumber ? { circularDocumentNumber } : {}),
+    ...(recallId ? { recallId } : {}),
     reason: text(body.reason, "supplier expiry return reason", 3, 500),
     reviewReference: text(body.reviewReference, "supplier return approval reference", 3, 200),
     lots,

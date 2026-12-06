@@ -16,6 +16,7 @@ import { createProductQuote, type ProductQuoteInput } from "../services/billing/
 import { getOrganizationProductEntitlements } from "../services/billing/ProductEntitlementService.ts";
 import { commercialFingerprint, isProductPlan, validateCommercialPlan } from "../utilities/commercialQuote.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
+import { previewPharmacyTrial } from "../services/PharmacyTrialService.ts";
 import { openProductQuote, validateFreshProductQuote, validateProductFootprint, assertProductChangeAllowed } from "../services/billing/ProductActivationService.ts";
 
 async function authorizeProductQuote(req: FastifyRequest, organizationId: string, planId: string, cycle: string, token: unknown) {
@@ -35,7 +36,7 @@ export async function getSaaSPlans(req: FastifyRequest, reply: FastifyReply) {
   try {
     const kind = (req.query as { kind?: string }).kind;
     if (kind !== undefined && kind !== "location_products") return reply.code(400).send(errorResponse("Unknown commercial catalogue kind"));
-    const plans = await SaaSPlan.find({ status: "active", commercialFamily: kind === "location_products" ? "location_products" : { $exists: false } }).sort({ displayOrder: 1 }).lean();
+    const plans = await SaaSPlan.find({ status: "active", rootOnlyPharmacy: { $ne: true }, commercialFamily: kind === "location_products" ? "location_products" : { $exists: false } }).sort({ displayOrder: 1 }).lean();
     const formatted = plans.map((p: any) => ({ ...p, id: p._id.toString() }));
     return reply.code(200).send(successResponse(formatted, "SaaS plans fetched successfully"));
   } catch (err: any) {
@@ -408,8 +409,8 @@ export async function adminGetPaymentReviews(req: FastifyRequest, reply: Fastify
  */
 export async function adminGetPlans(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const plans = await SaaSPlan.find({}).sort({ displayOrder: 1 }).lean();
-    const formatted = plans.map((p: any) => ({ ...p, id: p._id.toString() }));
+    const plans = await SaaSPlan.find({}).select("+editVersion").sort({ displayOrder: 1 }).lean();
+    const formatted = plans.map(p => ({ ...p, id: p._id.toString(), editVersion: p.editVersion ?? 0 }));
     return reply.code(200).send(successResponse(formatted));
   } catch (err: any) {
     return reply.code(500).send(errorResponse("Failed to fetch admin plans", err.message));
@@ -422,34 +423,87 @@ export async function adminGetPlans(req: FastifyRequest, reply: FastifyReply) {
 export async function adminUpsertPlan(req: FastifyRequest, reply: FastifyReply) {
   try {
     const body = req.body as any;
-    if (!body.name || !body.slug) {
-      return reply.code(400).send(errorResponse("Name and slug are required"));
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    const slug = typeof body?.slug === "string" ? body.slug.trim() : "";
+    const description = typeof body?.description === "string" ? body.description.trim() : "";
+    const fields: Record<string, string> = {};
+    if (!name || name.length > 200) fields.name = "Enter a plan name of up to 200 characters.";
+    if (body?.id === undefined && (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 100)) fields.slug = "Use up to 100 lowercase letters, numbers and hyphens.";
+    if (!description) fields.description = "Enter a short plan description.";
+    if (Object.keys(fields).length) return reply.code(400).send(errorResponse("Review the plan details.", { fields }));
+    for (const key of ["selfServicePharmacy", "rootOnlyPharmacy", "standalonePharmacyOnly"]) {
+      if (Object.hasOwn(body, key) && typeof body[key] !== "boolean") throw new CommandError(400, "Review the pharmacy plan availability and scope");
     }
 
-    const existing = await SaaSPlan.findOne({ slug: body.slug });
-    if (existing?.commercialFamily && Object.hasOwn(body, "commercialFamily") && body.commercialFamily !== existing.commercialFamily) throw new CommandError(409, "Archive the catalogue instead of changing its commercial family");
-    if (existing && !existing.commercialFamily && body.commercialFamily) throw new CommandError(409, "Create a separate product catalogue to preserve existing subscriptions");
+    const editing = body.id !== undefined;
+    if (editing && (typeof body.id !== "string" || !/^[a-f\d]{24}$/i.test(body.id))) throw new CommandError(400, "Invalid plan identifier");
+    const existing = editing ? await SaaSPlan.findById(body.id).select("+editVersion") : null;
+    if (editing && !existing) throw new CommandError(404, "Plan no longer exists");
+    const version = existing?.editVersion ?? 0;
+    const staleResponse = () => reply.code(409).send(errorResponse("The plan changed. Review your draft and reload the saved plan before applying your edits.", { code: "PLAN_CHANGED" }));
+    if (existing && body.editVersion !== version) return staleResponse();
+    if (existing && slug !== existing.slug) throw new CommandError(409, "The slug cannot change after the plan is created");
+    if (existing && Object.hasOwn(body, "commercialFamily") && body.commercialFamily !== existing.commercialFamily) throw new CommandError(409, "The pricing model cannot change after the plan is created");
+    if (existing && Object.hasOwn(body, "standalonePharmacyOnly") && body.standalonePharmacyOnly !== !!existing.standalonePharmacyOnly) throw new CommandError(409, "The standalone pharmacy scope cannot change after the plan is created");
+    if (!existing && await SaaSPlan.exists({ slug })) return reply.code(409).send(errorResponse("That slug is already used.", { fields: { slug: "Choose a unique slug." } }));
     const previousData = existing?.toObject();
-    const effective = { ...previousData, ...body, limits: { ...previousData?.limits, ...body.limits } };
+    const effective = { ...previousData, ...body, name, slug, description, limits: { ...previousData?.limits, ...body.limits } };
+    if (effective.trialDays !== undefined && (!Number.isInteger(effective.trialDays) || effective.trialDays < 0 || effective.trialDays > 365)) fields.trialDays = "Enter 0 to 365 whole days.";
+    for (const [key, max] of [["maxLocations", 100], ["maxDoctors", 10_000], ["maxStaff", 10_000], ["maxPatients", Number.MAX_SAFE_INTEGER]] as const) {
+      const value = effective.limits[key];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > max)) fields[key] = `Enter a whole number from 0 to ${max}.`;
+    }
+    if (Object.keys(fields).length) return reply.code(400).send(errorResponse("Review the plan limits.", { fields }));
     if (isProductPlan(effective)) {
-      if (["starter", "professional", "enterprise"].includes(body.slug)) throw new CommandError(409, "Product catalogues need a separate slug from legacy tiers");
+      if (["starter", "professional", "enterprise"].includes(slug)) throw new CommandError(409, "Product catalogues need a separate slug from legacy tiers");
+      const pricing = structuredClone(effective.commercialPricing);
+      if (pricing && typeof pricing === "object") {
+        for (const period of ["monthly", "annual"]) {
+          if (pricing[period]?.additionalPharmacyPaise === null) delete pricing[period].additionalPharmacyPaise;
+        }
+        if (pricing.annual === null) delete pricing.annual;
+        pricing.revision = existing?.commercialPricing?.revision ?? 1;
+      }
+      effective.commercialPricing = pricing;
       validateCommercialPlan(effective);
       const previous = existing?.commercialPricing?.revision;
-      const changed = existing && commercialFingerprint({ pricing: previousData?.commercialPricing, limits: previousData?.limits, legacyTier: previousData?.legacyTier, currency: previousData?.currency }) !==
+      const previousPricing = previousData?.commercialPricing;
+      if (previousPricing?.annual === null) delete previousPricing.annual;
+      if (previousPricing?.monthly.additionalPharmacyPaise === null) delete previousPricing.monthly.additionalPharmacyPaise;
+      if (previousPricing?.annual?.additionalPharmacyPaise === null) delete previousPricing.annual.additionalPharmacyPaise;
+      const changed = existing && commercialFingerprint({ pricing: previousPricing, limits: previousData?.limits, legacyTier: previousData?.legacyTier, currency: previousData?.currency }) !==
         commercialFingerprint({ pricing: effective.commercialPricing, limits: effective.limits, legacyTier: effective.legacyTier, currency: effective.currency });
-      if (previous && (effective.commercialPricing.revision < previous || changed && effective.commercialPricing.revision <= previous)) throw new CommandError(409, "Price changes require a higher pricing revision");
+      if (previous && changed) effective.commercialPricing.revision = previous + 1;
     } else if (body.commercialPricing) throw new CommandError(400, "Product prices require an explicit commercial family");
-    if (effective.selfServicePharmacy === true && (!isProductPlan(effective) || !Number.isSafeInteger(effective.trialDays) || effective.trialDays < 1 || effective.trialDays > 365 || effective.limits?.maxStaff < 1 || effective.limits?.maxLocations < 1)) throw new CommandError(400, "Published pharmacy signup requires a configured product catalogue, trial duration and usable branch/staff limits");
-    const allowed = ["name", "slug", "description", "monthlyPrice", "annualPrice", "currency", "trialDays", "selfServicePharmacy", "status", "displayOrder", "isPopular", "limits", "features", "legacyTier", "commercialFamily", "commercialPricing"];
-    const values = Object.fromEntries(allowed.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]));
-    if (Object.hasOwn(body, "limits")) values.limits = effective.limits;
-    const plan = await SaaSPlan.findOneAndUpdate({ slug: body.slug, ...(existing?.commercialPricing ? { "commercialPricing.revision": existing.commercialPricing.revision } : {}) },
-      { $set: values }, { upsert: !existing, returnDocument: "after", runValidators: true });
-    if (!plan) throw new CommandError(409, "Catalogue changed; reload before saving");
+    if (effective.selfServicePharmacy === true && effective.rootOnlyPharmacy === true) throw new CommandError(400, "Choose either public signup or Root-assisted setup");
+    if (effective.standalonePharmacyOnly === true && (!isProductPlan(effective) || effective.limits.maxDoctors !== 0)) {
+      throw new CommandError(400, "Standalone pharmacy plans require location pricing and zero doctor seats");
+    }
+    if ((effective.selfServicePharmacy === true || effective.rootOnlyPharmacy === true) &&
+      (!isProductPlan(effective) || !Number.isInteger(effective.trialDays) || effective.trialDays < 1 || effective.limits.maxStaff < 1 || effective.limits.maxLocations < 1)) {
+      throw new CommandError(400, "Pharmacy setup requires a product plan, at least one trial day, one branch and one staff seat");
+    }
+    if (effective.selfServicePharmacy === true || effective.rootOnlyPharmacy === true) {
+      previewPharmacyTrial({ ...effective, id: existing?.id ?? "000000000000000000000003" });
+    }
+    const allowed = ["name", "slug", "description", "monthlyPrice", "annualPrice", "currency", "trialDays", "selfServicePharmacy", "rootOnlyPharmacy", "standalonePharmacyOnly", "status", "displayOrder", "isPopular", "limits", "features", "legacyTier", "commercialFamily", "commercialPricing"];
+    const values = Object.fromEntries(allowed.filter(key => Object.hasOwn(effective, key)).map(key => [key, effective[key]]));
+    const versionMatch = version === 0 ? { $in: [0, null] } : version;
+    const plan = existing
+      ? await SaaSPlan.findOneAndUpdate({ _id: existing.id, editVersion: versionMatch }, { $set: { ...values, editVersion: version + 1 } }, { returnDocument: "after", runValidators: true }).select("+editVersion")
+      : await SaaSPlan.create(values);
+    if (!plan) return staleResponse();
 
-    return reply.code(200).send(successResponse(plan, "SaaS Plan saved successfully"));
+    return reply.code(200).send(successResponse({ ...plan.toJSON(), editVersion: plan.editVersion ?? 0 }, "SaaS Plan saved successfully"));
   } catch (err: any) {
-    return reply.code(err instanceof CommandError ? err.statusCode : err.name === "ValidationError" ? 400 : 500).send(errorResponse(err instanceof CommandError ? err.message : "Failed to save SaaS plan", err.message));
+    if (err instanceof CommandError) return reply.code(err.statusCode).send(errorResponse(err.message));
+    if (err.code === 11000 && err.keyPattern?.slug) return reply.code(409).send(errorResponse("That slug is already used.", { fields: { slug: "Choose a unique slug." } }));
+    if (err.name === "ValidationError") {
+      const fields = Object.fromEntries(Object.keys(err.errors).map(path => [path, "Enter a valid value."]));
+      return reply.code(400).send(errorResponse("Review the highlighted plan settings.", { fields }));
+    }
+    req.log.error({ error: safeError(err) }, "Unable to save SaaS plan");
+    return reply.code(500).send(errorResponse("Unable to save the plan. Check the plan list before trying again."));
   }
 }
 
@@ -477,69 +531,93 @@ export async function adminGetSubscriptions(req: FastifyRequest, reply: FastifyR
  * Platform Admin: Extend Trial Period for an organization
  */
 export async function adminExtendTrial(req: FastifyRequest, reply: FastifyReply) {
+  const { id } = req.params as { id: string };
+  const { extraDays, expectedStatus, expectedEnd } = (req.body || {}) as {
+    extraDays?: number; expectedStatus?: string; expectedEnd?: string;
+  };
+  if (!/^[a-f\d]{24}$/i.test(id) || typeof extraDays !== "number" || !Number.isSafeInteger(extraDays) || extraDays < 1 || extraDays > 365) {
+    return reply.code(400).send(errorResponse("Enter between 1 and 365 whole days"));
+  }
+  if (typeof expectedStatus !== "string" || typeof expectedEnd !== "string" || !Number.isFinite(Date.parse(expectedEnd))) {
+    return reply.code(400).send(errorResponse("Review the current subscription and end date before extending access"));
+  }
+
   try {
-    const { id } = req.params as { id: string };
-    const { extraDays } = req.body as { extraDays: number };
-
-    const subscription = await Subscription.findById(id);
-    if (!subscription) {
-      return reply.code(404).send(errorResponse("Subscription not found"));
-    }
-
-    const daysToAdd = extraDays || 15;
-
-    if (subscription.status === "active") {
-      const currentEnd = subscription.currentPeriodEnd > new Date() ? subscription.currentPeriodEnd : new Date();
-      subscription.currentPeriodEnd = new Date(currentEnd.getTime() + daysToAdd * 24 * 60 * 60 * 1000);
-      // Keep active paid status intact!
-      subscription.status = "active";
-    } else {
-      const currentTrialEnd = subscription.trialEndsAt > new Date() ? subscription.trialEndsAt : new Date();
-      subscription.trialEndsAt = new Date(currentTrialEnd.getTime() + daysToAdd * 24 * 60 * 60 * 1000);
-      subscription.currentPeriodEnd = subscription.trialEndsAt;
-      subscription.status = "trialing";
-    }
-
-    await subscription.save();
-
-    // Dispatch In-App Event Notification
     const { eventBus } = await import("../events/eventBus.ts");
     const { EVENT_TYPES } = await import("../events/types.ts");
-    await eventBus.publishDurable({
-      eventType: EVENT_TYPES.SYSTEM_ALERT,
-      category: "billing",
-      organizationId: subscription.organizationId.toString(),
-      title: "Free Trial Extended! 🎉",
-      message: `Root Admin extended your free trial by ${daysToAdd} extra days! Your trial now ends on ${subscription.trialEndsAt.toLocaleDateString()}.`,
-      severity: "success",
-      actionUrl: "/dashboard/settings/billing",
+    const { subscription, title, endLabel } = await withTransaction(async session => {
+      if (!session?.inTransaction()) throw new CommandError(503, "Subscription extension requires a transaction-capable database");
+      const current = await Subscription.findById(id).session(session);
+      if (!current) throw new CommandError(404, "Subscription not found");
+      const access = current.status === "active";
+      const end = access ? current.currentPeriodEnd : current.trialEndsAt;
+      if (current.status !== expectedStatus || end?.getTime() !== Date.parse(expectedEnd)) {
+        throw new CommandError(409, "The subscription changed. Review its current end date before extending it");
+      }
+      const legacyTrial = !current.entitlementSource && (current.status === "trialing" ||
+        current.trialEndsAt.getTime() === current.currentPeriodEnd.getTime());
+      const trial = ["trialing", "expired"].includes(current.status) &&
+        (current.entitlementSource === "trial" || legacyTrial);
+      if ((!access && !trial) || current.cancelledAt || current.pendingCheckout?.paymentId) {
+        throw new CommandError(409, "This subscription needs a reviewed grant or payment resolution");
+      }
+      if (legacyTrial && trial && await SubscriptionPayment.exists({
+        subscriptionId: current._id, status: { $in: ["created", "captured", "captured_review", "refunded"] },
+      }).session(session)) {
+        throw new CommandError(409, "Review this subscription's payment history before extending it");
+      }
+      if (access && current.entitlementSource === "paid" && !current.commercialQuote) {
+        const payment = await SubscriptionPayment.findOne({
+          subscriptionId: current._id, status: { $in: ["captured", "refunded"] },
+        }).sort({ paidAt: -1, _id: -1 }).select("status").session(session);
+        if (payment?.status !== "captured") throw new CommandError(409, "A current captured payment is required to extend paid access");
+      }
+
+      const now = new Date();
+      const newEnd = new Date(Math.max(end.getTime(), now.getTime()) + extraDays * 86_400_000);
+      const update = access ? { currentPeriodEnd: newEnd } : { status: "trialing", entitlementSource: "trial", trialEndsAt: newEnd, currentPeriodEnd: newEnd };
+      const subscription = await Subscription.findOneAndUpdate({ _id: current._id, status: current.status,
+        [access ? "currentPeriodEnd" : "trialEndsAt"]: end }, {
+        $set: { ...update, lastBillingChangeAt: now }, $inc: { __v: 1 },
+      }, { session, returnDocument: "after", runValidators: true });
+      if (!subscription) throw new CommandError(409, "The subscription changed. Review its current end date before extending it");
+
+      const organizationId = subscription.organizationId.toString();
+      const entitlement = await getOrganizationProductEntitlements(organizationId, now, session);
+      if (entitlement.mode === "review_required") throw new CommandError(409, "Review the existing product entitlement before extending access");
+      const title = access ? "Subscription access extended" : "Free trial extended";
+      const endLabel = newEnd.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" });
+      await eventBus.publishDurable({
+        eventId: `subscription-extension:${subscription.id}:${newEnd.getTime()}`,
+        eventType: EVENT_TYPES.SYSTEM_ALERT,
+        category: "billing",
+        organizationId,
+        title,
+        message: `The new end date is ${endLabel}.`,
+        severity: "success",
+        actionUrl: "/dashboard/settings/billing",
+      }, session);
+      return { subscription, title, endLabel };
     });
 
-    // Send Notification Email
-    const { Organization } = await import("../models/Organization.ts");
-    const org = await Organization.findById(subscription.organizationId);
-    if (org?.email && !org.email.includes("placeholder.com")) {
-      try {
+    try {
+      const organization = await Organization.findById(subscription.organizationId).select("email");
+      if (organization?.email && !organization.email.includes("placeholder.com")) {
         await enqueueTransactionalEmail({
-          to: org.email,
-          subject: `[Ekavyu] Free Trial Extended for ${org.name}`,
-          html: `<div style="font-family: sans-serif; padding: 20px; line-height: 1.6;">
-            <h2>Great News! Free Trial Extended 🎉</h2>
-            <p>Dear ${org.name},</p>
-            <p>Your free trial of Ekavyu Healthcare SaaS has been extended by <strong>${daysToAdd} additional days</strong>.</p>
-            <p>Your trial will now expire on <strong>${subscription.trialEndsAt.toLocaleDateString()}</strong>.</p>
-            <p>Best regards,<br/>Ekavyu Platform Operations</p>
-          </div>`,
-          idempotencyKey: `transactional-email:trial-extended:${subscription._id}:${subscription.trialEndsAt.getTime()}`,
+          to: organization.email,
+          subject: `[Ekavyu] ${title}`,
+          html: `<p>${title}. The new end date is ${endLabel}.</p>`,
+          idempotencyKey: `transactional-email:subscription-extension:${subscription.id}:${subscription.currentPeriodEnd.getTime()}`,
         });
-      } catch (e) {
-        console.error("Failed to enqueue trial extension email:", safeError(e));
       }
+    } catch (error) {
+      req.log.warn({ error: safeError(error) }, "Could not enqueue subscription extension email");
     }
-
-    return reply.code(200).send(successResponse(subscription, `Free trial extended by ${daysToAdd} days`));
-  } catch (err: any) {
-    return reply.code(500).send(errorResponse("Failed to extend trial", err.message));
+    return reply.code(200).send(successResponse(subscription, title));
+  } catch (error) {
+    if (error instanceof CommandError) return reply.code(error.statusCode).send(errorResponse(error.message));
+    req.log.error({ error: safeError(error) }, "Subscription extension failed");
+    return reply.code(500).send(errorResponse("Could not extend subscription access"));
   }
 }
 

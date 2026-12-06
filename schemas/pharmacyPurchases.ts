@@ -151,7 +151,7 @@ export function purchaseLineInput(rawLine: unknown) {
     baseAmountPaise: amount, discountPaise: discount, gstRateBps: whole(line.gstRateBps, "GST basis points", 10000), hsnCode, sellingPricePaise: selling, ...(mrp !== undefined ? { mrpPaise: mrp } : {}) };
 }
 export function draftInput(raw: unknown, editing: boolean) {
-  const body = object(raw, ["locationId", "supplierId", "purchaseOrderId", "expectedSupplierRevision", "supplierInvoiceNumber", "invoiceDate", "statedTotalPaise", "lines", "notes", "expectedRevision", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "supplierId", "purchaseOrderId", "expectedSupplierRevision", "supplierInvoiceNumber", "invoiceDate", "statedTotalPaise", "reverseCharge", "tdsSection", "tdsPaise", "lines", "notes", "expectedRevision", "organizationId", "organization_id"]);
   if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 100) return invalid("A purchase draft needs 1 to 100 lines");
   const seen = new Set<string>();
   const lines = body.lines.map((rawLine: unknown) => {
@@ -163,20 +163,26 @@ export function draftInput(raw: unknown, editing: boolean) {
   const invoiceDate = calendarDate(body.invoiceDate), year = Number(invoiceDate.slice(0, 4)) - (Number(invoiceDate.slice(5, 7)) < 4 ? 1 : 0);
   const invoiceNumber = text(body.supplierInvoiceNumber, "supplier invoice number", 1, 80).normalize("NFKC");
   if (/[\p{Cc}\p{Cf}]/u.test(invoiceNumber)) return invalid("Supplier invoice identity cannot contain hidden format or control characters");
+  if (body.reverseCharge !== undefined && typeof body.reverseCharge !== "boolean") return invalid("Reverse charge flag must be boolean");
+  const reverseCharge = Boolean(body.reverseCharge);
+  const tdsSection = typeof body.tdsSection === "string" && body.tdsSection.trim() ? text(body.tdsSection, "TDS section", 2, 20) : undefined;
+  const tdsPaise = body.tdsPaise === undefined ? 0 : whole(body.tdsPaise, "TDS amount (paise)");
   return { locationId: identifier(body.locationId), supplierId: identifier(body.supplierId), expectedSupplierRevision: whole(body.expectedSupplierRevision, "supplier revision", Number.MAX_SAFE_INTEGER),
     ...(body.purchaseOrderId !== undefined ? { purchaseOrderId: identifier(body.purchaseOrderId) } : {}),
     supplierInvoiceNumber: invoiceNumber, normalizedInvoiceNumber: invoiceNumber.toUpperCase().replace(/\s+/g, ""), invoiceDate, invoiceFY: `${year}-${year + 1}`,
-    statedTotalPaise: whole(body.statedTotalPaise, "stated supplier total"), lines, notes: body.notes === undefined ? "" : text(body.notes, "notes", 0, 1000),
+    statedTotalPaise: whole(body.statedTotalPaise, "stated supplier total"), reverseCharge, ...(tdsSection ? { tdsSection } : {}), ...(tdsPaise ? { tdsPaise } : {}), lines, notes: body.notes === undefined ? "" : text(body.notes, "notes", 0, 1000),
     ...(editing ? { expectedRevision: whole(body.expectedRevision, "draft revision", Number.MAX_SAFE_INTEGER - 1) } : {}) };
 }
 export function purchasePostingInput(raw: unknown) {
-  const body = object(raw, ["locationId", "expectedRevision", "expectedSupplierRevision", "supplierStateCode", "taxMode", "costTreatment", "roundOffPaise", "reviewReference", "organizationId", "organization_id"]);
+  const body = object(raw, ["locationId", "expectedRevision", "expectedSupplierRevision", "supplierStateCode", "taxMode", "costTreatment", "reverseCharge", "roundOffPaise", "reviewReference", "organizationId", "organization_id"]);
+  if (body.reverseCharge !== undefined && typeof body.reverseCharge !== "boolean") return invalid("Reverse charge flag must be boolean");
   const supplierStateCode = text(body.supplierStateCode, "supplier state", 2, 2);
   if (supplierStateCode === "25") return invalid("Supplier state code 25 merged into 26 (DNH & DD); select state code 26");
   if (!/^(0[1-9]|[12][0-9]|3[0-8]|97)$/.test(supplierStateCode) || !["sgst", "utgst", "igst"].includes(body.taxMode) || !["include_tax", "exclude_tax"].includes(body.costTreatment) ||
       !Number.isSafeInteger(body.roundOffPaise) || Math.abs(body.roundOffPaise) > 99) return invalid("Select reviewed supply state, tax mode, cost treatment and bounded explicit round-off");
   return { locationId: identifier(body.locationId), expectedRevision: whole(body.expectedRevision, "purchase revision", Number.MAX_SAFE_INTEGER - 1),
     expectedSupplierRevision: whole(body.expectedSupplierRevision, "supplier revision", Number.MAX_SAFE_INTEGER - 1), supplierStateCode,
+    ...(body.reverseCharge !== undefined ? { reverseCharge: body.reverseCharge as boolean } : {}),
     taxMode: body.taxMode as "sgst" | "utgst" | "igst", costTreatment: body.costTreatment as "include_tax" | "exclude_tax", roundOffPaise: body.roundOffPaise as number,
     reviewReference: text(body.reviewReference, "actual supplier/tax review reference", 3, 200) };
 }

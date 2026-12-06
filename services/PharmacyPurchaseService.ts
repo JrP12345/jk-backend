@@ -14,6 +14,7 @@ import { OperationReceipt } from "../models/OperationReceipt.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
 import { purchaseScope, scopedPurchase } from "./PharmacyPurchaseDraftService.ts";
+import { evaluatePurchaseDraftVariance } from "./PharmacySupplierContractService.ts";
 import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY } from "./InvoiceCalculationService.ts";
 import { receivePharmacyStockInTransaction, requireReceiptIndexes } from "./PharmacyStockReceiptService.ts";
 import { purchasePostingInput, purchaseReceiptInput } from "../schemas/pharmacyPurchases.ts";
@@ -24,6 +25,7 @@ import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
 import { recordPurchaseItcInTransaction } from "./PharmacyItcService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 import type { StockReceiptInput } from "../utilities/pharmacyLot.ts";
 
 type Scope = Awaited<ReturnType<typeof purchaseScope>>;
@@ -80,9 +82,11 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
         unitPrice: { numeratorPaise: line.baseAmountPaise, denominatorUnits: line.billedBaseUnits + line.freeBaseUnits }, lineDiscountPaise: line.discountPaise, gstRateBps: line.gstRateBps })) });
     if (calculation.totals.payablePaise !== current.statedTotalPaise) throw new CommandError(409, "Calculated payable differs from supplier stated total; correct the draft or record reviewed round-off");
     if (calculation.lines.some(line => (input.costTreatment === "include_tax" ? line.grossAmountPaise : line.baseAmountPaise) > 100_000_000_000)) throw new CommandError(409, "A source line exceeds the supported receiving cost bound; split the source bill through review");
+    let linkedOrder: any = null;
     if (current.purchaseOrderId) {
       const order = await PharmacyPurchaseOrder.findOneAndUpdate({ _id: current.purchaseOrderId, organizationId: scope.organizationId, locationId: scope.locationId, supplierId: current.supplierId, state: { $nin: ["draft", "cancelled", "rejected", "closed"] }, invoiceCount: { $lt: 50 } }, { $inc: { invoiceCount: 1, revision: 1 } }, { session, returnDocument: "after" });
       if (!order) throw new CommandError(409, "Linked order changed or is closed; review before posting");
+      linkedOrder = order;
       const prior = await PharmacyPurchase.find({ organizationId: scope.organizationId, locationId: scope.locationId, purchaseOrderId: order._id, status: "posted" }).session(session);
       for (const line of current.lines) {
         const source = order.lines.find(row => String(row.medicineId) === String(line.medicineId));
@@ -93,18 +97,70 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
         if (invoiced > BigInt(expected)) throw new CommandError(409, "Purchase exceeds the remaining order quantity; review and link a variance through the order workflow");
       }
     }
+    const variance = await evaluatePurchaseDraftVariance({
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+      supplierId: String(current.supplierId),
+      invoiceDate: current.invoiceDate,
+      purchaseOrder: linkedOrder,
+      lines: current.lines.map(l => ({
+        lineId: l.lineId,
+        medicineId: l.medicineId,
+        billedBaseUnits: l.billedBaseUnits,
+        freeBaseUnits: l.freeBaseUnits,
+        baseAmountPaise: l.baseAmountPaise,
+        discountPaise: l.discountPaise,
+        ...(l.unitSnapshot ? { unitSnapshot: { version: l.unitSnapshot.version } } : {}),
+      })),
+      session,
+    });
+    if (variance.requiresApproval) {
+      const approval = current.varianceApproval;
+      if (!approval || approval.status !== "approved" || approval.targetDraftRevision !== current.revision || !approval.reviewedBy) {
+        throw new CommandError(409, "Purchase invoice exceeds active supplier contract tolerance and requires supervisor variance approval", {
+          code: "PURCHASE_VARIANCE_APPROVAL_REQUIRED",
+          exceededCount: variance.exceededCount,
+          totalOverchargePaise: variance.totalOverchargePaise,
+        });
+      }
+      if (req.user?.role !== "root" && String(approval.reviewedBy) === String(current.updatedBy)) {
+        throw new CommandError(403, "Supervisor variance approval cannot be self-approved by the draft editor");
+      }
+    }
+    const varianceLines = current.lines.map(line => {
+      const match = variance.lineResults.find(row => row.lineId === line.lineId);
+      const plain = (line as any).toObject ? (line as any).toObject() : { ...line };
+      if (match?.snapshot) plain.varianceSnapshot = match.snapshot;
+      return plain;
+    });
+    const varianceSummary = current.varianceApproval
+      ? ((current.varianceApproval as any).toObject ? (current.varianceApproval as any).toObject() : current.varianceApproval)
+      : { status: "none" as const, exceededCount: variance.exceededCount, totalOverchargePaise: variance.totalOverchargePaise };
     const linkedTransfer = current.linkedTransferId ? await PharmacyTransfer.findOneAndUpdate({ _id: current.linkedTransferId, organizationId: scope.organizationId, destinationLocationId: scope.locationId }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false }) : null;
     if (current.linkedTransferId && !linkedTransfer) throw new CommandError(409, "Transfer receiving evidence needs review");
-    const posting = { postedAt: new Date(), postedBy: scope.actorId, supplierRevision: supplier.revision, profileRevision: profile.revision,
-      supplierStateCode: input.supplierStateCode, recipientStateCode: profile.stateCode, costTreatment: input.costTreatment, reviewReference: input.reviewReference, calculation, payablePaise: calculation.totals.payablePaise };
+    const postedAt = new Date();
+    await assertAccountingDateOpen({
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+      date: postedAt,
+      session,
+      actorId: scope.actorId,
+      reference: current.supplierInvoiceNumber,
+    });
+    const isReverseCharge = Boolean((input as any).reverseCharge ?? (current as any).reverseCharge ?? false);
+    const tdsSection = (input as any).tdsSection ?? (current as any).tdsSection;
+    const tdsPaise = Number((input as any).tdsPaise ?? (current as any).tdsPaise ?? 0);
+    const posting = { postedAt, postedBy: scope.actorId, supplierRevision: supplier.revision, profileRevision: profile.revision,
+      supplierStateCode: input.supplierStateCode, recipientStateCode: profile.stateCode, costTreatment: input.costTreatment, reviewReference: input.reviewReference, calculation, payablePaise: calculation.totals.payablePaise,
+      ...(varianceSummary ? { varianceSummary } : {}) };
     const updated = await PharmacyPurchase.findOneAndUpdate({ _id: current._id, organizationId: scope.organizationId, locationId: scope.locationId, status: "draft", revision: input.expectedRevision },
-      { $set: { status: "posted", posting, receiptCount: 0, receiptProgress: current.lines.map(line => {
+      { $set: { status: "posted", lines: varianceLines, reverseCharge: isReverseCharge, ...(tdsSection ? { tdsSection } : {}), ...(tdsPaise > 0 ? { tdsPaise } : {}), posting, receiptCount: 0, receiptProgress: current.lines.map(line => {
         const received = linkedTransfer ? linkedTransfer.receivedQuantity + linkedTransfer.quarantinedQuantity : 0;
         const priced = calculation.lines.find(row => row.lineId === line.lineId)!;
         return { lineId: line.lineId, billedBaseUnits: received, freeBaseUnits: 0, costPaise: cumulativeCost(input.costTreatment === "include_tax" ? priced.grossAmountPaise : priced.baseAmountPaise, received, line.billedBaseUnits + line.freeBaseUnits) };
       }), updatedBy: scope.actorId }, $inc: { revision: 1 } }, { session, returnDocument: "after", runValidators: true });
     if (!updated) throw new CommandError(409, "Purchase changed; reopen before posting");
-    if (profile.registration === "regular" && supplier.gstRegistration === "registered") {
+    if (profile.registration === "regular" && (supplier.gstRegistration === "registered" || isReverseCharge)) {
       await recordPurchaseItcInTransaction({
         organizationId: scope.organizationId,
         locationId: scope.locationId,
@@ -114,6 +170,7 @@ export async function postPharmacyPurchase(req: FastifyRequest, id: string) {
         supplierGstin: supplier.gstin || undefined,
         invoiceNumber: current.supplierInvoiceNumber,
         invoiceDate: current.invoiceDate,
+        reverseCharge: isReverseCharge,
         taxablePaise: calculation.totals.baseAmountPaise ?? 0,
         cgstPaise: calculation.totals.cgstPaise ?? 0,
         sgstPaise: calculation.totals.sgstPaise ?? 0,

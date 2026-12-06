@@ -1,5 +1,9 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { Location } from "../models/Location.ts";
+import { Organization } from "../models/Organization.ts";
+import { OrgMember } from "../models/OrgMember.ts";
 import { PharmacyFranchiseAgreement } from "../models/PharmacyFranchiseAgreement.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
@@ -73,6 +77,31 @@ export async function saveFranchiseAgreement(req: FastifyRequest, reply: Fastify
   const franchiseeOrganizationId = identifier(input.franchiseeOrganizationId);
   const franchiseeLocationId = identifier(input.franchiseeLocationId);
   const agreementCode = text(input.agreementCode, "agreement code", 2, 80);
+  const [franchiseeOrg, franchiseeLoc] = await Promise.all([
+    Organization.exists({ _id: franchiseeOrganizationId }),
+    Location.exists({ _id: franchiseeLocationId, organizationId: franchiseeOrganizationId, isActive: { $ne: false } }),
+  ]);
+  if (!franchiseeOrg || !franchiseeLoc) {
+    throw new CommandError(404, "Active franchisee organization and branch not found");
+  }
+  if (franchiseeOrganizationId !== scope.organizationId) {
+    const [sameAdmin, bilateralConsent] = await Promise.all([
+      OrgMember.exists({ organizationId: franchiseeOrganizationId, userId: scope.actorId }),
+      PharmacyParty.exists({
+        organizationId: franchiseeOrganizationId,
+        locationIds: franchiseeLocationId,
+        linkedOrganizationId: scope.organizationId,
+        linkedLocationId: scope.locationId,
+        archived: false,
+      }),
+    ]);
+    if (!sameAdmin && !bilateralConsent) {
+      throw new CommandError(
+        403,
+        "Franchise agreement requires franchisee organization consent (linked supplier party or shared org governance)",
+      );
+    }
+  }
   const royaltyBps = whole(input.royaltyBps ?? 0, "royalty basis points", 5000);
   const pooledRebateBps = whole(input.pooledRebateBps ?? 0, "pooled rebate basis points", 5000);
   const approvedCatalogItems = Array.isArray(input.approvedCatalogItems)

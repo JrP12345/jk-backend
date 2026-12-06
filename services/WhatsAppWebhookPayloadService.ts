@@ -5,6 +5,7 @@ import { UsageRecord } from "../models/UsageRecord.ts";
 import { WhatsAppRecipient } from "../models/WhatsAppRecipient.ts";
 import { WhatsAppTemplate } from "../models/WhatsAppTemplate.ts";
 import { WhatsAppInboundMessage } from "../models/WhatsAppInboundMessage.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { encryptField } from "../utilities/cryptoEnvelope.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { phoneHash } from "./WhatsAppSendPolicy.ts";
@@ -117,9 +118,16 @@ export async function processWhatsAppWebhookPayload(body: any) {
           if (!msg.id) continue;
           const inboundAt = new Date(Math.min(Date.now(), Number(msg.timestamp || Date.now() / 1000) * 1000));
           if (!Number.isFinite(inboundAt.getTime())) continue;
-          await WhatsAppInboundMessage.updateOne({ scope: owner.scope, wamid: msg.id }, { $setOnInsert: { phoneHash: phoneHash(from), type: msg.type || "unknown", payloadCiphertext: encryptField(JSON.stringify(msg)), organizationId: owner.organizationId || null, pendingReview: !stopped && !started } }, { upsert: true });
-          await WhatsAppRecipient.updateOne({ scope: owner.scope, phoneHash: phoneHash(from) }, { $max: { lastInboundAt: inboundAt } }, { upsert: true });
-          if (stopped || started) await WhatsAppRecipient.updateOne({ scope: owner.scope, phoneHash: phoneHash(from), $or: [{ lastPreferenceAt: { $lt: inboundAt } }, { lastPreferenceAt: { $exists: false } }] }, { $set: { optedOut: stopped, lastPreferenceAt: inboundAt } });
+          const inboundHash = phoneHash(from);
+          await WhatsAppInboundMessage.updateOne({ scope: owner.scope, wamid: msg.id }, { $setOnInsert: { phoneHash: inboundHash, type: msg.type || "unknown", payloadCiphertext: encryptField(JSON.stringify(msg)), organizationId: owner.organizationId || null, pendingReview: !stopped && !started } }, { upsert: true });
+          await WhatsAppRecipient.updateOne({ scope: owner.scope, phoneHash: inboundHash }, { $max: { lastInboundAt: inboundAt } }, { upsert: true });
+          if (stopped || started) await WhatsAppRecipient.updateOne({ scope: owner.scope, phoneHash: inboundHash, $or: [{ lastPreferenceAt: { $lt: inboundAt } }, { lastPreferenceAt: { $exists: false } }] }, { $set: { optedOut: stopped, lastPreferenceAt: inboundAt } });
+          if (stopped) {
+            await PharmacyParty.updateMany(
+              { "communicationConsent.phoneHash": inboundHash, ...(owner.organizationId ? { organizationId: owner.organizationId } : {}) },
+              { $set: { "communicationConsent.whatsappOptOut": true, "communicationConsent.whatsappOptIn": false, "communicationConsent.whatsappOptOutAt": inboundAt } },
+            );
+          }
           // Staff explicitly route and associate messages. Phone hints are not identity.
           // STOP is a sender-channel suppression; START never creates patient consent.
           continue;

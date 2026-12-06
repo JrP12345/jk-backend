@@ -26,6 +26,7 @@ import { counterInvoiceDocument } from "../utilities/pharmacyInvoiceDocument.ts"
 import { authorizeExternalSale, completeExternalSupply } from "./PharmacyExternalPrescriptionService.ts";
 import { PharmacySaveTimings } from "./PharmacySaveTimings.ts";
 import { pickupForCounter, linkCounterPickup } from "./PharmacyPickupService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 
 const operationScope = (organizationId: string, locationId: string) => `pharmacy-sale:${organizationId}:${locationId}`;
 export async function recoverPharmacySale(req: FastifyRequest, locationId: unknown, key: string) {
@@ -95,6 +96,7 @@ export async function issuePharmacySale(req: FastifyRequest, timings = new Pharm
     if (input.expectedQuoteHash && input.expectedQuoteHash !== prepared.quoteHash) throw new CommandError(409, "Quote changed; refresh and confirm the current sale before issuing");
     if (prepared.calculation.totals.payablePaise !== input.expectedTotalPaise || input.confirmationMode === "current_total" && prepared.captured.some(line => line.grossAmountPaise - line.discountPaise !== input.lines.find(wanted => wanted.lineId === line.calculationLineId)?.expectedLineTotalPaise)) throw new CommandError(409, "Current prices differ from the confirmed amounts; review the updated sale", { code: "COUNTER_TOTAL_CHANGED" });
     const invoiceId = new mongoose.Types.ObjectId(), dispenseId = new mongoose.Types.ObjectId(), issuedAt = new Date();
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: String(invoiceId) });
     const captured = prepared.captured.map(line => ({ ...line, _id: new mongoose.Types.ObjectId() })), calculation = prepared.calculation;
     const sx = input.scheduleXControl;
     const sxFields = sx && typeof sx === "object" ? {

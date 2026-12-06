@@ -6,12 +6,14 @@ import { User } from "../models/User.ts";
 import { Patient } from "../models/Patient.ts";
 import { LabTest } from "../models/LabTest.ts";
 import { LabOrder } from "../models/LabOrder.ts";
+import { Invoice } from "../models/Invoice.ts";
 
 describe("Pathology Laboratory & LIS Integration Tests", () => {
   let adminCookies: string[] = [];
   let locationId: string;
   let patientId: string;
   let doctorUserId: string;
+  let adminUserId: string;
   let testId: string;
   let orderId: string;
 
@@ -30,6 +32,7 @@ describe("Pathology Laboratory & LIS Integration Tests", () => {
     });
     expect(orgRes.statusCode).toBe(201);
     adminCookies = (await provisionedAdminCookies(orgRes));
+    adminUserId = JSON.parse(orgRes.body).data.user.id;
 
     // 2. Create Location
     const locationRes = await reuseOnboardingLocation(app, { headers: { cookie: adminCookies.join("; ") }, payload: {
@@ -118,7 +121,24 @@ describe("Pathology Laboratory & LIS Integration Tests", () => {
     expect(body.data.length).toBeGreaterThan(0);
   });
 
+  it("rejects an ordering account without clinician and branch authority before issuing a bill", async () => {
+    const diagnosticTest = await LabTest.create({ locationId, code: "AUTH-CBC", name: "Training blood count",
+      department: "Hematology", sampleType: "Blood", normalRange: "Training range", price: 150 });
+    const invoicesBefore = await Invoice.countDocuments({ patientId });
+    const ordersBefore = await LabOrder.countDocuments({ patientId });
+    for (const doctorId of [adminUserId, doctorUserId]) {
+      const res = await app.inject({ method: "POST", url: "/api/lab-orders",
+        headers: { cookie: adminCookies.join("; ") }, payload: { locationId, patientId, doctorId, testId: diagnosticTest.id } });
+      expect(res.statusCode, res.body).toBe(404);
+    }
+    expect(await Invoice.countDocuments({ patientId })).toBe(invoicesBefore);
+    expect(await LabOrder.countDocuments({ patientId })).toBe(ordersBefore);
+  });
+
   it("should place a diagnostic lab order via POST /api/lab/orders", async () => {
+    const assignment = await app.inject({ method: "POST", url: "/api/onboarding/doctors/assignments",
+      headers: { cookie: adminCookies.join("; ") }, payload: { locationId, doctorId: doctorUserId, workingHours: "09:00 - 17:00", fees: 0 } });
+    expect(assignment.statusCode, assignment.body).toBe(201);
     const res = await app.inject({
       method: "POST",
       url: "/api/lab-orders",
@@ -136,6 +156,9 @@ describe("Pathology Laboratory & LIS Integration Tests", () => {
     expect(body.success).toBe(true);
     expect(body.data.status).toBe("ordered");
     orderId = body.data.id || body.data._id;
+    const invoice = await Invoice.findOne({ patientId, doctorId: doctorUserId, locationId }).lean();
+    expect(invoice?.invoiceNumber).toMatch(/^I[0-9A-Z]{8}\/\d{6}$/);
+    expect(invoice?.status).toBe("unpaid");
   });
 
   it("should update lab order status to sample-collected via PUT /api/lab/orders/:id/status", async () => {

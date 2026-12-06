@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import { Location } from "../models/Location.ts";
 import { CashierShift } from "../models/CashierShift.ts";
+import { OrgMember } from "../models/OrgMember.ts";
+import { Role } from "../models/Role.ts";
+import { pharmacyAllows } from "../utilities/pharmacyPermissions.ts";
 import { PharmacyOfflineDevice } from "../models/PharmacyOfflineDevice.ts";
 import { PharmacyOfflineAuthority } from "../models/PharmacyOfflineAuthority.ts";
 import { AuditLog } from "../models/AuditLog.ts";
@@ -23,12 +26,53 @@ import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 
+export interface LanOperatorRegistrationInput {
+  operatorId: string;
+  counterId: string;
+  actorId: string;
+  shiftId: string;
+  expectedDrawerRevision: number;
+  publicKey: { kty: string; crv: string; x: string; y: string };
+}
+
 export interface AuthorityIntent {
   authorityId: string; deviceId: string; expectedDeviceRevision: number; drawerId: string; expectedDrawerRevision: number;
   reviewReference: string; confirmed: true; requestedAt: string;
   nextAllocation?: { count: number; expectedNumberingRevision: number; expectedFinancialYear: string };
+  lanOperators?: LanOperatorRegistrationInput[];
 }
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const lanRef = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_-]{8,100}$/.test(value);
+function parseLanOperatorsInput(raw: unknown): LanOperatorRegistrationInput[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 100) throw new CommandError(400, "Pair 1 to 100 counters for LAN coordinator mode");
+  const ops = new Set<string>(), counters = new Set<string>(), actors = new Set<string>(), drawers = new Set<string>(), keys = new Set<string>();
+  return raw.map((item: any) => {
+    if (!item || typeof item !== "object" || Object.keys(item).some(k => !["operatorId", "counterId", "actorId", "shiftId", "expectedDrawerRevision", "publicKey"].includes(k)) ||
+        !lanRef(item.operatorId) || !lanRef(item.counterId) || typeof item.actorId !== "string" || !/^[a-f0-9]{24}$/.test(item.actorId) ||
+        typeof item.shiftId !== "string" || !/^[a-f0-9]{24}$/.test(item.shiftId) || !Number.isSafeInteger(item.expectedDrawerRevision) || item.expectedDrawerRevision < 0) {
+      throw new CommandError(400, "Each LAN counter requires valid operator, counter, actor, and drawer references");
+    }
+    const pk = item.publicKey;
+    if (!pk || typeof pk !== "object" || pk.kty !== "EC" || pk.crv !== "P-256" || pk.d || typeof pk.x !== "string" || typeof pk.y !== "string") {
+      throw new CommandError(400, "Each LAN counter requires a public P-256 signing key");
+    }
+    const cleanPk = { kty: "EC", crv: "P-256", x: pk.x, y: pk.y };
+    const pkDigest = crypto.createHash("sha256").update(JSON.stringify(cleanPk)).digest("hex");
+    if (ops.has(item.operatorId) || counters.has(item.counterId) || actors.has(item.actorId) || drawers.has(item.shiftId) || keys.has(pkDigest)) {
+      throw new CommandError(400, "Each paired LAN counter must have a unique operator, counter, drawer, and key");
+    }
+    ops.add(item.operatorId); counters.add(item.counterId); actors.add(item.actorId); drawers.add(item.shiftId); keys.add(pkDigest);
+    return {
+      operatorId: item.operatorId,
+      counterId: item.counterId,
+      actorId: item.actorId,
+      shiftId: item.shiftId,
+      expectedDrawerRevision: item.expectedDrawerRevision,
+      publicKey: cleanPk,
+    };
+  });
+}
 export function offlineAuthorityIntent(value: AuthorityIntent): AuthorityIntent {
   if (!value || !uuid(value.authorityId) || !uuid(value.deviceId) || !Number.isSafeInteger(value.expectedDeviceRevision) || value.expectedDeviceRevision < 1 ||
       typeof value.drawerId !== "string" || !/^[a-f0-9]{24}$/.test(value.drawerId) || !Number.isSafeInteger(value.expectedDrawerRevision) || value.expectedDrawerRevision < 0 ||
@@ -37,9 +81,11 @@ export function offlineAuthorityIntent(value: AuthorityIntent): AuthorityIntent 
   const next = value.nextAllocation;
   if (next && (typeof next !== "object" || Object.keys(next).some(key => !["count", "expectedNumberingRevision", "expectedFinancialYear"].includes(key)) ||
       !Number.isSafeInteger(next.count) || next.count < 1 || next.count > 1000 || !Number.isSafeInteger(next.expectedNumberingRevision) || next.expectedNumberingRevision < 0 || !/^20\d{2}-\d{2}$/.test(next.expectedFinancialYear))) throw new CommandError(400, "Confirm a fresh bounded number allocation and current numbering revision");
+  const lanOperators = parseLanOperatorsInput(value.lanOperators);
   return { authorityId: value.authorityId, deviceId: value.deviceId, expectedDeviceRevision: value.expectedDeviceRevision, drawerId: value.drawerId,
     expectedDrawerRevision: value.expectedDrawerRevision, reviewReference: value.reviewReference.trim(), confirmed: true, requestedAt: value.requestedAt,
-    ...(next ? { nextAllocation: { count: next.count, expectedNumberingRevision: next.expectedNumberingRevision, expectedFinancialYear: next.expectedFinancialYear } } : {}) };
+    ...(next ? { nextAllocation: { count: next.count, expectedNumberingRevision: next.expectedNumberingRevision, expectedFinancialYear: next.expectedFinancialYear } } : {}),
+    ...(lanOperators ? { lanOperators } : {}) };
 }
 export function offlineAuthorityProof(scope: { organizationId: string; locationId: string; actorId: string }, intent: AuthorityIntent) {
   return `ekavyu.pharmacy.stock-drawer-claim.v1\n${JSON.stringify(scope)}\n${JSON.stringify(offlineAuthorityIntent(intent))}`;
@@ -58,8 +104,18 @@ export async function requireOfflineAuthorityIndexes() {
     if (!indexes.some(row => row.unique === true && Object.keys(row.key).length === fields.length && fields.every(field => row.key[field] === 1) && !row.sparse &&
         (partial ? JSON.stringify(row.partialFilterExpression) === JSON.stringify({ state: "held" }) : !row.partialFilterExpression))) throw new CommandError(503, "Prepare offline authority unique indexes first");
 }
-function present(row: { authorityId: string; payload: string; signature: string; signingKeyId: string; signingPublicKey: unknown; state: string; revision: number; importedSequence: number }) {
-  return { authorityId: row.authorityId, payload: row.payload, signature: row.signature, signingKey: { id: row.signingKeyId, jwk: row.signingPublicKey }, state: row.state, revision: row.revision, importedSequence: row.importedSequence };
+function present(row: { authorityId: string; mode?: string | null; payload: string; signature: string; signingKeyId: string; signingPublicKey: unknown; state: string; revision: number; importedSequence: number; lanOperators?: ReadonlyArray<{ id: string; counterId: string; actorId: unknown; shiftId: unknown; drawerCode: string }> | null }) {
+  return {
+    authorityId: row.authorityId,
+    mode: row.mode || "single",
+    payload: row.payload,
+    signature: row.signature,
+    signingKey: { id: row.signingKeyId, jwk: row.signingPublicKey },
+    state: row.state,
+    revision: row.revision,
+    importedSequence: row.importedSequence,
+    ...(row.lanOperators?.length ? { lanOperators: row.lanOperators.map(op => ({ id: op.id, counterId: op.counterId, actorId: String(op.actorId), shiftId: String(op.shiftId), drawerCode: op.drawerCode })) } : {}),
+  };
 }
 /** Ownership foundation: no product caller enables checkout from this envelope. */
 export async function acquireOfflineAuthority(req: FastifyRequest, locationId: string, raw: AuthorityIntent & { proof: string }) {
@@ -108,21 +164,64 @@ export async function acquireOfflineAuthority(req: FastifyRequest, locationId: s
         kind: "drawer", status: "active", currency: "INR", revision: intent.expectedDrawerRevision, pharmacyOfflineOwner: { $exists: false } });
       if (!drawer || drawer.revision >= 1000 || drawer.timezone !== "Asia/Kolkata") throw new CommandError(409, "Current INR drawer and India timezone are required; close or resolve other drawer activity first");
       const context = { ...scope, authorityId: intent.authorityId, drawerId: intent.drawerId };
+      const devPubDigest = crypto.createHash("sha256").update(JSON.stringify({ kty: device.publicKey.kty, crv: device.publicKey.crv, x: device.publicKey.x, y: device.publicKey.y })).digest("hex");
+      const preparedLanOperators: Array<{ id: string; counterId: string; actorId: string; actorAuthVersion: number; shiftId: string; drawerCode: string; validFrom: Date; validUntil: Date; permitDigest: string; publicKey: { kty: string; crv: string; x: string; y: string } }> = [];
       await withVerifiedOfflineOwnership(context, async () => {
         const claimed = await CashierShift.updateOne({ _id: drawer._id, locationId: scope.locationId, kind: "drawer", status: "active", revision: drawer.revision, pharmacyOfflineOwner: { $exists: false } },
           { $set: { pharmacyOfflineOwner: intent.authorityId }, $inc: { revision: 1, __v: 1 } }, { session, timestamps: false });
         if (claimed.modifiedCount !== 1) throw new CommandError(409, "Drawer changed while reserving ownership");
+        if (intent.lanOperators?.length) {
+          const validFromIso = now.toISOString(), validUntilIso = numberGrant.lease.validUntil;
+          for (const op of intent.lanOperators) {
+            const opKeyDigest = crypto.createHash("sha256").update(JSON.stringify(op.publicKey)).digest("hex");
+            if (opKeyDigest === devPubDigest) throw new CommandError(400, "Each LAN counter key must be separate from the coordinator device key");
+            const opActor = await User.findById(op.actorId).select("authVersion isActive role").lean();
+            const opMember = await OrgMember.findOne({ organizationId: scope.organizationId, userId: op.actorId }).select("role locationAccess").lean();
+            const hasLocAccess = opMember && (opMember.locationAccess?.mode === "all" || (opMember.locationAccess?.locationIds || []).some((lid: unknown) => String(lid) === scope.locationId));
+            if (!opActor || opActor.isActive === false || !opMember || !hasLocAccess) throw new CommandError(403, "All paired LAN operators require active access to this branch");
+            if (opActor.role !== "root") {
+              const opRole = await Role.findOne({ name: opMember.role, $or: [{ organizationId: scope.organizationId }, { organizationId: null }] }).select("permissions").lean();
+              const permSet = new Set(opRole?.permissions || []);
+              if (!pharmacyAllows(permSet, "sell") || !pharmacyAllows(permSet, "collect")) {
+                throw new CommandError(403, "All paired LAN operators require pharmacy selling and payment collection permissions");
+              }
+            }
+            const opDrawer = op.shiftId === intent.drawerId
+              ? drawer
+              : await CashierShift.findOne({ _id: op.shiftId, organizationId: scope.organizationId, locationId: scope.locationId, cashierId: op.actorId, kind: "drawer", status: "active", currency: "INR", revision: op.expectedDrawerRevision, pharmacyOfflineOwner: { $exists: false } });
+            if (!opDrawer || opDrawer.timezone !== "Asia/Kolkata" || (op.shiftId === intent.drawerId && op.actorId !== scope.actorId)) {
+              throw new CommandError(409, "Each paired LAN cashier requires an active INR drawer at this branch");
+            }
+            if (op.shiftId !== intent.drawerId) {
+              await withVerifiedOfflineOwnership({ ...context, drawerId: op.shiftId }, async () => {
+                const claimedExtra = await CashierShift.updateOne({ _id: opDrawer._id, locationId: scope.locationId, kind: "drawer", status: "active", revision: opDrawer.revision, pharmacyOfflineOwner: { $exists: false } },
+                  { $set: { pharmacyOfflineOwner: intent.authorityId }, $inc: { revision: 1, __v: 1 } }, { session, timestamps: false });
+                if (claimedExtra.modifiedCount !== 1) throw new CommandError(409, "Paired cashier drawer changed while reserving ownership");
+              });
+            }
+            const permitDigest = crypto.createHash("sha256").update(JSON.stringify({
+              authorityId: intent.authorityId, id: op.operatorId, counterId: op.counterId, actorId: op.actorId, actorAuthVersion: opActor.authVersion ?? 0,
+              shiftId: op.shiftId, drawerCode: opDrawer.drawerCode, validFrom: validFromIso, validUntil: validUntilIso, publicKey: op.publicKey,
+            })).digest("hex");
+            preparedLanOperators.push({
+              id: op.operatorId, counterId: op.counterId, actorId: op.actorId, actorAuthVersion: opActor.authVersion ?? 0,
+              shiftId: op.shiftId, drawerCode: opDrawer.drawerCode!, validFrom: now, validUntil: new Date(validUntilIso), permitDigest, publicKey: op.publicKey,
+            });
+          }
+        }
       });
       const owned = await Location.updateOne({ _id: scope.locationId, organizationId: scope.organizationId, pharmacyOfflineOwner: { $exists: false } }, { $set: { pharmacyOfflineOwner: intent.authorityId }, $inc: { __v: 1 } });
       if (owned.modifiedCount !== 1) throw new CommandError(409, "Branch ownership changed; keep the original reference");
+      const mode = preparedLanOperators.length ? "lan_coordinator" : "single";
       const signing = offlineReservationSigningKey(), payload = JSON.stringify({ version: 1, purpose: "ekavyu.pharmacy.stock-drawer-ownership.v1", checkoutEnabled: false,
-        ...scope, deviceId: device.deviceId, enrollmentId: device.enrollmentId, authorityId: intent.authorityId, keyFingerprint: device.keyFingerprint,
+        ...scope, mode, deviceId: device.deviceId, enrollmentId: device.enrollmentId, authorityId: intent.authorityId, keyFingerprint: device.keyFingerprint,
         actorAuthVersion: actor.authVersion ?? 0, drawer: { id: intent.drawerId, code: drawer.drawerCode, openingFloatPaise: drawer.openingFloatPaise },
+        ...(preparedLanOperators.length ? { operators: preparedLanOperators.map(o => ({ ...o, validFrom: o.validFrom.toISOString(), validUntil: o.validUntil.toISOString() })) } : {}),
         calculation: { policy: PHARMACY_CALCULATION_POLICY, sha256: PHARMACY_CALCULATION_ENGINE_SHA256, documentSha256: PHARMACY_OFFLINE_DOCUMENT_SHA256 },
         inventoryMode: branch.pharmacyCapability?.inventoryMode || "tracked", lease: { ...numberGrant.lease, validFrom: now.toISOString() }, validFrom: now.toISOString(), validUntil: numberGrant.lease.validUntil });
       const signature = crypto.sign("RSA-SHA256", Buffer.from(`ekavyu.pharmacy.stock-drawer-ownership.v1\n${payload}`), SERVICE_PRIVATE_KEY).toString("base64url");
-      const row = await PharmacyOfflineAuthority.create({ ...scope, authorityId: intent.authorityId, deviceId: device.deviceId, enrollmentId: device.enrollmentId, actorAuthVersion: actor.authVersion ?? 0,
-        drawerId: drawer._id, requestHash, reviewReference: intent.reviewReference, firstSequence: numberGrant.lease.next, lastSequence: numberGrant.lease.last, importedSequence: numberGrant.lease.next - 1,
+      const row = await PharmacyOfflineAuthority.create({ ...scope, mode, authorityId: intent.authorityId, deviceId: device.deviceId, enrollmentId: device.enrollmentId, actorAuthVersion: actor.authVersion ?? 0,
+        drawerId: drawer._id, ...(preparedLanOperators.length ? { lanOperators: preparedLanOperators } : {}), requestHash, reviewReference: intent.reviewReference, firstSequence: numberGrant.lease.next, lastSequence: numberGrant.lease.last, importedSequence: numberGrant.lease.next - 1,
         validFrom: now, validUntil: new Date(numberGrant.lease.validUntil), inventoryMode: branch.pharmacyCapability?.inventoryMode || "tracked", payload, signature, signingKeyId: signing.id, signingPublicKey: signing.jwk });
       await AuditLog.create({ organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_OFFLINE_OWNERSHIP_ACQUIRED", category: "BILLING", targetModel: "PharmacyOfflineAuthority", targetId: row._id,
         details: { locationId: scope.locationId, authorityId: intent.authorityId, deviceId: device.deviceId, drawerId: intent.drawerId, reviewReference: intent.reviewReference, checkoutEnabled: false } });
@@ -193,6 +292,17 @@ export async function releaseUnusedOfflineAuthority(req: FastifyRequest, locatio
       const releasedDrawer = await CashierShift.updateOne({ _id: drawer._id, locationId: scope.locationId, kind: "drawer", status: "active", revision: drawer.revision, pharmacyOfflineOwner: row.authorityId },
         { $unset: { pharmacyOfflineOwner: 1 }, $inc: { revision: 1, __v: 1 } }, { session, timestamps: false });
       if (releasedDrawer.modifiedCount !== 1) throw new CommandError(409, "Drawer changed; retry the same release");
+      if (row.mode === "lan_coordinator" && row.lanOperators?.length) {
+        const extraIds = row.lanOperators.map(op => op.shiftId).filter(id => String(id) !== String(row.drawerId));
+        if (extraIds.length) {
+          const resExtra = await CashierShift.updateMany(
+            { _id: { $in: extraIds }, locationId: scope.locationId, kind: "drawer", status: "active", pharmacyOfflineOwner: row.authorityId },
+            { $unset: { pharmacyOfflineOwner: 1 }, $inc: { revision: 1, __v: 1 } },
+            { session, timestamps: false },
+          );
+          if (resExtra.modifiedCount !== new Set(extraIds.map(String)).size) throw new CommandError(409, "A paired LAN drawer changed; retry release");
+        }
+      }
     });
     const branch = await Location.updateOne({ _id: scope.locationId, organizationId: scope.organizationId, pharmacyOfflineOwner: row.authorityId }, { $unset: { pharmacyOfflineOwner: 1 }, $inc: { __v: 1 } });
     if (branch.modifiedCount !== 1) throw new CommandError(409, "Branch ownership differs; retain the original reference");

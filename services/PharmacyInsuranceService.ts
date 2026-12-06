@@ -1,14 +1,27 @@
 import crypto from "node:crypto";
+import mongoose from "mongoose";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { Claim } from "../models/Claim.ts";
 import { InsuranceTariff } from "../models/InsuranceTariff.ts";
 import { Invoice } from "../models/Invoice.ts";
+import { InvoiceCollectionReceipt } from "../models/InvoiceCollectionReceipt.ts";
 import { Patient } from "../models/Patient.ts";
 import { AuditLog } from "../models/AuditLog.ts";
+import { appendInvoiceCollection, invoiceBalancePaise } from "./InvoicePaymentService.ts";
 import { CommandError } from "./CommandReceiptService.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
+
+function validPercent(value: unknown, fallback = 0) {
+  if (value === undefined || value === "") return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    throw new CommandError(400, "Co-pay percentage must be a finite number between 0 and 100");
+  }
+  return num;
+}
 
 export async function calculatePharmacyInsuranceSplit(params: {
   organizationId: unknown;
@@ -38,7 +51,7 @@ export async function calculatePharmacyInsuranceSplit(params: {
       patientCopayPaise += amount;
       continue;
     }
-    const copayPct = tariff ? tariff.coPayPercentage : (params.defaultCopayPercent ?? 0);
+    const copayPct = tariff ? tariff.coPayPercentage : validPercent(params.defaultCopayPercent, 0);
     const copay = Math.round((amount * Math.max(0, Math.min(100, copayPct))) / 100);
     const payer = amount - copay;
     rawPayerPaise += payer;
@@ -80,7 +93,7 @@ export async function quotePharmacyInsuranceSplit(req: FastifyRequest, reply: Fa
   const split = await calculatePharmacyInsuranceSplit({
     organizationId: scope.organizationId,
     tpaName,
-    defaultCopayPercent: input.defaultCopayPercent !== undefined ? Number(input.defaultCopayPercent) : 0,
+    defaultCopayPercent: validPercent(input.defaultCopayPercent, 0),
     preAuthCeilingPaise: input.preAuthCeilingPaise !== undefined ? whole(input.preAuthCeilingPaise, "pre-auth ceiling") : undefined,
     lines: rawLines.map((l: any) => ({
       serviceCode: typeof l?.serviceCode === "string" ? l.serviceCode : undefined,
@@ -111,20 +124,27 @@ export async function submitPharmacyInsuranceClaim(req: FastifyRequest, reply: F
   const policyNumber = text(input.policyNumber, "policy number", 2, 80);
 
   const [invoice, patient] = await Promise.all([
-    Invoice.findOne({ _id: invoiceId, organizationId: scope.organizationId, locationId: scope.locationId }).lean(),
-    Patient.findOne({ _id: patientId, organizationId: scope.organizationId }).select("_id").lean(),
+    Invoice.findOne({ _id: invoiceId, organizationId: scope.organizationId, locationId: scope.locationId, deletedAt: null, status: { $nin: ["cancelled", "refunded"] } }).lean(),
+    Patient.findOne({ _id: patientId, organizationId: scope.organizationId, deletedAt: null }).select("_id").lean(),
   ]);
-  if (!invoice) throw new CommandError(404, "Pharmacy invoice not found at this branch");
+  if (!invoice) throw new CommandError(404, "Active pharmacy/clinical invoice not found at this branch");
   if (!patient) throw new CommandError(404, "Patient not found in this organization");
   if ((invoice as any).patientId && String((invoice as any).patientId) !== patientId) {
     throw new CommandError(400, "Invoice patient does not match claim patient");
+  }
+  const invBal = invoiceBalancePaise(invoice, false);
+  if (invBal.balancePaise <= 0) {
+    throw new CommandError(409, "Invoice has no remaining unpaid balance to claim");
+  }
+  if (await Claim.exists({ organizationId: scope.organizationId, invoiceId, status: { $in: ["submitted", "under_review", "approved", "settled"] } })) {
+    throw new CommandError(409, "An active or settled insurance claim already exists for this invoice");
   }
 
   const grandPaise = Math.round(Number((invoice as any).totalAmount || 0) * 100);
   const split = await calculatePharmacyInsuranceSplit({
     organizationId: scope.organizationId,
     tpaName: payerName,
-    defaultCopayPercent: input.defaultCopayPercent !== undefined ? Number(input.defaultCopayPercent) : 0,
+    defaultCopayPercent: validPercent(input.defaultCopayPercent, 0),
     preAuthCeilingPaise: input.preAuthCeilingPaise !== undefined ? whole(input.preAuthCeilingPaise, "pre-auth ceiling") : undefined,
     lines: [{ totalPaise: grandPaise }],
   });
@@ -204,6 +224,9 @@ export async function adjudicatePharmacyClaim(req: FastifyRequest, reply: Fastif
   if (!["approved", "settled", "rejected", "under_review"].includes(status)) {
     throw new CommandError(400, "Valid claim status (under_review, approved, settled, rejected) is required");
   }
+  if (status === "settled" && req.user?.role !== "root" && !await pharmacyRequestAllows(req, "collect")) {
+    throw new CommandError(403, "Collection permission (PHARMACY_COLLECT_PAYMENT) is required to settle claims");
+  }
 
   const updated = await withTransaction(async session => {
     if (!session) throw new CommandError(503, "Claim adjudication requires transaction support");
@@ -232,19 +255,77 @@ export async function adjudicatePharmacyClaim(req: FastifyRequest, reply: Fastif
       }
       claim.approvedAmount = amt;
     }
-    if (input.copayAmount !== undefined) claim.copayAmount = Number(input.copayAmount);
+    if (input.copayAmount !== undefined) {
+      const copay = Number(input.copayAmount);
+      if (!Number.isFinite(copay) || copay < 0 || copay > claim.totalClaimAmount) {
+        throw new CommandError(400, "Co-pay amount must be finite and within the claim total");
+      }
+      claim.copayAmount = copay;
+    }
     if (typeof input.rejectionReason === "string") claim.rejectionReason = input.rejectionReason;
     claim.status = status as any;
     claim.adjudicatedAt = new Date();
     await claim.save({ session });
 
     if (status === "settled" && claim.invoiceId) {
-      const settledAmt = claim.approvedAmount ?? claim.totalClaimAmount;
-      await Invoice.updateOne(
-        { _id: claim.invoiceId, organizationId: scope.organizationId },
-        { $inc: { amountPaid: settledAmt, balanceDue: -settledAmt } },
-        { session },
-      );
+      const settledAmt = Number(claim.approvedAmount ?? claim.totalClaimAmount);
+      const settledPaise = Math.round(settledAmt * 100);
+      if (settledPaise > 0) {
+        const invoice = await Invoice.findOne({
+          _id: claim.invoiceId,
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          deletedAt: null,
+        }).session(session);
+        if (!invoice) throw new CommandError(404, "Claimed invoice not found at this branch");
+        const before = invoiceBalancePaise(invoice, true);
+        if (settledPaise > before.balancePaise) {
+          throw new CommandError(409, "Claim settlement amount exceeds remaining invoice balance");
+        }
+        const paidAt = new Date();
+        const receiptId = new mongoose.Types.ObjectId();
+        const opKey = `claim-settle-${claim._id}`;
+        const entries = [
+          {
+            componentId: `claim-${claim.claimNumber}`,
+            amountPaise: settledPaise,
+            paymentMethod: "insurance",
+            referenceNumber: claim.claimNumber,
+            notes: `TPA settlement (${claim.payerName})`,
+          },
+        ];
+        const colResult = appendInvoiceCollection(invoice, entries, {
+          key: opKey,
+          actorId: scope.actorId,
+          receiptId,
+          paidAt,
+          strictLedger: true,
+        });
+        invoice.paymentRevision = (invoice.paymentRevision ?? 0) + 1;
+        await invoice.save({ session });
+        await createWithSession(
+          InvoiceCollectionReceipt,
+          {
+            _id: receiptId,
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            invoiceId: invoice._id,
+            invoiceNumber: invoice.invoiceNumber,
+            actorId: scope.actorId,
+            operationKey: opKey,
+            currency: invoice.currency || "INR",
+            paidAt,
+            ...colResult,
+            creditedPaise: before.creditedPaise,
+            revision: invoice.paymentRevision,
+            cashTenderedPaise: 0,
+            cashChangePaise: 0,
+            evidenceMode: "staff_confirmed_manual",
+            entries,
+          },
+          session,
+        );
+      }
     }
 
     await createWithSession(

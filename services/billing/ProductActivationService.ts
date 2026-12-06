@@ -4,6 +4,7 @@ import { Organization } from "../../models/Organization.ts";
 import { Doctor } from "../../models/Doctor.ts";
 import { Receptionist } from "../../models/Receptionist.ts";
 import { Subscription } from "../../models/Subscription.ts";
+import { SaaSPlan } from "../../models/SaaSPlan.ts";
 import { encryptField, decryptField, isEncrypted } from "../../utilities/cryptoEnvelope.ts";
 import { calculateCommercialQuote, commercialFingerprint, type CommercialQuote } from "../../utilities/commercialQuote.ts";
 import { CommandError } from "../CommandReceiptService.ts";
@@ -62,10 +63,24 @@ export async function validateProductFootprint(quote: CommercialQuote, session: 
 
 export async function validateFreshProductQuote(quote: CommercialQuote, plan: HydratedDocument<any>, session: ClientSession | null = null) {
   if (!(Date.parse(quote.expiresAt) > Date.now())) throw new CommandError(409, "Product quote expired; preview it again before checkout");
-  const refreshed = calculateCommercialQuote(quote.organizationId, { ...plan.toObject(), id: String(plan._id) }, {
+  const filter = { _id: String(plan._id), status: "active" as const };
+  const current = session?.inTransaction()
+    ? await SaaSPlan.findOneAndUpdate(filter, { $inc: { __v: 1 } }, { session, timestamps: false, returnDocument: "after" })
+    : await SaaSPlan.findOne(filter);
+  if (!current) throw new CommandError(404, "Active product catalogue not found");
+  await requireProductCatalogueAccess(current, quote.organizationId, session);
+  const refreshed = calculateCommercialQuote(quote.organizationId, { ...current.toObject(), id: current.id }, {
     billingCycle: quote.billingCycle, priceRevision: quote.priceRevision, doctorSeats: quote.entitlements.maxDoctors, locations: quote.entitlements.locations,
   }, new Date(quote.periodStart));
   if (refreshed.fingerprint !== quote.fingerprint) throw new CommandError(409, "Product pricing or capacity changed; review a new quote");
   await validateProductFootprint(quote, session);
+}
+
+export async function requireProductCatalogueAccess(plan: { _id: unknown; rootOnlyPharmacy?: boolean }, organizationId: string, session: ClientSession | null = null) {
+  if (!plan.rootOnlyPharmacy) return;
+  const subscriptions = await Subscription.find({ organizationId }).select("planId").limit(2).session(session).lean();
+  if (subscriptions.length !== 1 || String(subscriptions[0].planId) !== String(plan._id)) {
+    throw new CommandError(404, "Active product catalogue not found");
+  }
 }
 

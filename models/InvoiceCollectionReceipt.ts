@@ -13,15 +13,15 @@ const schema = new Schema({
   evidenceMode: { type: String, enum: ["staff_confirmed_manual", "provider_verified"], required: true },
   providerEvidence: { type: new Schema({ intentId: { type: Schema.Types.ObjectId, required: true }, paymentId: { type: String, required: true }, capturedAt: { type: Date, required: true } }, { _id: false }), default: undefined },
   entries: { type: [new Schema({ componentId: { type: String, required: true }, amountPaise: { ...whole, min: 1 },
-    paymentMethod: { type: String, enum: ["cash", "upi", "card", "bank", "neft_rtgs", "cheque"], required: true }, referenceNumber: String,
+    paymentMethod: { type: String, enum: ["cash", "upi", "card", "bank", "neft_rtgs", "cheque", "insurance"], required: true }, referenceNumber: String,
     chequeDate: String, bankName: String,
   }, { _id: false })], required: true },
 }, { timestamps: true });
 schema.index({ organizationId: 1, locationId: 1, operationKey: 1 }, { unique: true });
 schema.index({ organizationId: 1, locationId: 1, invoiceId: 1, _id: 1 });
 schema.pre("validate", function () {
-  const bankOnly = this.entries.length > 0 && this.entries.every(entry => ["bank", "neft_rtgs", "cheque"].includes(entry.paymentMethod));
-  if (!bankOnly && (!this.shiftId || !this.drawerCode)) throw new Error("Cash/counter collection receipts require an active drawer shift");
+  const nonDrawerOnly = this.entries.length > 0 && this.entries.every(entry => ["bank", "neft_rtgs", "cheque", "insurance"].includes(entry.paymentMethod));
+  if (!nonDrawerOnly && (!this.shiftId || !this.drawerCode)) throw new Error("Cash/counter collection receipts require an active drawer shift");
   if ((this.evidenceMode === "provider_verified") !== Boolean(this.providerEvidence) || this.providerEvidence && (this.entries.length !== 1 || this.entries[0].paymentMethod === "cash" || this.entries[0].referenceNumber !== this.providerEvidence.paymentId || !/^pay_[a-zA-Z0-9]+$/.test(this.providerEvidence.paymentId))) throw new Error("Provider receipt evidence does not match the payment");
   const amount = this.entries.reduce((sum, entry) => sum + BigInt(entry.amountPaise), 0n);
   const cash = this.entries.filter(entry => entry.paymentMethod === "cash").reduce((sum, entry) => sum + BigInt(entry.amountPaise), 0n);

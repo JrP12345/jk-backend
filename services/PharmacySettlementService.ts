@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
 import { PharmacyPurchaseReturn } from "../models/PharmacyPurchaseReturn.ts";
+import { PharmacyPurchaseReturnCompliance } from "../models/PharmacyPurchaseReturnCompliance.ts";
 import { PharmacyPurchase } from "../models/PharmacyPurchase.ts";
 import { PharmacyFinancialNote } from "../models/PharmacyFinancialNote.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
@@ -29,6 +30,7 @@ import { indiaFinancialYear } from "../utilities/invoiceNumber.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
 import { locationDateKey, getLocationTimezone } from "../utilities/locationTime.ts";
 import { claimCashierDrawer, drawerLedger } from "./CashierDrawerService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 
 type Scope = Awaited<ReturnType<typeof purchaseScope>>;
 const operationScope = (scope: Scope) => `pharmacy-cash-event:${scope.organizationId}:${scope.locationId}`;
@@ -55,9 +57,22 @@ export async function supplierPurchaseBalance(purchase: any, scope: Scope, sessi
   const returns = existing?.returns || await PharmacyPurchaseReturn.find({ organizationId: scope.organizationId, locationId: scope.locationId, purchaseId: purchase._id }).limit(1001).session(session).lean();
   const financialNotes = existing?.financialNotes || await PharmacyFinancialNote.find({ organizationId: scope.organizationId, locationId: scope.locationId, partyRole: "supplier", sourcePurchaseId: purchase._id }).limit(1001).session(session).lean();
   if (events.length > 1000 || returns.length > 1000 || financialNotes.length > 1000) throw new CommandError(409, "Supplier settlement history exceeds its review bound");
+  const linkedReturnIds = new Set(returns.map((r: any) => String(r._id)));
+  const linkedNoteIds = new Set(financialNotes.map((n: any) => String(n._id)));
+  let unlinkedConfirmedExpected = 0n;
+  for (const event of events) {
+    if (event.kind !== "supplier_credit") continue;
+    for (const row of event.allocations || []) {
+      if (String(row.purchaseId) !== String(purchase._id)) continue;
+      if ((row.financialNoteId && !linkedNoteIds.has(String(row.financialNoteId))) || (row.purchaseReturnId && !linkedReturnIds.has(String(row.purchaseReturnId)))) {
+        unlinkedConfirmedExpected += BigInt(row.amountPaise || 0);
+      }
+    }
+  }
   const expected =
     returns.reduce((sum: bigint, row: any) => sum + BigInt(row.expectedCreditPaise), 0n) +
-    financialNotes.reduce((sum: bigint, row: any) => sum + BigInt(row.totalPaise), 0n);
+    financialNotes.reduce((sum: bigint, row: any) => sum + BigInt(row.totalPaise), 0n) +
+    unlinkedConfirmedExpected;
   return { purchaseId: String(purchase._id), supplierInvoiceNumber: purchase.supplierInvoiceNumber, ...supplierAmounts(purchase.posting.payablePaise, expected, events, String(purchase.supplierId), String(purchase._id), "purchaseId"), settlementRevision: purchase.settlementRevision };
 }
 export async function supplierOpeningBalance(opening: any, scope: Scope, session: mongoose.ClientSession | null, existing?: any[]) {
@@ -89,6 +104,14 @@ export async function readSupplierStatement(req: FastifyRequest, rawId: string, 
     // Keep supplier events strictly isolated from customer receivable/receipt events even on dual supplier+customer parties.
     const events = await PharmacyCashEvent.find({ organizationId: scope.organizationId, locationId: scope.locationId, partyId: supplierId, kind: { $in: [...SUPPLIER_LEDGER_EVENT_KINDS] } }).limit(10001).session(session).lean();
     const returns = await PharmacyPurchaseReturn.find({ organizationId: scope.organizationId, locationId: scope.locationId, supplierId }).limit(10001).session(session).lean();
+    const returnComplianceRows = returns.length
+      ? await PharmacyPurchaseReturnCompliance.find({
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          purchaseReturnId: { $in: returns.map(r => r._id) },
+        }).session(session).lean()
+      : [];
+    const complianceByReturnId = new Map(returnComplianceRows.map((c: any) => [String(c.purchaseReturnId), c]));
     const financialNotes = await PharmacyFinancialNote.find({ organizationId: scope.organizationId, locationId: scope.locationId, partyId: supplierId, partyRole: "supplier" }).sort({ issuedAt: -1, _id: -1 }).limit(1001).session(session).lean();
     const openings = await PharmacyOpeningBalance.find({ organizationId: scope.organizationId, locationId: scope.locationId, partyId: supplierId, kind: "supplier_due" }).limit(1001).session(session);
     if (purchases.length > 1000 || events.length > 10000 || returns.length > 10000 || openings.length > 1000 || financialNotes.length > 1000) throw new CommandError(409, "Supplier statement exceeds its review bound; use a bounded report");
@@ -101,8 +124,20 @@ export async function readSupplierStatement(req: FastifyRequest, rawId: string, 
     const openingRows: any[] = [];
     for (const opening of openings) openingRows.push(await supplierOpeningBalance(opening, scope, session, events.filter(event => event.allocations.some(row => String(row.openingBalanceId) === String(opening._id)))));
     const sum = (key: string) => bounded([...rows, ...openingRows].reduce((sum, row) => sum + BigInt(row[key]), 0n));
-    return { supplierId, supplierName: party.name, locationId: scope.locationId, currency: "INR", purchases: rows, openingBalances: openingRows, returns: returns.map(({ _id, purchaseId, returnKind, circularMode, circularDocumentNumber, expectedCreditPaise, createdAt }) => ({ id: String(_id), ...(purchaseId ? { purchaseId: String(purchaseId) } : {}), returnKind: returnKind || "purchase_linked", circularMode: circularMode || "standard_return", ...(circularDocumentNumber ? { circularDocumentNumber } : {}), expectedCreditPaise, createdAt,
-      confirmedCreditPaise: bounded(events.filter(event => event.kind === "supplier_credit").flatMap(event => event.allocations).filter(row => String(row.purchaseReturnId) === String(_id)).reduce((sum, row) => sum + BigInt(row.amountPaise), 0n)) })),
+    return { supplierId, supplierName: party.name, locationId: scope.locationId, currency: "INR", purchases: rows, openingBalances: openingRows, returns: returns.map(({ _id, purchaseId, returnKind, circularMode, circularDocumentNumber, expectedCreditPaise, createdAt }) => {
+      const comp: any = complianceByReturnId.get(String(_id));
+      return {
+        id: String(_id),
+        ...(purchaseId ? { purchaseId: String(purchaseId) } : {}),
+        returnKind: returnKind || "purchase_linked",
+        circularMode: circularMode || "standard_return",
+        ...(circularDocumentNumber ? { circularDocumentNumber } : {}),
+        expectedCreditPaise,
+        createdAt,
+        confirmedCreditPaise: bounded(events.filter(event => event.kind === "supplier_credit").flatMap(event => event.allocations).filter(row => String(row.purchaseReturnId) === String(_id)).reduce((sum, row) => sum + BigInt(row.amountPaise), 0n)),
+        ...(comp ? { compliance: { documentNumber: comp.documentNumber, eWayBill: comp.eWayBill, dispatch: comp.dispatch } } : {}),
+      };
+    }),
       financialNotes: financialNotes.map(note => {
         const confirmed = bounded(
           events
@@ -214,6 +249,10 @@ export async function recordSettlement(req: FastifyRequest, kind: SettlementKind
     const optionalDrawer = ["customer_receipt", "customer_advance"].includes(kind);
     const drawer = needsDrawer ? await claimCashierDrawer(scope, "INR", session, true) : optionalDrawer ? await claimCashierDrawer(scope, "INR", session, false) : null;
     const eventId = new mongoose.Types.ObjectId(), recordedAt = new Date(), allocations: Array<{ purchaseId?: string; purchaseReturnId?: string; openingBalanceId?: string; invoiceId?: string; amountPaise: number }> = [];
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: recordedAt, session, actorId: scope.actorId, reference: kind });
+    if (input.sourceDate) {
+      await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: new Date(`${input.sourceDate}T12:00:00Z`), session, actorId: scope.actorId, reference: `${kind}:${input.sourceDate}` });
+    }
     let partyId: string | undefined = input.supplierId ?? input.customerId, after: any;
     let sourceInvoiceId: mongoose.Types.ObjectId | undefined;
     let creditNoteId: mongoose.Types.ObjectId | undefined;
@@ -409,15 +448,21 @@ export async function recordSettlement(req: FastifyRequest, kind: SettlementKind
               partyId: input.supplierId,
               partyRole: "supplier",
             }).session(session);
-            if (!note || !note.sourcePurchaseId) throw new CommandError(404, "Purchase-linked supplier financial note source not found");
-            purchaseId = String(note.sourcePurchaseId);
+            if (!note) throw new CommandError(404, "Supplier financial note source not found");
+            purchaseId = note.sourcePurchaseId ? String(note.sourcePurchaseId) : row.purchaseId;
+            if (!purchaseId) {
+              throw new CommandError(400, "Select a target posted supplier bill to apply this unlinked supplier financial note");
+            }
             const prior = await PharmacyCashEvent.find({ organizationId: scope.organizationId, locationId: scope.locationId, kind: "supplier_credit", "allocations.financialNoteId": note._id }).limit(1001).session(session).lean();
             const confirmed = prior.flatMap(event => event.allocations).filter(allocation => String(allocation.financialNoteId) === String(note._id)).reduce((sum, allocation) => sum + BigInt(allocation.amountPaise), 0n);
             if (prior.length > 1000 || confirmed + BigInt(row.amountPaise) > BigInt(note.totalPaise)) throw new CommandError(409, "Supplier credit exceeds the remaining financial note claim");
           } else {
             const returned = await PharmacyPurchaseReturn.findOne({ _id: row.purchaseReturnId, organizationId: scope.organizationId, locationId: scope.locationId, supplierId: input.supplierId }).session(session);
             if (!returned) throw new CommandError(404, "Supplier return source not found");
-            purchaseId = String(returned.purchaseId);
+            purchaseId = returned.purchaseId ? String(returned.purchaseId) : row.purchaseId;
+            if (!purchaseId) {
+              throw new CommandError(400, "Select a target posted supplier bill to apply this unlinked expiry return");
+            }
             const prior = await PharmacyCashEvent.find({ organizationId: scope.organizationId, locationId: scope.locationId, kind: "supplier_credit", "allocations.purchaseReturnId": returned._id }).limit(1001).session(session).lean();
             const confirmed = prior.flatMap(event => event.allocations).filter(allocation => String(allocation.purchaseReturnId) === String(returned._id)).reduce((sum, allocation) => sum + BigInt(allocation.amountPaise), 0n);
             if (prior.length > 1000 || confirmed + BigInt(row.amountPaise) > BigInt(returned.expectedCreditPaise)) throw new CommandError(409, "Supplier credit exceeds the remaining expected return credit");
@@ -443,7 +488,7 @@ export async function recordSettlement(req: FastifyRequest, kind: SettlementKind
       }
       for (const state of purchases.values()) {
         const balance = state.opening ? await supplierOpeningBalance(state.purchase, scope, session) : await supplierPurchaseBalance(state.purchase, scope, session);
-        if (kind === "supplier_payment" && state.allocated > balance.duePaise || kind === "supplier_refund" && state.allocated > balance.supplierRefundReceivablePaise || state.opening && kind === "supplier_credit" && state.allocated > balance.payablePaise - balance.confirmedCreditPaise) throw new CommandError(409, "Supplier allocation exceeds its exact payable, credit basis or refund receivable");
+        if (kind === "supplier_payment" && state.allocated > balance.duePaise || kind === "supplier_refund" && state.allocated > balance.supplierRefundReceivablePaise || kind === "supplier_credit" && state.allocated > balance.payablePaise - balance.confirmedCreditPaise) throw new CommandError(409, "Supplier allocation exceeds its exact payable, credit basis or refund receivable");
         state.purchase.settlementRevision++; await state.purchase.save({ session });
       }
       after = { purchases: [...purchases.values()].map(state => ({ ...(state.opening ? { openingBalanceId: String(state.purchase._id) } : { purchaseId: String(state.purchase._id) }), settlementRevision: state.purchase.settlementRevision })) };
@@ -531,6 +576,7 @@ export async function resolveCustomerPdc(req: FastifyRequest, rawCustomerId: str
     }
 
     const eventId = new mongoose.Types.ObjectId(), recordedAt = new Date();
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: recordedAt, session, actorId: scope.actorId, reference: `pdc_${action}:${pdcId}` });
     const financialYear = indiaFinancialYear(recordedAt).label;
 
     if (action === "bounce") {

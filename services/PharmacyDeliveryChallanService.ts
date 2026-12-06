@@ -48,6 +48,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { prepareRestrictedSupply, recordRestrictedSupply } from "./PharmacyRestrictedSupply.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { prepareWholesaleSale } from "./PharmacyWholesaleQuoteService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 
 const challanOpScope = (organizationId: string, locationId: string) =>
   `pharmacy-delivery-challan:${organizationId}:${locationId}`;
@@ -265,6 +266,7 @@ export async function issueDeliveryChallan(req: FastifyRequest) {
         }
 
         const issuedAt = new Date();
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: "delivery_challan_issue" });
         const timezone = await getLocationTimezone(scope.locationId);
         const todayKey = locationDateKey(issuedAt, timezone);
         const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location.pharmacyCapability, todayKey, { locationId: scope.locationId });
@@ -692,6 +694,7 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
           throw new CommandError(409, "Branch tax profile changed; reload before converting challan");
         }
         const issuedAt = new Date();
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: "delivery_challan_convert" });
         const timezone = await getLocationTimezone(scope.locationId);
         const todayKey = locationDateKey(issuedAt, timezone);
         const sellerAuth = validateSellerWholesaleAuthorisation(issuer.toObject(), location?.pharmacyCapability, todayKey, { locationId: scope.locationId });
@@ -1028,31 +1031,33 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
           retryCount: 0,
         };
 
-        const eWayBillState = {
-          applicable: Boolean(challan.eWayBill?.applicable || compliancePolicy.eWayBillApplicable),
-          ...(compliancePolicy.eWayBillReason || challan.eWayBill?.mandatoryReason
-            ? { mandatoryReason: compliancePolicy.eWayBillReason || challan.eWayBill?.mandatoryReason }
-            : {}),
-          thresholdPaise: compliancePolicy.eWayBillThresholdPaise ?? challan.eWayBill?.thresholdPaise,
-          status:
-            challan.eWayBill?.status && challan.eWayBill.status !== "not_applicable"
-              ? challan.eWayBill.status
-              : compliancePolicy.eWayBillApplicable
-                ? ("pending" as const)
-                : ("not_applicable" as const),
-          providerMode: challan.eWayBill?.providerMode || compliancePolicy.eWayBillMode,
-          ...(challan.eWayBill?.ewbNo ? { ewbNo: challan.eWayBill.ewbNo } : {}),
-          ...(challan.eWayBill?.ewbDate ? { ewbDate: challan.eWayBill.ewbDate } : {}),
-          ...(challan.eWayBill?.validUntil ? { validUntil: challan.eWayBill.validUntil } : {}),
-          ...(challan.eWayBill?.transMode ? { transMode: challan.eWayBill.transMode } : {}),
-          ...(challan.eWayBill?.transporterId ? { transporterId: challan.eWayBill.transporterId } : {}),
-          ...(challan.eWayBill?.transporterName ? { transporterName: challan.eWayBill.transporterName } : {}),
-          ...(challan.eWayBill?.transDocNo ? { transDocNo: challan.eWayBill.transDocNo } : {}),
-          ...(challan.eWayBill?.transDocDate ? { transDocDate: challan.eWayBill.transDocDate } : {}),
-          ...(challan.eWayBill?.vehicleNo ? { vehicleNo: challan.eWayBill.vehicleNo } : {}),
-          ...(challan.eWayBill?.vehicleType ? { vehicleType: challan.eWayBill.vehicleType } : {}),
-          ...(challan.eWayBill?.distanceKm !== undefined ? { distanceKm: challan.eWayBill.distanceKm } : {}),
-        };
+        const challanMovementDispatched = ["dispatched", "in_transit", "delivered"].includes(challan.dispatch?.status || "");
+        const challanHasActiveEwb = Boolean(
+          challan.eWayBill?.ewbNo && ["generated", "part_b_pending"].includes(challan.eWayBill.status),
+        );
+        const movementCoveredByChallanEwb =
+          challanHasActiveEwb && (challanMovementDispatched || challan.status === "dispatched" || Boolean(challan.eWayBill?.ewbNo));
+
+        // Do not copy an already-issued Challan EWB as an independent active EWB onto multiple split/post-movement invoices.
+        const eWayBillState = movementCoveredByChallanEwb
+          ? {
+              applicable: false,
+              status: "not_applicable" as const,
+              providerMode: "none" as const,
+              mandatoryReason: `Goods movement covered under Delivery Challan ${challan.challanNumber} E-Way Bill ${challan.eWayBill?.ewbNo || ""}.`,
+              coveredByChallanNumber: challan.challanNumber,
+              ...(challan.eWayBill?.ewbNo ? { coveredByChallanEwbNo: challan.eWayBill.ewbNo } : {}),
+              ...(compliancePolicy.eWayBillThresholdPaise ?? challan.eWayBill?.thresholdPaise
+                ? { thresholdPaise: compliancePolicy.eWayBillThresholdPaise ?? challan.eWayBill?.thresholdPaise }
+                : {}),
+            }
+          : {
+              applicable: compliancePolicy.eWayBillApplicable,
+              ...(compliancePolicy.eWayBillReason ? { mandatoryReason: compliancePolicy.eWayBillReason } : {}),
+              thresholdPaise: compliancePolicy.eWayBillThresholdPaise,
+              status: compliancePolicy.eWayBillApplicable ? ("pending" as const) : ("not_applicable" as const),
+              providerMode: compliancePolicy.eWayBillApplicable ? compliancePolicy.eWayBillMode : ("none" as const),
+            };
 
         const invoice = new Invoice({
           _id: invoiceId,
@@ -1341,10 +1346,14 @@ export async function convertChallanToInvoice(req: FastifyRequest, rawId: string
 export async function returnDeliveryChallan(req: FastifyRequest, rawId: string) {
   const scope = await purchaseScope(req, (req.body as any)?.locationId || (req.query as any)?.locationId);
   const challanId = identifier(rawId);
-  const body = object(req.body, ["locationId", "expectedChallanRevision", "reason", "lines", "organizationId", "organization_id"]);
+  const body = object(req.body, ["locationId", "expectedChallanRevision", "reason", "lines", "returnEwbNo", "organizationId", "organization_id"]);
   const expectedRevision = whole(body.expectedChallanRevision ?? 0, "challan revision", Number.MAX_SAFE_INTEGER - 1);
   const reason = text(body.reason, "challan return reason", 3, 250);
   const requestedLines = parseChallanLineSubset(body.lines);
+  const returnEwbNo = typeof body.returnEwbNo === "string" && body.returnEwbNo.trim() ? body.returnEwbNo.trim() : undefined;
+  if (returnEwbNo && !/^[0-9]{12}$/.test(returnEwbNo)) {
+    throw new CommandError(400, "Return E-Way Bill number must be a valid 12-digit NIC EWB number");
+  }
   const key = req.headers["idempotency-key"];
   if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{8,100}$/.test(key)) {
     throw new CommandError(428, "A stable Idempotency-Key is required to return a Delivery Challan");
@@ -1354,7 +1363,7 @@ export async function returnDeliveryChallan(req: FastifyRequest, rawId: string) 
   const cmd = await executeRecordedCommand(
     challanReturnScope(scope.organizationId, scope.locationId),
     key,
-    { actorId: scope.actorId, challanId, expectedRevision, reason, ...(requestedLines ? { lines: requestedLines } : {}) },
+    { actorId: scope.actorId, challanId, expectedRevision, reason, ...(requestedLines ? { lines: requestedLines } : {}), ...(returnEwbNo ? { returnEwbNo } : {}) },
     () =>
       withTransaction(async session => {
         requireStockTransaction(session);
@@ -1458,6 +1467,7 @@ export async function returnDeliveryChallan(req: FastifyRequest, rawId: string) 
                 returnedBy: scope.actorId,
                 reason,
                 units: returnedUnits,
+                ...(returnEwbNo ? { returnEwbNo } : {}),
               },
             },
           },
@@ -1485,6 +1495,7 @@ export async function returnDeliveryChallan(req: FastifyRequest, rawId: string) 
           revision: challan.revision + 1,
           returnedUnits,
           remainingQuantity: remainingAfterReturn,
+          ...(returnEwbNo ? { returnEwbNo } : {}),
           returnedAt: returnedAt.toISOString(),
           requestKey: key,
         };

@@ -9,7 +9,7 @@ import { checkLocationAccess, checkOperationalRecordAccess } from "../utilities/
 import { successResponse, errorResponse } from "../utilities/helpers.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
-import { branchSupplySupportFlags, inclusiveTax, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { branchSupplySupportFlags, evaluateHsnGstAdvisory, inclusiveTax, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
 import { offlineOwnerFilter } from "../utilities/pharmacyOfflineOwnership.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { evaluateLicenceDateStatus, normalizeStateCode, resolveSellerDrugLicenceNumbers, resolveSellerWholesaleLicenceNumbers } from "../utilities/pharmacyLicences.ts";
@@ -215,7 +215,8 @@ export async function reviewMedicineTax(req: FastifyRequest, reply: FastifyReply
         targetModel: "Medicine", category: "ADMIN", details: { revision: revision + 1, effectiveFrom: targetEffectiveFrom } });
       return updated;
     });
+    const gstRateAdvisory = evaluateHsnGstAdvisory(hsnCode, gstRate, treatment, targetEffectiveFrom);
     return reply.send(successResponse({ id: saved.id, taxRevision: saved.taxRevision, taxClassification: saved.taxClassification,
-      hsnCode: saved.hsnCode, gstRate: saved.gstRate }, "Reviewed medicine tax classification saved"));
+      hsnCode: saved.hsnCode, gstRate: saved.gstRate, ...(gstRateAdvisory ? { gstRateAdvisory } : {}) }, gstRateAdvisory ? `Reviewed medicine tax classification saved (${gstRateAdvisory})` : "Reviewed medicine tax classification saved"));
   } catch (error) { return respondError(reply, error); }
 }

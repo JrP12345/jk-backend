@@ -12,6 +12,8 @@ import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
+import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
+import { getEffectivePermissions } from "../utilities/permissions.ts";
 
 export async function configureMedicineSpecialtyProfile(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.params as { id: string };
@@ -37,34 +39,64 @@ export async function configureMedicineSpecialtyProfile(req: FastifyRequest, rep
     throw new CommandError(400, "Invalid specialty mode");
   }
   const validated = input.validated === true;
-  if (validated && (typeof input.validatedByRef !== "string" || input.validatedByRef.trim().length < 3)) {
-    throw new CommandError(400, "Professional validation requires a signer/licence reference");
+  if (validated) {
+    if (req.user?.role !== "root") {
+      const perms = await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true);
+      if (!perms.has("MANAGE_ORGANIZATION")) {
+        throw new CommandError(403, "Administrator review permission (MANAGE_ORGANIZATION) is required to validate specialty dispensing");
+      }
+    }
+    if (typeof input.validatedByRef !== "string" || input.validatedByRef.trim().length < 3) {
+      throw new CommandError(400, "Professional validation requires a signer/licence reference");
+    }
+  }
+  const ayushSystem = typeof input.ayushSystem === "string" && input.ayushSystem.trim() ? input.ayushSystem.trim() : undefined;
+  if (mode === "ayush" && ayushSystem && !["ayurveda", "unani", "siddha", "homeopathy"].includes(ayushSystem)) {
+    throw new CommandError(400, "Invalid AYUSH medicinal system (choose Ayurveda, Unani, Siddha or Homeopathy)");
   }
 
-  const updated = await Medicine.findOneAndUpdate(
-    { _id: medicineId, locationId: scope.locationId, deletedAt: null },
-    {
-      $set: {
-        specialtyProfile: {
-          mode,
-          ...(input.beyondUseHours !== undefined ? { beyondUseHours: Number(input.beyondUseHours) } : {}),
-          ...(input.blisterCycleDays !== undefined ? { blisterCycleDays: Number(input.blisterCycleDays) } : {}),
-          ...(input.withdrawalPeriodDays !== undefined ? { withdrawalPeriodDays: Number(input.withdrawalPeriodDays) } : {}),
-          ...(typeof input.species === "string" && input.species.trim() ? { species: input.species.trim() } : {}),
-          ...(typeof input.ayushSystem === "string" && input.ayushSystem.trim() ? { ayushSystem: input.ayushSystem.trim() } : {}),
-          ...(input.isotopeHalfLifeHours !== undefined ? { isotopeHalfLifeHours: Number(input.isotopeHalfLifeHours) } : {}),
-          ...(input.initialActivityMbq !== undefined ? { initialActivityMbq: Number(input.initialActivityMbq) } : {}),
-          professionalValidation: {
-            validated,
-            ...(typeof input.validatedByRef === "string" && input.validatedByRef.trim() ? { validatedByRef: input.validatedByRef.trim() } : {}),
-            ...(validated ? { validatedAt: new Date() } : {}),
+  const updated = await withTransaction(async session => {
+    requireStockTransaction(session);
+    const saved = await Medicine.findOneAndUpdate(
+      { _id: medicineId, locationId: scope.locationId, deletedAt: null },
+      {
+        $set: {
+          specialtyProfile: {
+            mode,
+            ...(input.beyondUseHours !== undefined ? { beyondUseHours: Number(input.beyondUseHours) } : {}),
+            ...(input.blisterCycleDays !== undefined ? { blisterCycleDays: Number(input.blisterCycleDays) } : {}),
+            ...(input.withdrawalPeriodDays !== undefined ? { withdrawalPeriodDays: Number(input.withdrawalPeriodDays) } : {}),
+            ...(typeof input.species === "string" && input.species.trim() ? { species: input.species.trim() } : {}),
+            ...(ayushSystem ? { ayushSystem } : {}),
+            ...(input.isotopeHalfLifeHours !== undefined ? { isotopeHalfLifeHours: Number(input.isotopeHalfLifeHours) } : {}),
+            ...(input.initialActivityMbq !== undefined ? { initialActivityMbq: Number(input.initialActivityMbq) } : {}),
+            professionalValidation: {
+              validated,
+              ...(typeof input.validatedByRef === "string" && input.validatedByRef.trim() ? { validatedByRef: input.validatedByRef.trim() } : {}),
+              ...(validated ? { validatedAt: new Date() } : {}),
+            },
           },
         },
       },
-    },
-    { returnDocument: "after" },
-  );
-  if (!updated) throw new CommandError(404, "Medicine not found at this branch");
+      { session, returnDocument: "after", runValidators: true },
+    );
+    if (!saved) throw new CommandError(404, "Medicine not found at this branch");
+    await pinActivePharmacyLocation(scope.locationId, session);
+    await createWithSession(
+      AuditLog,
+      {
+        organizationId: scope.organizationId,
+        userId: scope.actorId,
+        action: "PHARMACY_MEDICINE_SPECIALTY_UPDATED",
+        category: "ADMIN",
+        targetModel: "Medicine",
+        targetId: saved._id,
+        details: { mode, ...(ayushSystem ? { ayushSystem } : {}), validated },
+      },
+      session,
+    );
+    return saved;
+  });
   return reply.send({ success: true, data: updated.toJSON() });
 }
 

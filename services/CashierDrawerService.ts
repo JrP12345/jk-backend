@@ -2,7 +2,9 @@ import mongoose from "mongoose";
 import type { FastifyRequest } from "fastify";
 import { CashierShift, assertDrawerEvidence } from "../models/CashierShift.ts";
 import { Invoice } from "../models/Invoice.ts";
+import { InvoiceCollectionReceipt } from "../models/InvoiceCollectionReceipt.ts";
 import { PharmacyCashEvent } from "../models/PharmacyCashEvent.ts";
+import { PharmacyPaymentIntent } from "../models/PharmacyPaymentIntent.ts";
 import { Organization } from "../models/Organization.ts";
 import { Location } from "../models/Location.ts";
 import { User } from "../models/User.ts";
@@ -14,7 +16,7 @@ import { CommandError, commandHash, executeRecordedCommand } from "./CommandRece
 import { object, identifier, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { collectionPaise } from "./TillCollectionService.ts";
-import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { getLocationTimezone, locationDateKey, locationDayRange } from "../utilities/locationTime.ts";
 import { pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { offlineDrawerFilter } from "../utilities/pharmacyOfflineOwnership.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
@@ -88,7 +90,25 @@ async function source(req: FastifyRequest, scope: Scope, id: string, session: mo
   if (!drawer || String(drawer.cashierId) !== scope.actorId && !await canManageOthers(req)) throw new CommandError(404, "Drawer not found for this operator");
   return drawer;
 }
-function present(drawer: any, ledger?: Awaited<ReturnType<typeof drawerLedger>>) { assertDrawerEvidence(drawer); return { ...drawer.toObject(), id: String(drawer._id), ...(ledger ? { drawerTotals: ledger.totals } : {}) }; }
+function present(drawer: any, ledger?: Awaited<ReturnType<typeof drawerLedger>>) {
+  assertDrawerEvidence(drawer);
+  const obj = typeof drawer.toObject === "function" ? drawer.toObject() : drawer;
+  const countedCashPaise =
+    obj.countedCashPaise ?? (typeof obj.actualCashCounted === "number" ? Math.round(obj.actualCashCounted * 100) : undefined);
+  const cashVariancePaise =
+    obj.cashVariancePaise ?? (typeof obj.cashVariance === "number" ? Math.round(obj.cashVariance * 100) : undefined);
+  const varianceResolutionStatus =
+    obj.varianceResolutionStatus ||
+    (obj.status === "closed" ? (cashVariancePaise === 0 ? "balanced" : "pending_supervisor") : undefined);
+  return {
+    ...obj,
+    id: String(drawer._id),
+    ...(countedCashPaise !== undefined ? { countedCashPaise } : {}),
+    ...(cashVariancePaise !== undefined ? { cashVariancePaise } : {}),
+    ...(varianceResolutionStatus ? { varianceResolutionStatus } : {}),
+    ...(ledger ? { drawerTotals: ledger.totals } : {}),
+  };
+}
 export async function readDrawers(req: FastifyRequest, locationId: unknown, id?: string, history = false, channel: DrawerChannel = "pharmacy") {
   await authority(req, "viewTill", channel); const scope = await purchaseScope(req, locationId);
   return withTransaction(async session => {
@@ -158,7 +178,13 @@ export async function writeDrawerCommand(req: FastifyRequest, kind: "open" | "cl
         drawer.closedBy = scope.actorId; drawer.closedByName = actor.name; drawer.drawerTotals = ledger.totals;
         drawer.receiptEvidence = ledger.receiptEvidence; drawer.eventEvidence = ledger.eventEvidence;
         drawer.evidenceHash = commandHash({ totals: ledger.totals, receipts: ledger.receiptEvidence, events: ledger.eventEvidence });
-        drawer.actualCashCounted = input.countedCashPaise! / 100; drawer.cashVariance = variance / 100; drawer.varianceReason = input.varianceReason; drawer.handoverNotes = input.handoverNotes;
+        drawer.actualCashCounted = input.countedCashPaise! / 100;
+        drawer.cashVariance = variance / 100;
+        drawer.countedCashPaise = input.countedCashPaise!;
+        drawer.cashVariancePaise = variance;
+        drawer.varianceResolutionStatus = variance === 0 ? "balanced" : "pending_supervisor";
+        drawer.varianceReason = input.varianceReason;
+        drawer.handoverNotes = input.handoverNotes;
         await drawer.save({ session }); resultId = String(drawer._id);
       }
     }
@@ -170,4 +196,265 @@ export async function writeDrawerCommand(req: FastifyRequest, kind: "open" | "cl
     return resultId;
   }), { writeConcern: { w: "majority" } });
   return { ...await recoverDrawerCommand(req, scope.locationId, key, channel), replayed: result.replayed };
+}
+
+export async function resolveDrawerVariance(req: FastifyRequest, rawId: string) {
+  await authority(req, "closeTill", "pharmacy");
+  const isSupervisor =
+    (await pharmacyRequestAllows(req, "approveReturn")) || (await pharmacyRequestAllows(req, "viewReports"));
+  if (!isSupervisor) {
+    throw new CommandError(403, "Supervisor approval (approveReturn or viewReports permission) is required to resolve cash variances");
+  }
+  const body = object(req.body, ["locationId", "resolutionType", "referenceNumber", "notes", "organizationId", "organization_id"]);
+  const resolutionType = String(body.resolutionType || "");
+  if (!["shortage_recovered", "excess_deposited", "approved_write_off", "count_reconciled"].includes(resolutionType)) {
+    throw new CommandError(400, "Select a valid cash variance resolution action");
+  }
+  const referenceNumber = text(body.referenceNumber, "resolution reference", 3, 120);
+  const notes = text(body.notes, "resolution notes", 4, 400);
+  const drawerId = identifier(rawId);
+  const scope = await purchaseScope(req, body.locationId);
+
+  return withTransaction(
+    async session => {
+      const drawer: any = await CashierShift.findOne({
+        _id: drawerId,
+        organizationId: scope.organizationId,
+        locationId: scope.locationId,
+        kind: "drawer",
+      }).session(session);
+      if (!drawer) throw new CommandError(404, "Closed cash drawer not found");
+      if (drawer.status !== "closed") throw new CommandError(409, "Close the cash drawer before resolving cash variance");
+      const variancePaise = drawer.cashVariancePaise ?? Math.round((drawer.cashVariance || 0) * 100);
+      if (variancePaise === 0 || drawer.varianceResolutionStatus === "balanced") {
+        throw new CommandError(409, "This cash drawer closed with zero variance");
+      }
+      if (drawer.varianceResolutionStatus === "resolved") {
+        throw new CommandError(409, "Drawer cash variance has already been resolved");
+      }
+
+      const actorDoc = await User.findById(scope.actorId).select("name").session(session).lean();
+      const resolvedByName = String((actorDoc as any)?.name || "Supervisor");
+      const resolvedAt = new Date();
+      let cashEventId: mongoose.Types.ObjectId | undefined;
+
+      if ((resolutionType === "shortage_recovered" && variancePaise < 0) || (resolutionType === "excess_deposited" && variancePaise > 0)) {
+        cashEventId = new mongoose.Types.ObjectId();
+        const isIn = resolutionType === "shortage_recovered";
+        await createWithSession(
+          PharmacyCashEvent,
+          {
+            _id: cashEventId,
+            domain: "pharmacy",
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            actorId: scope.actorId,
+            shiftId: drawer._id,
+            drawerCode: drawer.drawerCode,
+            drawerOwnerId: drawer.cashierId,
+            kind: isIn ? "cash_in" : "cash_out",
+            direction: isIn ? "in" : "out",
+            amountPaise: Math.abs(variancePaise),
+            currency: drawer.currency || "INR",
+            paymentMethod: "cash",
+            referenceNumber,
+            normalizedReference: referenceNumber.normalize("NFKC").toUpperCase(),
+            financialYear: indiaFinancialYear(resolvedAt).label,
+            reviewReference: `Till variance resolution (${drawer.drawerCode}): ${notes}`,
+            evidenceMode: "staff_confirmed_manual",
+            operationKey: `variance-res:${String(drawer._id)}:${resolutionType}`,
+            recordedAt: resolvedAt,
+            allocations: [],
+          },
+          session,
+        );
+      }
+
+      drawer.varianceResolutionStatus = "resolved";
+      drawer.varianceResolution = {
+        resolvedAt,
+        resolvedBy: scope.actorId,
+        resolvedByName,
+        resolutionType,
+        referenceNumber,
+        notes,
+        ...(cashEventId ? { cashEventId } : {}),
+      };
+      await drawer.save({ session });
+
+      await createWithSession(
+        AuditLog,
+        {
+          organizationId: scope.organizationId,
+          userId: scope.actorId,
+          action: "CASHIER_DRAWER_VARIANCE_RESOLVED",
+          category: "BILLING",
+          targetModel: "CashierShift",
+          targetId: drawer._id,
+          details: {
+            drawerCode: drawer.drawerCode,
+            variancePaise,
+            resolutionType,
+            referenceNumber,
+            notes,
+            cashEventId: cashEventId ? String(cashEventId) : undefined,
+          },
+        },
+        session,
+      );
+
+      return present(drawer);
+    },
+    { writeConcern: { w: "majority" } },
+  );
+}
+
+export async function getTillPaymentReconciliation(req: FastifyRequest) {
+  await authority(req, "viewTill", "pharmacy");
+  const query = object(req.query, ["locationId", "startDate", "endDate", "organizationId", "organization_id"]);
+  const scope = await purchaseScope(req, query.locationId);
+  const timezone = await getLocationTimezone(scope.locationId);
+  const today = locationDateKey(new Date(), timezone);
+  const startDate = typeof query.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(query.startDate) ? query.startDate : today;
+  const endDate = typeof query.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(query.endDate) ? query.endDate : today;
+  if (startDate > endDate) throw new CommandError(400, "Choose startDate on or before endDate");
+
+  const start = locationDayRange(startDate, timezone).start;
+  const end = locationDayRange(endDate, timezone).end;
+  const owner = { organizationId: scope.organizationId, locationId: scope.locationId };
+  const methods = ["cash", "upi", "card", "bank", "neft_rtgs", "cheque"] as const;
+
+  return withTransaction(
+    async session => {
+      const receipts = await InvoiceCollectionReceipt.find({ ...owner, paidAt: { $gte: start, $lte: end } })
+        .select("invoiceNumber collectedPaise paidAt evidenceMode entries drawerCode")
+        .sort({ paidAt: -1 })
+        .limit(3000)
+        .session(session)
+        .lean();
+      const events = await PharmacyCashEvent.find({ ...owner, domain: "pharmacy", recordedAt: { $gte: start, $lte: end } })
+        .select("kind direction paymentMethod amountPaise referenceNumber recordedAt drawerCode instrumentStatus")
+        .sort({ recordedAt: -1 })
+        .limit(3000)
+        .session(session)
+        .lean();
+      const gatewayIntents = await PharmacyPaymentIntent.find({ ...owner, updatedAt: { $gte: start, $lte: end } })
+        .select("invoiceId amountPaise method state orderId paymentId reviewReason updatedAt")
+        .sort({ updatedAt: -1 })
+        .limit(500)
+        .session(session)
+        .lean();
+      const drawers = await CashierShift.find({
+        ...owner,
+        kind: "drawer",
+        startedAt: { $lte: end },
+        $or: [{ endedAt: { $gte: start } }, { status: "active" }],
+      })
+        .sort({ startedAt: -1 })
+        .limit(200)
+        .session(session)
+        .lean();
+
+      const byMethod: Record<
+        string,
+        {
+          method: string;
+          counterInPaise: number;
+          settlementInPaise: number;
+          outflowPaise: number;
+          netPaise: number;
+          providerVerifiedPaise: number;
+          manualPaise: number;
+        }
+      > = {};
+      for (const m of methods) {
+        byMethod[m] = {
+          method: m,
+          counterInPaise: 0,
+          settlementInPaise: 0,
+          outflowPaise: 0,
+          netPaise: 0,
+          providerVerifiedPaise: 0,
+          manualPaise: 0,
+        };
+      }
+
+      for (const r of receipts as any[]) {
+        for (const e of r.entries || []) {
+          const slot = byMethod[e.paymentMethod] || (byMethod[e.paymentMethod] = { method: e.paymentMethod, counterInPaise: 0, settlementInPaise: 0, outflowPaise: 0, netPaise: 0, providerVerifiedPaise: 0, manualPaise: 0 });
+          slot.counterInPaise += e.amountPaise || 0;
+          if (r.evidenceMode === "provider_verified") slot.providerVerifiedPaise += e.amountPaise || 0;
+          else slot.manualPaise += e.amountPaise || 0;
+        }
+      }
+
+      let pendingPdcPaise = 0;
+      let bouncedPdcPaise = 0;
+      for (const ev of events as any[]) {
+        if (ev.kind === "customer_pdc") {
+          pendingPdcPaise += ev.amountPaise || 0;
+          continue;
+        }
+        if (ev.kind === "customer_cheque_bounce") {
+          bouncedPdcPaise += ev.amountPaise || 0;
+          continue;
+        }
+        if (ev.direction === "none") continue;
+        const m = ev.paymentMethod || "bank";
+        const slot = byMethod[m] || (byMethod[m] = { method: m, counterInPaise: 0, settlementInPaise: 0, outflowPaise: 0, netPaise: 0, providerVerifiedPaise: 0, manualPaise: 0 });
+        if (ev.direction === "in") slot.settlementInPaise += ev.amountPaise || 0;
+        else if (ev.direction === "out") slot.outflowPaise += ev.amountPaise || 0;
+      }
+
+      for (const slot of Object.values(byMethod)) {
+        slot.netPaise = slot.counterInPaise + slot.settlementInPaise - slot.outflowPaise;
+      }
+
+      const gatewaySummary = {
+        totalCount: gatewayIntents.length,
+        postedCount: 0,
+        exceptionCount: 0,
+        postedPaise: 0,
+        exceptionPaise: 0,
+        exceptions: [] as Array<{ id: string; state: string; method?: string; amountPaise: number; orderId?: string; paymentId?: string; reviewReason?: string; updatedAt: string }>,
+      };
+      for (const g of gatewayIntents as any[]) {
+        if (g.state === "posted") {
+          gatewaySummary.postedCount++;
+          gatewaySummary.postedPaise += g.amountPaise || 0;
+        } else if (["unknown", "captured", "review"].includes(g.state)) {
+          gatewaySummary.exceptionCount++;
+          gatewaySummary.exceptionPaise += g.amountPaise || 0;
+          gatewaySummary.exceptions.push({
+            id: String(g._id),
+            state: g.state,
+            method: g.method,
+            amountPaise: g.amountPaise || 0,
+            orderId: g.orderId,
+            paymentId: g.paymentId,
+            reviewReason: g.reviewReason,
+            updatedAt: new Date(g.updatedAt).toISOString(),
+          });
+        }
+      }
+
+      const drawerRows = (drawers as any[]).map(d => present(d));
+      const unresolvedVarianceCount = drawerRows.filter(d => d.varianceResolutionStatus === "pending_supervisor").length;
+      const totalCashVariancePaise = drawerRows.reduce((s, d) => s + (d.cashVariancePaise || 0), 0);
+
+      return {
+        locationId: scope.locationId,
+        startDate,
+        endDate,
+        timezone,
+        tenderSummary: Object.values(byMethod),
+        pdcSummary: { pendingPdcPaise, bouncedPdcPaise },
+        gatewaySummary,
+        drawers: drawerRows,
+        unresolvedVarianceCount,
+        totalCashVariancePaise,
+      };
+    },
+    { readConcern: { level: "snapshot" } },
+  );
 }

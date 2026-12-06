@@ -37,7 +37,7 @@ export function externalPrescriptionDocument(row: any) {
 }
 
 export function reviewedExternalMedicine(medicine: any) {
-  return Boolean(medicine && ["general", "schedule_h", "schedule_h1"].includes(medicine.scheduleType) && medicine.unitDefinition && medicine.dispensingRevision >= 1 &&
+  return Boolean(medicine && ["general", "otc", "schedule_g", "schedule_h", "schedule_h1"].includes(medicine.scheduleType) && medicine.unitDefinition && medicine.dispensingRevision >= 1 &&
     medicine.dispensingReview?.scheduleType === medicine.scheduleType && medicine.dispensingReview.confirmedBy && medicine.dispensingReview.confirmedAt && genuineDetail(medicine.dispensingReview.reviewReference));
 }
 

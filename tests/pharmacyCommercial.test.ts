@@ -56,6 +56,49 @@ async function snapshotSubscription(f: Fixture, source: "trial" | "manual" | "pa
 }
 
 beforeAll(async () => { await app.ready(); });
+
+describe("Root subscription extension", () => {
+  it("extends an expired trial once against its reviewed end date", async () => {
+    const f = await fixture();
+    const { subscription } = await snapshotSubscription(f, "trial");
+    const trialEndsAt = new Date(Date.now() - 86_400_000);
+    await Subscription.updateOne({ _id: subscription.id }, { status: "expired", trialEndsAt, currentPeriodEnd: trialEndsAt });
+    const extend = (extraDays = 15) => app.inject({ method: "POST", url: `/api/admin/billing/subscriptions/${subscription.id}/extend-trial`,
+      headers: f.root.headers, payload: { extraDays, expectedStatus: "expired", expectedEnd: trialEndsAt.toISOString() } });
+    expect((await extend(0)).statusCode).toBe(400);
+    const response = await extend();
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.status).toBe("trialing");
+    expect((await extend()).statusCode).toBe(409);
+    expect((await Subscription.findById(subscription.id))?.trialEndsAt.toISOString()).toBe(response.json().data.trialEndsAt);
+  });
+
+  it("requires a reviewed grant for a failed or expired paid subscription", async () => {
+    const f = await fixture();
+    const { subscription } = await snapshotSubscription(f, "paid");
+    for (const status of ["payment_failed", "expired", "cancelled"]) {
+      await Subscription.updateOne({ _id: subscription.id }, { status });
+      const response = await app.inject({ method: "POST", url: `/api/admin/billing/subscriptions/${subscription.id}/extend-trial`,
+        headers: f.root.headers, payload: { extraDays: 15, expectedStatus: status, expectedEnd: subscription.trialEndsAt.toISOString() } });
+      expect(response.statusCode).toBe(409);
+      expect((await Subscription.findById(subscription.id))?.status).toBe(status);
+    }
+  });
+
+  it("extends active access once for concurrent requests without changing trial or payment evidence", async () => {
+    const f = await fixture();
+    const { subscription, quote } = await snapshotSubscription(f, "manual");
+    const extend = () => app.inject({ method: "POST", url: `/api/admin/billing/subscriptions/${subscription.id}/extend-trial`,
+      headers: f.root.headers, payload: { extraDays: 7, expectedStatus: "active", expectedEnd: subscription.currentPeriodEnd.toISOString() } });
+    const responses = await Promise.all([extend(), extend()]);
+    expect(responses.map(response => response.statusCode).sort()).toEqual([200, 409]);
+    const updated = await Subscription.findById(subscription.id).lean();
+    expect(updated).toMatchObject({ status: "active", entitlementSource: "manual", trialEndsAt: subscription.trialEndsAt,
+      currentPeriodEnd: new Date(subscription.currentPeriodEnd.getTime() + 7 * 86_400_000), commercialQuote: { fingerprint: quote.fingerprint } });
+    expect(await SubscriptionPayment.countDocuments({ subscriptionId: subscription.id })).toBe(0);
+  });
+});
+
 describe("Configured location-product arithmetic", () => {
   it.each([[false, true, 0, 49900], [true, false, 1, 79900], [true, true, 1, 109800], [true, true, 2, 139700]] as const)("quotes clinic=%s pharmacy=%s doctors=%s at %s paise", (clinic, pharmacy, doctors, total) => {
     const quote = calculate(clinic, pharmacy, doctors); expect(quote.totalPaise).toBe(total);
@@ -83,6 +126,18 @@ describe("Configured location-product arithmetic", () => {
     const plan = planInput(); plan.commercialPricing.monthly.additionalPharmacyPaise = 69900;
     const quote = calculateCommercialQuote(orgId, plan, { priceRevision: 1, doctorSeats: 0, billingCycle: "monthly", locations: [selected(false, true), selected(false, true, second)] }, now);
     expect(quote.totalPaise).toBe(119800);
+  });
+
+  it("rejects clinic, mixed and doctor selections for standalone-only plans", () => {
+    const plan = { ...planInput(), standalonePharmacyOnly: true };
+    const selection = { billingCycle: "monthly" as const, priceRevision: 1, doctorSeats: 0,
+      locations: [{ locationId: "000000000000000000000011", clinic: false, pharmacy: true, capabilityRevision: 0 }] };
+    const orgId = "000000000000000000000012";
+    expect(calculateCommercialQuote(orgId, plan, selection).commercialFamily).toBe("pharmacy");
+    expect(() => calculateCommercialQuote(orgId, plan, { ...selection, doctorSeats: 1 })).toThrow("standalone pharmacy");
+    for (const pharmacy of [false, true]) {
+      expect(() => calculateCommercialQuote(orgId, plan, { ...selection, locations: [{ ...selection.locations[0], clinic: true, pharmacy }] })).toThrow("standalone pharmacy");
+    }
   });
   it("uses explicit annual rates and clamps effective periods at month/year ends", () => {
     const plan = planInput(); plan.commercialPricing.annual = { ...plan.commercialPricing.monthly, pharmacyPaise: 500000 };
@@ -192,19 +247,48 @@ describe("Commercial API and compatibility boundaries", () => {
       expect(response.statusCode, response.body).toBe(409); expect(order).not.toHaveBeenCalled();
     } finally { order.mockRestore(); }
   });
-  it("validates catalogue configuration and rejects stale revisions or legacy-plan conversion", async () => {
+  it("creates an assisted-only plan with blank optional branch rates and preserves explicit zero", async () => {
+    const f = await fixture();
+    const slug = `pharmacy-assist-${crypto.randomUUID()}`;
+    const commercialPricing = pricing();
+    const payload = {
+      name: "Assisted pharmacy", slug, description: "One retail branch", commercialFamily: "location_products",
+      legacyTier: "starter", currency: "INR", trialDays: 15, rootOnlyPharmacy: true,
+      limits: { maxLocations: 1, maxDoctors: 0, maxStaff: 5 },
+      commercialPricing: { ...commercialPricing, monthly: { ...commercialPricing.monthly, additionalPharmacyPaise: null },
+        annual: { ...commercialPricing.monthly, additionalPharmacyPaise: 0 } },
+    };
+    const save = (body: object) => app.inject({ method: "POST", url: "/api/admin/billing/plans", headers: f.root.headers, payload: body });
+    const response = await save(payload);
+    expect(response.statusCode, response.body).toBe(200);
+    const created = response.json().data;
+    expect(created.commercialPricing.monthly).not.toHaveProperty("additionalPharmacyPaise");
+    expect(created.commercialPricing.annual.additionalPharmacyPaise).toBe(0);
+    expect((await save(payload)).statusCode).toBe(409);
+    const edit = { ...payload, id: created.id, editVersion: created.editVersion, name: "Renamed pharmacy" };
+    const saved = await save(edit);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.json().data.commercialPricing.revision).toBe(1);
+    expect((await save({ ...edit, name: "Stale draft" })).statusCode).toBe(409);
+    const publicPlans = await app.inject({ method: "GET", url: "/api/billing/plans?kind=location_products" });
+    expect(publicPlans.json().data).not.toEqual(expect.arrayContaining([expect.objectContaining({ slug })]));
+  });
+
+  it("validates catalogue configuration and versions edits without converting pricing models", async () => {
     const f = await fixture();
     const save = (payload: object) => app.inject({ method: "POST", url: "/api/admin/billing/plans", headers: f.root.headers, payload });
-    expect((await save({ name: f.plan.name, slug: f.plan.slug, commercialFamily: null })).statusCode).toBe(409);
-    expect((await save({ name: f.plan.name, slug: f.plan.slug, commercialPricing: { ...pricing(), monthly: { ...pricing().monthly, pharmacyPaise: 1 } } })).statusCode).toBe(409);
-    const response = await save({ name: f.plan.name, slug: f.plan.slug, commercialPricing: { ...pricing(), revision: 2 } });
+    const edit = { id: f.plan.id, editVersion: 0, name: f.plan.name, slug: f.plan.slug, description: f.plan.description };
+    expect((await save({ ...edit, commercialFamily: null })).statusCode).toBe(409);
+    const response = await save({ ...edit, commercialPricing: { ...pricing(), monthly: { ...pricing().monthly, pharmacyPaise: 1 } } });
     expect(response.statusCode, response.body).toBe(200);
-    expect((await save({ name: f.plan.name, slug: f.plan.slug, limits: { maxDoctors: 0 } })).statusCode).toBe(409);
-    const capacity = await save({ name: f.plan.name, slug: f.plan.slug, limits: { maxDoctors: 0 }, commercialPricing: { ...pricing(), revision: 3 } });
+    expect(response.json().data.commercialPricing.revision).toBe(2);
+    expect((await save({ ...edit, limits: { maxDoctors: 0 } })).statusCode).toBe(409);
+    const capacity = await save({ ...edit, editVersion: 1, limits: { maxDoctors: 0 } });
     expect(capacity.statusCode, capacity.body).toBe(200); expect(capacity.json().data.limits).toMatchObject({ maxDoctors: 0, maxLocations: 5, maxStaff: 5 });
-    expect((await save({ name: f.plan.name, slug: f.plan.slug, commercialPricing: pricing() })).statusCode).toBe(409);
+    expect(capacity.json().data.commercialPricing.revision).toBe(3);
+    expect((await save({ ...edit, editVersion: 2, slug: "another-plan" })).statusCode).toBe(409);
     const legacy = await SaaSPlan.create({ name: "Legacy", slug: crypto.randomUUID(), description: "Old tier", monthlyPrice: 0, annualPrice: 0 });
-    expect((await save({ name: legacy.name, slug: legacy.slug, commercialFamily: "location_products", legacyTier: "starter", commercialPricing: pricing() })).statusCode).toBe(409);
+    expect((await save({ ...edit, id: legacy.id, name: legacy.name, slug: legacy.slug, commercialFamily: "location_products", legacyTier: "starter", commercialPricing: pricing() })).statusCode).toBe(409);
   });
 });
 

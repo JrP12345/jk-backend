@@ -211,7 +211,8 @@ describe("Phase 6 Hospital IPD & Insurance Split-Billing", () => {
     expect(replenishRes.statusCode).toBe(200);
     expect(replenishRes.json().data.status).toBe("sealed");
     expect(replenishRes.json().data.items[0].currentQty).toBe(5);
-    expect((await Medicine.findById(ctx.medicineId).lean())?.stockQuantity).toBe(13);
+    // Initial crash cart fill transferred 3 (16 -> 13) and replenishment topped up 3 (13 -> 10)
+    expect((await Medicine.findById(ctx.medicineId).lean())?.stockQuantity).toBe(10);
 
     const disRes = await app.inject({
       method: "POST",
@@ -270,13 +271,17 @@ describe("Phase 6 Hospital IPD & Insurance Split-Billing", () => {
       organizationId: new mongoose.Types.ObjectId(ctx.organizationId),
       locationId: new mongoose.Types.ObjectId(ctx.locationId),
       patientId: new mongoose.Types.ObjectId(ctx.patientId),
-      kind: "pharmacy",
+      doctorId: new mongoose.Types.ObjectId(ctx.userId),
+      kind: "clinical",
       invoiceNumber: `PHM-${uid()}`,
       subtotal: 1000,
       taxAmount: 0,
       totalAmount: 1000,
-      status: "issued",
-      items: [{ description: "Ceftriaxone 1g", quantity: 10, unitPrice: 100, total: 1000 }],
+      amountPaid: 0,
+      balanceDue: 1000,
+      paymentRevision: 0,
+      status: "unpaid",
+      items: [{ description: "Ceftriaxone 1g", quantity: 10, amount: 100, totalItemAmount: 1000 }],
       createdAt: new Date(),
       updatedAt: new Date(),
     });

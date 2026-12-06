@@ -19,6 +19,7 @@ import { loadPharmacyIssuer, pricePharmacySupply, pharmacyDocumentSnapshot } fro
 import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
 import { normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
+import { counterSetupBlockers } from "../utilities/pharmacyCounterProduct.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { adjustMedicineStock, type StockAdjustmentInput } from "../services/PharmacyStockMovementService.ts";
 import { StockMovement } from "../models/StockMovement.ts";
@@ -31,6 +32,12 @@ import { authorizePrescriptionDispense, fulfillAuthorizedPrescriptions } from ".
 import { prescriptionQuantityState, type PrescriptionQuantityState } from "../services/PrescriptionQuantityService.ts";
 import { requireKnownClinicalCharges } from "../services/PharmacyChargeSource.ts";
 import { catalogueFields, normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { MEDICINE_SCHEDULE_TYPES } from "../utilities/pharmacyControlledPolicy.ts";
+import { medicineSearchFilter } from "../utilities/pharmacySearch.ts";
+import { medicineSearchAnchor, normalizeMedicineSearch } from "../utilities/medicineSearchIndex.ts";
+import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
+import { assertDpcoCeilingCompliance } from "../services/PharmacyDpcoService.ts";
+import { PharmacyGlobalProduct } from "../models/PharmacyGlobalProduct.ts";
 
 function sendTenantError(reply: FastifyReply, check: { allowed: false; statusCode: number; message: string }) {
   return reply.code(check.statusCode).send(errorResponse(check.message));
@@ -70,8 +77,35 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
     }
     if (unitDefinition && stockQuantity > 0) throw new CommandError(409, "Configure units on an empty catalogue item, then receive stock in base units");
 
+    const resolvedUnit = unitDefinition ? normalizeUnitDefinition(unitDefinition, 1) : undefined;
+    const requestedSchedule = scheduleType || "general";
+    if (!(MEDICINE_SCHEDULE_TYPES as readonly string[]).includes(requestedSchedule)) {
+      return reply.code(400).send(errorResponse("Invalid schedule classification"));
+    }
+    await assertDpcoCeilingCompliance({
+      organizationId: locationAccess.organizationId,
+      genericName: String(metadata.genericName || genericName),
+      strength: metadata.strength ? String(metadata.strength) : undefined,
+      dosageForm: (metadata.dosageFormText ? String(metadata.dosageFormText) : undefined) || (metadata.category ? String(metadata.category) : undefined),
+      unitSellingPaiseInclTax: Math.round(price * 100),
+      ...(typeof gstRate === "number" ? { gstRatePercent: gstRate } : {}),
+    });
+
     const medicine = await withTransaction(async session => {
       await pinActivePharmacyLocation(locationId, session, true, opening);
+      if (!(metadata.barcodes as string[] | undefined)?.length) {
+        const normName = normalizeMedicineSearch(String(metadata.name || name));
+        const candidates = await Medicine.find({
+          locationId,
+          deletedAt: null,
+          "searchIndex.name.grams": medicineSearchAnchor(normName),
+          "searchIndex.name.value": normName,
+        }).select("name genericName manufacturer marketer strength category unitDefinition").limit(100).session(session).lean();
+        const nextId = catalogueIdentity({ ...metadata, unitDefinition: resolvedUnit });
+        if (candidates.length === 100 || candidates.some(row => catalogueIdentity(row) === nextId)) {
+          throw new CommandError(409, "A barcode-free medicine with this identity and pack already exists at this branch");
+        }
+      }
       return Medicine.create({
       locationId,
       ...metadata,
@@ -81,9 +115,9 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
       ...(costPrice !== undefined ? { costPrice } : {}),
       ...(parsedExpiryDate ? { expiryDate: parsedExpiryDate } : {}),
       ...(batchNumber ? { batchNumber: batchNumber.trim() } : {}),
-      ...(unitDefinition ? { unitDefinition: normalizeUnitDefinition(unitDefinition, 1) } : {}),
+      ...(resolvedUnit ? { unitDefinition: resolvedUnit } : {}),
       ...(hsnCode !== undefined ? { hsnCode } : {}), ...(gstRate !== undefined ? { gstRate } : {}),
-      scheduleType: scheduleType || "general",
+      scheduleType: requestedSchedule,
       });
     });
 
@@ -99,7 +133,7 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
 
 export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const { locationId, search, barcode, medicineIds, stockFilter, barcodeFilter, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; medicineIds?: string; stockFilter?: string; barcodeFilter?: string; page?: string | number; limit?: string | number };
+    const { locationId, search, barcode, medicineIds, stockFilter, barcodeFilter, reviewStatus, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; medicineIds?: string; stockFilter?: string; barcodeFilter?: string; reviewStatus?: string; page?: string | number; limit?: string | number };
 
     const query: any = { deletedAt: null };
     const andClauses: any[] = [];
@@ -118,37 +152,87 @@ export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
     if (barcode) query.barcodes = barcode.trim();
     if (medicineIds) query._id = { $in: medicineIds.split(",") };
     if (search?.trim()) {
-      const safeSearch = escapeRegex(search.trim());
-      andClauses.push({ $or: [
-        { name: { $regex: safeSearch, $options: "i" } },
-        { genericName: { $regex: safeSearch, $options: "i" } },
-        { strength: { $regex: safeSearch, $options: "i" } },
-        { manufacturer: { $regex: safeSearch, $options: "i" } },
-        { batchNumber: { $regex: safeSearch, $options: "i" } },
-        { barcodes: search.trim() },
-      ] });
+      const term = search.trim();
+      const idxFilter = medicineSearchFilter(term);
+      andClauses.push({
+        $or: [
+          ...(idxFilter.$and ? [idxFilter] : []),
+          { barcodes: term },
+          { batchNumber: { $regex: escapeRegex(term), $options: "i" } },
+        ],
+      });
     }
     if (barcodeFilter === "missing") andClauses.push({ $or: [{ barcodes: { $exists: false } }, { barcodes: { $size: 0 } }] });
     if (barcodeFilter === "assigned") andClauses.push({ "barcodes.0": { $exists: true } });
+    if (reviewStatus === "pending_tax") {
+      andClauses.push({ $or: [{ taxRevision: { $lte: 0 } }, { taxRevision: { $exists: false } }, { "taxClassification.confirmedAt": { $exists: false } }] });
+    } else if (reviewStatus === "pending_dispensing") {
+      andClauses.push({ $or: [{ dispensingRevision: { $lte: 0 } }, { dispensingRevision: { $exists: false } }, { "dispensingReview.confirmedAt": { $exists: false } }] });
+    } else if (reviewStatus === "missing_units") {
+      andClauses.push({ $or: [{ "unitDefinition.version": { $exists: false } }, { "unitDefinition.version": { $lt: 1 } }] });
+    } else if (reviewStatus === "pending_any") {
+      andClauses.push({
+        $or: [
+          { taxRevision: { $lte: 0 } },
+          { taxRevision: { $exists: false } },
+          { "taxClassification.confirmedAt": { $exists: false } },
+          { dispensingRevision: { $lte: 0 } },
+          { dispensingRevision: { $exists: false } },
+          { "dispensingReview.confirmedAt": { $exists: false } },
+          { "unitDefinition.version": { $exists: false } },
+        ],
+      });
+    } else if (reviewStatus === "reference_drift") {
+      andClauses.push({ globalProductId: { $type: "objectId" } });
+    }
     if (andClauses.length === 1) Object.assign(query, andClauses[0]);
     else if (andClauses.length > 1) query.$and = andClauses;
     if (stockFilter === "low") query.$expr = { $lte: ["$stockQuantity", { $ifNull: ["$reorderLevel", 20] }] };
     if (stockFilter === "out") query.stockQuantity = 0;
     if (stockFilter === "expired") query.expiryDate = { $lte: new Date() };
 
-    const totalCount = await Medicine.countDocuments(query);
     const { page: currentPage, limit: pageSize, skip } = getPaginationParams({ page, limit });
-    const totalPages = Math.ceil(totalCount / pageSize);
-
     const canManage = await pharmacyRequestAllows(req, "viewCost");
-    const medicines = await Medicine.find(query)
+
+    let medicines = await Medicine.find(query)
       .select(canManage ? "" : "-costPrice")
       .sort({ name: 1, _id: 1 })
-      .skip(skip)
-      .limit(pageSize);
+      .skip(reviewStatus === "reference_drift" ? 0 : skip)
+      .limit(reviewStatus === "reference_drift" ? 200 : pageSize);
+
+    const globalIds = [...new Set(medicines.map(m => m.globalProductId).filter(Boolean).map(String))];
+    const globalRefs = globalIds.length
+      ? await PharmacyGlobalProduct.find({ _id: { $in: globalIds } }).select("revision active maintenance.status").lean()
+      : [];
+    const globalById = new Map(globalRefs.map(g => [String(g._id), g]));
+
+    const enriched = medicines.map(doc => {
+      const json = doc.toJSON() as Record<string, any>;
+      json.counterSetupBlockers = counterSetupBlockers(doc);
+      if (doc.globalProductId) {
+        const ref = globalById.get(String(doc.globalProductId));
+        if (!ref || ref.active === false) {
+          json.referenceStatus = "reference_unavailable";
+        } else if (ref.maintenance?.status === "withdrawn" || ref.maintenance?.status === "discontinued") {
+          json.referenceStatus = `reference_${ref.maintenance.status}`;
+        } else if (typeof doc.globalProductRevision === "number" && ref.revision > doc.globalProductRevision) {
+          json.referenceStatus = "reference_updated";
+          json.latestGlobalRevision = ref.revision;
+        } else {
+          json.referenceStatus = "current";
+        }
+      }
+      return json;
+    });
+
+    const finalRows = reviewStatus === "reference_drift"
+      ? enriched.filter(row => row.referenceStatus && row.referenceStatus !== "current").slice(skip, skip + pageSize)
+      : enriched;
+    const totalCount = reviewStatus === "reference_drift" ? finalRows.length : await Medicine.countDocuments(query);
+    const totalPages = Math.ceil(totalCount / pageSize);
 
     setPaginationHeaders(reply, { totalCount, totalPages, currentPage, pageSize });
-    return reply.code(200).send(successResponse(medicines));
+    return reply.code(200).send(successResponse(finalRows));
   } catch (err) {
     console.error("getMedicines error:", safeError(err));
     return reply.code(500).send(errorResponse("Internal server error"));
@@ -188,7 +272,7 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
     const updated = await withTransaction(async session => {
       // An unrelated metadata save must not persist a hydrated default as a legacy sale classification.
       const storedCategory = await Medicine.findOne({ _id: id, deletedAt: null }).select("scheduleType").lean().session(session);
-      if (storedCategory && !["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"].includes(storedCategory.scheduleType || "")) {
+      if (storedCategory && !(MEDICINE_SCHEDULE_TYPES as readonly string[]).includes(storedCategory.scheduleType || "")) {
         throw new PharmacyInventoryError("Review the missing sale classification through the dispensing-classification endpoint before editing this medicine", 409);
       }
       const current = await Medicine.findOne({ _id: id, deletedAt: null }).session(session);
@@ -213,6 +297,15 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
       current.set(metadata);
       if ((req.body as any).billingSupply !== undefined) current.set("billingSupply", normalizeBillingSupply((req.body as any).billingSupply));
       if (price !== undefined) current.price = price;
+      const effectivePrice = current.price;
+      await assertDpcoCeilingCompliance({
+        organizationId: medicineAccess.organizationId,
+        genericName: String(current.genericName || current.name),
+        strength: current.strength || undefined,
+        dosageForm: (current as any).dosageFormText || current.category,
+        unitSellingPaiseInclTax: Math.round(effectivePrice * 100),
+        gstRatePercent: current.taxClassification?.gstRate ?? current.gstRate,
+      });
       if (costPrice !== undefined) current.costPrice = costPrice;
       if (expiryDate !== undefined) current.expiryDate = new Date(expiryDate);
       if (batchNumber !== undefined) current.batchNumber = batchNumber;

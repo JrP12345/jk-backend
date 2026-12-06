@@ -15,6 +15,7 @@ describe("Clinical Modules API Integration Tests (Pharmacy, Lab)", () => {
   let medicineId: string;
   let testId: string;
   let orderId: string;
+  let orderingDoctorId: string;
 
   it("should setup basic requirements", async () => {
     // 1. Create org + admin
@@ -37,6 +38,14 @@ describe("Clinical Modules API Integration Tests (Pharmacy, Lab)", () => {
       payload: { name: "Pharmacy & Lab Branch", city: "Surat" },
     });
     locationId = JSON.parse(locationRes.body).data.id;
+
+    const doctor = await app.inject({ method: "POST", url: "/api/onboarding/staff", headers: { cookie: adminCookies.join("; ") },
+      payload: { name: "Clinical test doctor", email: "clinical-ordering-doctor@example.test", password: "Password123", role: "doctor" } });
+    expect(doctor.statusCode, doctor.body).toBe(201);
+    orderingDoctorId = doctor.json().data.id;
+    const assignment = await app.inject({ method: "POST", url: "/api/onboarding/doctors/assignments", headers: { cookie: adminCookies.join("; ") },
+      payload: { locationId, doctorId: orderingDoctorId, workingHours: "09:00 - 17:00", fees: 0 } });
+    expect(assignment.statusCode, assignment.body).toBe(201);
 
     // 3. Register patient
     const patRes = await app.inject({
@@ -114,7 +123,6 @@ describe("Clinical Modules API Integration Tests (Pharmacy, Lab)", () => {
     testId = JSON.parse(labTestRes.body).data.id;
 
     // 2. Place lab work order
-    const docUser = await User.findOne({ email: "vinod@test.com" });
     const orderRes = await app.inject({
       method: "POST",
       url: "/api/lab-orders",
@@ -122,7 +130,7 @@ describe("Clinical Modules API Integration Tests (Pharmacy, Lab)", () => {
       payload: {
         locationId: locationId,
         patientId: patientId,
-        doctorId: docUser!._id.toString(),
+        doctorId: orderingDoctorId,
         testId: testId,
       },
     });

@@ -6,7 +6,20 @@ import { normalizeGstr1Uqc } from "./pharmacyGstr1.ts";
 
 /** CGST Rule 138 base consignment value threshold (Rs 50,000 = 5,000,000 paise). */
 export const EWB_DEFAULT_THRESHOLD_PAISE = 5_000_000;
+export const EWB_STATE_1L_THRESHOLD_PAISE = 10_000_000;
+export const EWB_180_DAY_LIMIT_DAYS = 180;
+export const EWB_PARTA_HOLD_DAYS = 15;
+export const EWB_CANCEL_WINDOW_HOURS = 24;
+export const EWB_EXTENSION_WINDOW_HOURS = 8;
+export const EWB_MAX_VALIDITY_DAYS = 360;
 export const EINVOICE_30_DAY_LIMIT_DAYS = 30;
+
+const EWB_1L_INTRASTATE_STATES = new Set(["07", "10", "19", "27", "33"]);
+
+export function defaultIntrastateEwbThresholdPaise(stateCode?: string | null): number {
+  const clean = String(stateCode || "").trim();
+  return EWB_1L_INTRASTATE_STATES.has(clean) ? EWB_STATE_1L_THRESHOLD_PAISE : EWB_DEFAULT_THRESHOLD_PAISE;
+}
 
 export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 export const TRANSPORTER_ID_REGEX = /^([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]|88[0-9]{2}[A-Z0-9]{11})$/;
@@ -21,6 +34,29 @@ export const IRN_CANCEL_REASON_CODES: Record<string, string> = {
   "2": "Data entry mistake",
   "3": "Order cancelled",
   "4": "Others",
+};
+
+export const EWB_CANCEL_REASON_CODES: Record<string, string> = {
+  "1": "Duplicate",
+  "2": "Order Cancelled",
+  "3": "Data Entry Mistake",
+  "4": "Others",
+};
+
+export const EWB_PARTB_REASON_CODES: Record<string, string> = {
+  "1": "Due to Break Down",
+  "2": "Due to Transshipment",
+  "3": "Others",
+  "4": "First Time",
+  "5": "Natural Calamities",
+};
+
+export const EWB_EXTEND_REASON_CODES: Record<string, string> = {
+  "1": "Natural Calamity",
+  "2": "Law and Order Situation",
+  "3": "Transshipment",
+  "4": "Accident",
+  "5": "Others",
 };
 
 export const TRANSPORT_MODES = ["road", "rail", "air", "ship"] as const;
@@ -83,6 +119,110 @@ export function documentAgeCalendarDays(issuedAt: Date | string, now = new Date(
   const b = Date.parse(`${nowKey}T12:00:00Z`);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
   return Math.floor((b - a) / 86400000);
+}
+
+/** Parse NIC E-Way Bill timestamp ("DD/MM/YYYY HH:mm:ss", "DD/MM/YYYY hh:mm:ss AM/PM", or ISO) in IST. */
+export function parseEwbTimestampMs(raw?: string | null): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const nicMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?)?$/i);
+  if (nicMatch) {
+    const [, dd, mm, yyyy, hhRaw, minRaw, secRaw, ampm] = nicMatch;
+    let hh = hhRaw !== undefined ? Number(hhRaw) : 23;
+    const min = minRaw !== undefined ? Number(minRaw) : 59;
+    const sec = secRaw !== undefined ? Number(secRaw) : 59;
+    if (ampm) {
+      const upper = ampm.toUpperCase();
+      if (upper === "PM" && hh < 12) hh += 12;
+      if (upper === "AM" && hh === 12) hh = 0;
+    }
+    const iso = `${yyyy}-${mm}-${dd}T${String(hh).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}+05:30`;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const isoMs = Date.parse(trimmed);
+  return Number.isFinite(isoMs) ? isoMs : null;
+}
+
+export function formatEwbTimestampIst(ms: number): string {
+  const dateKey = locationDateKey(new Date(ms), "Asia/Kolkata");
+  const ist = new Date(ms + 330 * 60_000);
+  const hh = String(ist.getUTCHours()).padStart(2, "0");
+  const min = String(ist.getUTCMinutes()).padStart(2, "0");
+  const ss = String(ist.getUTCSeconds()).padStart(2, "0");
+  return `${dateKey.slice(8, 10)}/${dateKey.slice(5, 7)}/${dateKey.slice(0, 4)} ${hh}:${min}:${ss}`;
+}
+
+export function computeEstimatedEwbValidUntil(params: {
+  generatedAt?: Date | string;
+  distanceKm?: number;
+  vehicleType?: "regular" | "over_dimensional";
+}): string {
+  const baseDate = params.generatedAt ? (params.generatedAt instanceof Date ? params.generatedAt : new Date(params.generatedAt)) : new Date();
+  const safeBase = Number.isFinite(baseDate.getTime()) ? baseDate : new Date();
+  const distanceKm = Math.max(0, Number(params.distanceKm || 0));
+  const stepKm = params.vehicleType === "over_dimensional" ? 20 : 200;
+  const days = Math.max(1, Math.ceil(Math.max(1, distanceKm) / stepKm));
+  const startKey = locationDateKey(safeBase, "Asia/Kolkata");
+  const startMidnightIstMs = Date.parse(`${startKey}T00:00:00+05:30`);
+  const expiryMs = startMidnightIstMs + days * 86400_000 + (23 * 3600 + 59 * 60 + 59) * 1000;
+  return formatEwbTimestampIst(expiryMs);
+}
+
+export function assertEwbExtensionWindow(params: {
+  ewbDate?: string | null;
+  validUntil?: string | null;
+  now?: Date;
+}) {
+  const nowMs = (params.now ?? new Date()).getTime();
+  const validUntilMs = parseEwbTimestampMs(params.validUntil);
+  if (validUntilMs === null) {
+    throw new CommandError(409, "E-Way Bill validity timestamp is missing; reconcile E-Way Bill details before extending validity.");
+  }
+  const windowMs = EWB_EXTENSION_WINDOW_HOURS * 3600_000;
+  if (nowMs < validUntilMs - windowMs) {
+    throw new CommandError(
+      409,
+      `Rule 138(10): E-Way Bill validity can only be extended within ${EWB_EXTENSION_WINDOW_HOURS} hours before expiry (current validUntil: ${params.validUntil}).`
+    );
+  }
+  if (nowMs > validUntilMs + windowMs) {
+    throw new CommandError(
+      409,
+      `Rule 138(10): E-Way Bill extension window closed ${EWB_EXTENSION_WINDOW_HOURS} hours after expiry (${params.validUntil}).`
+    );
+  }
+  const ewbDateMs = parseEwbTimestampMs(params.ewbDate);
+  if (ewbDateMs !== null && nowMs - ewbDateMs >= EWB_MAX_VALIDITY_DAYS * 86400_000) {
+    throw new CommandError(
+      409,
+      `Rule 138: E-Way Bill has reached the maximum ${EWB_MAX_VALIDITY_DAYS}-day cumulative validity period.`
+    );
+  }
+}
+
+export function assertEwbCancelWindow(params: {
+  ewbDate?: string | null;
+  dispatchStatus?: string | null;
+  now?: Date;
+}) {
+  if (params.dispatchStatus && ["dispatched", "in_transit", "delivered"].includes(params.dispatchStatus)) {
+    throw new CommandError(
+      409,
+      "E-Way Bill cannot be cancelled after physical dispatch or during transit under CGST Rule 138(9)."
+    );
+  }
+  const ewbDateMs = parseEwbTimestampMs(params.ewbDate);
+  if (ewbDateMs !== null) {
+    const nowMs = (params.now ?? new Date()).getTime();
+    if (nowMs - ewbDateMs > EWB_CANCEL_WINDOW_HOURS * 3600_000) {
+      throw new CommandError(
+        409,
+        `Rule 138(9): E-Way Bill cancellation is permitted only within ${EWB_CANCEL_WINDOW_HOURS} hours of generation (generated at ${params.ewbDate}).`
+      );
+    }
+  }
 }
 
 const DEFAULT_NIC_IRP_PUBLIC_KEY_SPKI =
@@ -423,13 +563,22 @@ export function ewayConsignmentValuePaise(lines: Array<{ gstRate?: number; taxTr
 
 export function evaluateCompliancePolicy(params: {
   sellerProfile: any;
-  documentKind: "tax_invoice" | "bill_of_supply" | "invoice_cum_bill_of_supply" | "ordinary_bill" | "delivery_challan" | "credit_note" | "debit_note";
+  documentKind:
+    | "tax_invoice"
+    | "bill_of_supply"
+    | "invoice_cum_bill_of_supply"
+    | "ordinary_bill"
+    | "delivery_challan"
+    | "credit_note"
+    | "debit_note"
+    | "purchase_return";
   invoiceType?: string;
   buyerGstRegistration?: string;
   buyerGstin?: string;
   isInterstate: boolean;
   movementReason?: string;
   isCommercialNote?: boolean;
+  physicalMovement?: boolean;
   lines: Array<{ gstRate?: number; taxTreatment?: string; grossAmountPaise?: number; totalAmountPaise?: number }>;
   roundOffPaise?: number;
 }) {
@@ -446,6 +595,7 @@ export function evaluateCompliancePolicy(params: {
     params.documentKind !== "bill_of_supply" &&
     params.documentKind !== "ordinary_bill" &&
     params.documentKind !== "delivery_challan" &&
+    params.documentKind !== "purchase_return" &&
     !params.isCommercialNote;
   const hasTaxableLine =
     params.lines.length === 0 ||
@@ -458,26 +608,40 @@ export function evaluateCompliancePolicy(params: {
     hasTaxableLine &&
     (isRegisteredOrCompositionBuyer || ["SEZ", "EXPORT", "DE"].includes(params.invoiceType || ""));
 
-  const eWayBillEnabled = Boolean(cfg.eWayBillEnabled);
-  const eWayBillMode: "none" | "irp_integrated" | "gsp_api" | "manual_portal" = cfg.eWayBillMode || "none";
+  const configuredEwbEnabled = Boolean(cfg.eWayBillEnabled);
+  const configuredEwbMode: "none" | "irp_integrated" | "gsp_api" | "manual_portal" = cfg.eWayBillMode || "none";
   const thresholdPaise = params.isInterstate
     ? (cfg.eWayInterstateThresholdPaise ?? EWB_DEFAULT_THRESHOLD_PAISE)
-    : (cfg.eWayIntrastateThresholdPaise ?? EWB_DEFAULT_THRESHOLD_PAISE);
+    : (cfg.eWayIntrastateThresholdPaise ?? defaultIntrastateEwbThresholdPaise(params.sellerProfile?.stateCode));
   const enforceEwbBeforeDispatch = cfg.enforceEwbBeforeDispatch ?? true;
 
   const ewbValuePaise = ewayConsignmentValuePaise(params.lines, params.roundOffPaise || 0);
-  const interstateJobWork = params.documentKind === "delivery_challan" && params.movementReason === "job_work" && params.isInterstate;
+  const interstateJobWork =
+    params.documentKind === "delivery_challan" && params.movementReason === "job_work" && params.isInterstate;
+  const isRegisteredSupplier = params.sellerProfile?.registration !== "unregistered";
+  const movementEligible =
+    (params.documentKind !== "credit_note" && params.documentKind !== "debit_note") || Boolean(params.physicalMovement);
 
+  // Statutory Rule 138 applicability is independent of whether portal API automation is enabled.
   const eWayBillApplicable =
-    eWayBillEnabled &&
-    params.documentKind !== "credit_note" &&
-    params.documentKind !== "debit_note" &&
+    isRegisteredSupplier &&
+    movementEligible &&
     (interstateJobWork || ewbValuePaise > thresholdPaise);
+
+  const eWayBillApiEnabled =
+    configuredEwbEnabled && (configuredEwbMode === "irp_integrated" || configuredEwbMode === "gsp_api");
+  const eWayBillMode: "none" | "irp_integrated" | "gsp_api" | "manual_portal" = !eWayBillApplicable
+    ? configuredEwbEnabled
+      ? configuredEwbMode
+      : "none"
+    : !configuredEwbEnabled || configuredEwbMode === "none"
+      ? "manual_portal"
+      : configuredEwbMode;
 
   const eWayBillReason = interstateJobWork
     ? "Rule 138(3): Inter-state movement for job work requires an E-Way Bill regardless of consignment value."
     : eWayBillApplicable
-      ? `Rule 138: Non-exempt consignment value (${paiseToInrNumber(ewbValuePaise)} INR) exceeds configured ${params.isInterstate ? "inter-state" : "intra-state"} threshold (${paiseToInrNumber(thresholdPaise)} INR).`
+      ? `Rule 138: Non-exempt consignment value (${paiseToInrNumber(ewbValuePaise)} INR) exceeds ${params.isInterstate ? "inter-state" : "intra-state"} threshold (${paiseToInrNumber(thresholdPaise)} INR)${!configuredEwbEnabled ? " — manual portal compliance applies while API integration is off" : ""}.`
       : undefined;
 
   return {
@@ -486,8 +650,10 @@ export function evaluateCompliancePolicy(params: {
     enforceIrnBeforeDispatch,
     eInvoiceApplicable,
     eInvoiceReportingWindowDays: turnoverTier === "10cr_and_above" ? EINVOICE_30_DAY_LIMIT_DAYS : null,
-    eWayBillEnabled,
+    eWayBillEnabled: configuredEwbEnabled,
+    eWayBillApiEnabled,
     eWayBillMode,
+    configuredEwbMode,
     eWayBillApplicable,
     eWayBillThresholdPaise: thresholdPaise,
     ewbConsignmentValuePaise: ewbValuePaise,
@@ -766,11 +932,13 @@ export function buildNicEinvoiceJson(params: {
   };
 }
 
-/** Build official NIC GST E-Way Bill JSON Schema for Invoice / Bill of Supply / Delivery Challan. */
+/** Build official NIC GST E-Way Bill JSON Schema for Invoice / Bill of Supply / Delivery Challan / Purchase Return. */
 export function buildNicEwbJson(params: {
   userGstin: string;
+  supplyType?: "O" | "I";
   docType: "INV" | "BIL" | "CHL";
-  subSupplyType: "1" | "4" | "5" | "8" | "10"; // 1=Supply, 4=Job Work, 5=For Own Use, 8=Others, 10=Line Sales / Approval
+  subSupplyType: "1" | "3" | "4" | "5" | "8" | "10" | "12"; // 1=Supply, 3=Purchase/Sales Return, 4=Job Work, 5=For Own Use, 8=Others, 10=Line Sales/Approval, 12=Exhibition
+  subSupplyDesc?: string;
   docNo: string;
   docDate: Date | string;
   timezone?: string;
@@ -782,6 +950,13 @@ export function buildNicEwbJson(params: {
     city?: string;
     pincode: string;
     stateCode: string;
+    dispatchFrom?: {
+      legalName?: string;
+      address: string;
+      city?: string;
+      pincode: string;
+      stateCode: string;
+    };
   };
   buyer: {
     gstin?: string;
@@ -832,23 +1007,34 @@ export function buildNicEwbJson(params: {
   const consignDateSlash = params.dispatch.consignmentDate
     ? `${params.dispatch.consignmentDate.slice(8, 10)}/${params.dispatch.consignmentDate.slice(5, 7)}/${params.dispatch.consignmentDate.slice(0, 4)}`
     : undefined;
+  const disp = params.seller.dispatchFrom;
   const ship = params.buyer.shipTo;
+  const actFromStateCode = Number(disp?.stateCode || params.seller.stateCode);
   const actToStateCode = Number(ship?.stateCode || (params.buyer.pos !== params.buyer.stateCode ? params.buyer.pos : params.buyer.stateCode));
-  const transactionType = params.transactionType ?? (ship || params.buyer.pos !== params.buyer.stateCode ? 2 : 1);
+  const hasSeparateDispatch = Boolean(disp && (disp.pincode !== params.seller.pincode || disp.stateCode !== params.seller.stateCode));
+  const hasSeparateShipTo = Boolean(ship || params.buyer.pos !== params.buyer.stateCode);
+  const computedTransactionType =
+    hasSeparateDispatch && hasSeparateShipTo ? 4 : hasSeparateDispatch ? 3 : hasSeparateShipTo ? 2 : 1;
+  const transactionType = params.transactionType ?? computedTransactionType;
+  const buyerGstinClean = params.buyer.gstin?.trim().toUpperCase() || "URP";
+  const shipGstinClean = ship?.gstin?.trim().toUpperCase() || "URP";
+  const includeShipGstin = Boolean(ship) && shipGstinClean !== buyerGstinClean && shipGstinClean !== "URP";
+
   return {
-    supplyType: "O",
+    supplyType: params.supplyType || "O",
     subSupplyType: params.subSupplyType,
+    ...(params.subSupplyType === "8" ? { subSupplyDesc: (params.subSupplyDesc || "Stock Transfer").slice(0, 20) } : {}),
     docType: params.docType,
     docNo: params.docNo,
     docDate: formatSlashDate(params.docDate, tz),
     fromGstin: params.seller.gstin,
-    fromTrdName: params.seller.legalName.slice(0, 100),
-    fromAddr1: params.seller.address.slice(0, 100),
-    fromPlace: (params.seller.city || params.seller.address).slice(0, 50),
-    fromPincode: Number(params.seller.pincode),
-    actFromStateCode: Number(params.seller.stateCode),
+    fromTrdName: (disp?.legalName || params.seller.legalName).slice(0, 100),
+    fromAddr1: (disp?.address || params.seller.address).slice(0, 100),
+    fromPlace: (disp?.city || disp?.address || params.seller.city || params.seller.address).slice(0, 50),
+    fromPincode: Number(disp?.pincode || params.seller.pincode),
+    actFromStateCode,
     fromStateCode: Number(params.seller.stateCode),
-    toGstin: params.buyer.gstin || "URP",
+    toGstin: buyerGstinClean,
     toTrdName: params.buyer.legalName.slice(0, 100),
     toAddr1: (ship?.address || params.buyer.address).slice(0, 100),
     toPlace: (ship?.city || ship?.address || params.buyer.city || params.buyer.address).slice(0, 50),
@@ -856,7 +1042,7 @@ export function buildNicEwbJson(params: {
     actToStateCode,
     toStateCode: Number(params.buyer.stateCode),
     transactionType,
-    ...(ship ? { shipToGSTIN: ship.gstin || "URP", shipToTradeName: ship.legalName.slice(0, 100) } : {}),
+    ...(ship ? { ...(includeShipGstin ? { shipToGSTIN: shipGstinClean } : {}), shipToTradeName: ship.legalName.slice(0, 100) } : {}),
     totalValue: paiseToInrNumber(params.totals.totalValuePaise),
     cgstValue: paiseToInrNumber(params.totals.cgstPaise),
     sgstValue: paiseToInrNumber(params.totals.sgstPaise),
@@ -882,5 +1068,116 @@ export function buildNicEwbJson(params: {
       igstRate: item.igstRate,
       cessRate: 0,
     })),
+  };
+}
+
+/** Resolve NIC / IRP RSA Public Key separated cleanly between Sandbox and Production environments. */
+export function resolveNicAuthPublicKeyPem(environment: "sandbox" | "production"): {
+  pem: string;
+  source: "env_sandbox" | "env_production" | "env_shared" | "embedded_fallback";
+} {
+  if (environment === "sandbox" && process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM?.trim()) {
+    return { pem: spkiToPem(process.env.NIC_IRP_SANDBOX_PUBLIC_KEY_PEM), source: "env_sandbox" };
+  }
+  if (environment === "production" && process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM?.trim()) {
+    return { pem: spkiToPem(process.env.NIC_IRP_PRODUCTION_PUBLIC_KEY_PEM), source: "env_production" };
+  }
+  if (process.env.NIC_IRP_PUBLIC_KEY_PEM?.trim()) {
+    return { pem: spkiToPem(process.env.NIC_IRP_PUBLIC_KEY_PEM), source: "env_shared" };
+  }
+  return { pem: DEFAULT_NIC_IRP_PUBLIC_KEY_PEM, source: "embedded_fallback" };
+}
+
+export interface ComplianceErrorRemediation {
+  category: "auth" | "token" | "duplicate" | "schema_validation" | "dispatch_conveyance" | "rate_limit" | "timeout_uncertain" | "upstream" | "not_found";
+  remediationHint: string;
+  retryableByOperator: boolean;
+  requiresReconcile: boolean;
+}
+
+/** Map official NIC e-Invoice / E-Way Bill & GSP error codes to actionable operator guidance. */
+export function mapComplianceErrorRemediation(errorCode?: string, message?: string): ComplianceErrorRemediation {
+  const code = String(errorCode || "").trim().toUpperCase();
+  const msg = String(message || "");
+  if (/\b(GSP752|GSP102|1005)\b/.test(code) || /token\s*expired|invalid\s*auth\s*token/i.test(msg)) {
+    return {
+      category: "token",
+      remediationHint: "Session token expired. Ekavyu refreshes tokens automatically; if persistent, click Clear Session Cache and Test Connection.",
+      retryableByOperator: true,
+      requiresReconcile: false,
+    };
+  }
+  if (/\b(1001|1002|1003|1006|1013|GSP101|GSP401)\b/.test(code) || /invalid\s*(username|password|credentials|client|encryption)/i.test(msg)) {
+    return {
+      category: "auth",
+      remediationHint:
+        code === "1013"
+          ? "NIC rejected payload encryption. Verify the environment-specific NIC RSA Public Key (Sandbox vs Production) and re-save credentials."
+          : "Verify API Client ID, Client Secret, portal API Username/Password (Through GSP user), and that GSTIN matches the selected Sandbox/Production mode.",
+      retryableByOperator: false,
+      requiresReconcile: false,
+    };
+  }
+  if (/\b(2150|604|4002)\b/.test(code) || /duplicate\s*(irn|ewb)|already\s*generated/i.test(msg)) {
+    return {
+      category: "duplicate",
+      remediationHint: "Document already exists on the government portal. Run Reconcile to pull the official IRN/EWB without minting a duplicate.",
+      retryableByOperator: false,
+      requiresReconcile: true,
+    };
+  }
+  if (/\b(2283|312|601|602|603|4013)\b/.test(code) || /no\s*(record|irn|ewb|data)\s*found/i.test(msg)) {
+    return {
+      category: "not_found",
+      remediationHint: "No active IRN or E-Way Bill was returned by the portal for this document number/date yet.",
+      retryableByOperator: true,
+      requiresReconcile: false,
+    };
+  }
+  if (code === "2323" || /ship.*gstin.*buyer/i.test(msg)) {
+    return {
+      category: "schema_validation",
+      remediationHint: "NIC Rule 2323: Ship-To GSTIN must be omitted when identical to Buyer GSTIN. Inspect dispatch shipping details.",
+      retryableByOperator: false,
+      requiresReconcile: false,
+    };
+  }
+  if (/\b(3028|2176|2269|2275)\b/.test(code)) {
+    return {
+      category: "schema_validation",
+      remediationHint: "NIC rejected party GSTIN, HSN code, or PIN/State mapping. Verify buyer GSTIN/registration status and 4/6-digit HSN master review.",
+      retryableByOperator: false,
+      requiresReconcile: false,
+    };
+  }
+  if (/\b(702|707|709|721)\b/.test(code) || /pin|distance|vehicle|transporter/i.test(msg)) {
+    return {
+      category: "dispatch_conveyance",
+      remediationHint: "Check 6-digit PIN codes, distance estimate (>0 or PIN-pair), Indian vehicle registration format, or 15-char Transporter GSTIN/TRANSIN.",
+      retryableByOperator: false,
+      requiresReconcile: false,
+    };
+  }
+  if (code === "429" || /rate\s*limit|too\s*many|cooldown|spam/i.test(msg)) {
+    return {
+      category: "rate_limit",
+      remediationHint: "Rate limit or spam protection triggered. Wait 30-60s, fix any invalid payloads before retrying, or verify GSP quota.",
+      retryableByOperator: true,
+      requiresReconcile: false,
+    };
+  }
+  if (/timeout|uncertain|reconcil|502|503|504|abort|network/i.test(msg)) {
+    return {
+      category: "timeout_uncertain",
+      remediationHint: "Portal response timed out or outcome is uncertain. Run Reconcile before submitting again to prevent duplicate IRN/EWB charges.",
+      retryableByOperator: false,
+      requiresReconcile: true,
+    };
+  }
+  return {
+    category: "upstream",
+    remediationHint: "Inspect provider message and correlation ID. If portal connectivity is degraded, use the permitted Manual GST Portal JSON workflow.",
+    retryableByOperator: true,
+    requiresReconcile: false,
   };
 }

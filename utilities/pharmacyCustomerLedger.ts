@@ -274,6 +274,7 @@ export async function loadCustomerLedgerSnapshot(params: {
       invoiceNumber: invoice.invoiceNumber,
       invoiceType: invoice.invoiceType || "B2C",
       documentVersion: invoice.documentVersion,
+      isFinancialDebitNote: invoice.documentVersion === 5,
       issuedAt: invoice.issuedAt ? new Date(invoice.issuedAt).toISOString() : undefined,
       creditDueAt: invoice.creditDueAt ? new Date(invoice.creditDueAt).toISOString() : undefined,
       creditAtIssuePaise: invoice.creditAtIssuePaise,
@@ -447,18 +448,25 @@ export async function loadCustomerLedgerSnapshot(params: {
   let openingDuePaise = 0;
   if (periodRange?.startAt) {
     const priorBilled = invoiceRows.filter(r => beforeStart(r.issuedAt)).reduce((s, r) => s + BigInt(r.totalPaise), 0n);
-    const priorCredited = creditNoteRows.filter(r => beforeStart(r.issuedAt)).reduce((s, r) => s + BigInt(r.payablePaise), 0n);
+    const priorReturnCredited = creditNoteRows.filter(r => beforeStart(r.issuedAt)).reduce((s, r) => s + BigInt(r.payablePaise), 0n);
+    const priorFinCredited = (financialNotesRaw as any[])
+      .filter(n => n.noteKind === "credit_note" && beforeStart(n.issuedAt))
+      .reduce((s: bigint, n: any) => s + BigInt(n.totalPaise || 0), 0n);
     const priorPaid = receiptHistory
       .filter(r => beforeStart(r.recordedAt) && ["invoice_collection", "customer_receipt", "customer_advance_adjustment"].includes(r.kind))
       .reduce((s, r) => s + BigInt(r.amountPaise - (r.unallocatedAmountPaise ?? 0)), 0n);
     const priorRefunds = receiptHistory
       .filter(r => beforeStart(r.recordedAt) && r.kind === "customer_refund")
       .reduce((s, r) => s + BigInt(r.amountPaise), 0n);
-    const netOpen = priorBilled - priorCredited - priorPaid + priorRefunds;
+    const netOpen = priorBilled - priorReturnCredited - priorFinCredited - priorPaid + priorRefunds;
     openingDuePaise = bounded(netOpen > 0n ? netOpen : 0n);
   }
   const periodBilledPaise = bounded(filteredInvoices.reduce((s, r) => s + BigInt(r.totalPaise), 0n));
-  const periodCreditedPaise = bounded(filteredCreditNotes.reduce((s, r) => s + BigInt(r.payablePaise), 0n));
+  const periodReturnCredited = creditNoteRows.filter(r => inRange(r.issuedAt)).reduce((s, r) => s + BigInt(r.payablePaise), 0n);
+  const periodFinCredited = (financialNotesRaw as any[])
+    .filter(n => n.noteKind === "credit_note" && inRange(n.issuedAt))
+    .reduce((s: bigint, n: any) => s + BigInt(n.totalPaise || 0), 0n);
+  const periodCreditedPaise = bounded(periodReturnCredited + periodFinCredited);
   const periodCollectedPaise = bounded(
     filteredPaymentHistory
       .filter(r => ["invoice_collection", "customer_receipt", "customer_advance_adjustment"].includes(r.kind))
@@ -480,6 +488,7 @@ export async function loadCustomerLedgerSnapshot(params: {
     periodBilledPaise,
     periodCollectedPaise,
     periodCreditedPaise,
+    periodRefundedPaise,
     closingDuePaise: bounded(netClosing > 0n ? netClosing : 0n),
   };
 
@@ -529,6 +538,7 @@ export async function loadCustomerLedgerSnapshot(params: {
       igstPaise: note.igstPaise ?? 0,
       totalPaise: note.totalPaise,
       appliedPaise: (note.appliedPaise ?? 0) + allocatedOut,
+      allocatedOutPaise: allocatedOut,
       availableToAllocatePaise,
       reason: note.reason,
       ...(note.referenceNumber ? { referenceNumber: note.referenceNumber } : {}),

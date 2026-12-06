@@ -45,6 +45,7 @@ import { appendInvoiceCollection } from "./InvoicePaymentService.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { counterInvoiceDocument } from "../utilities/pharmacyInvoiceDocument.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 
 const operationScope = (organizationId: string, locationId: string) =>
   `pharmacy-wholesale-sale:${organizationId}:${locationId}`;
@@ -73,9 +74,23 @@ export async function recoverWholesaleSale(req: FastifyRequest, locationId: unkn
   return snapshot.data;
 }
 
-export async function issueWholesaleSale(req: FastifyRequest, timings = new PharmacySaveTimings()) {
-  const input = wholesaleIssueInput(req.body);
-  const key = req.headers["idempotency-key"];
+export interface WholesaleIssueInternalOptions {
+  excludeReservationSourceId?: string;
+  bodyOverride?: unknown;
+  idempotencyKeyOverride?: string;
+  afterCommitInSession?: (
+    session: mongoose.ClientSession,
+    result: { invoiceId: string; invoiceNumber: string },
+  ) => Promise<void>;
+}
+
+export async function issueWholesaleSale(
+  req: FastifyRequest,
+  timings = new PharmacySaveTimings(),
+  internalOptions?: WholesaleIssueInternalOptions,
+) {
+  const input = wholesaleIssueInput(internalOptions?.bodyOverride ?? req.body);
+  const key = internalOptions?.idempotencyKeyOverride ?? req.headers["idempotency-key"];
   if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{8,100}$/.test(key)) {
     throw new CommandError(428, "A stable Idempotency-Key is required for wholesale invoice issuance");
   }
@@ -180,6 +195,14 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
           }
 
           const issuedAt = new Date();
+          await assertAccountingDateOpen({
+            organizationId: scope.organizationId,
+            locationId: scope.locationId,
+            date: issuedAt,
+            session,
+            actorId: scope.actorId,
+            reference: String(party._id),
+          });
           let creditDueAt: Date | undefined;
           const ownerOverride = Boolean(input.creditOverrideReference);
           let creditOverrideSnapshot: {
@@ -257,6 +280,9 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
               canViewCost: false,
               retainStock: true,
               enforceStockRevision: true,
+              ...(internalOptions?.excludeReservationSourceId
+                ? { excludeReservationSourceId: internalOptions.excludeReservationSourceId }
+                : {}),
             }),
           );
 
@@ -878,6 +904,13 @@ export async function issueWholesaleSale(req: FastifyRequest, timings = new Phar
             },
             session,
           );
+
+          if (internalOptions?.afterCommitInSession) {
+            await internalOptions.afterCommitInSession(session, {
+              invoiceId: String(invoiceId),
+              invoiceNumber: numbering.invoiceNumber,
+            });
+          }
 
           await pinActivePharmacyLocation(scope.locationId, session, true, false, "wholesale");
 

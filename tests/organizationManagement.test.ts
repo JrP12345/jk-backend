@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { crc32 } from "node:zlib";
 import { app } from "../index.ts";
 import { Organization } from "../models/Organization.ts";
+import { AuditLog } from "../models/AuditLog.ts";
 import { OrganizationBrandingAsset } from "../models/OrganizationBrandingAsset.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { User } from "../models/User.ts";
@@ -51,6 +52,55 @@ beforeAll(async () => {
 });
 
 describe("organization branding persistence", () => {
+  it("keeps branch contacts independent and supports an explicit zero-doctor Root quota", async () => {
+    const organization = await Organization.create({ name: "Contact Scope", city: "Mumbai", maxDoctors: 0 });
+    const firstBranch = await Location.create({ organizationId: organization.id, name: "Branch A", city: "Pune", phone: "0100000001" });
+    const secondBranch = await Location.create({ organizationId: organization.id, name: "Branch B", city: "Delhi", phone: "0100000002" });
+    const saved = await app.inject({ method: "PUT", url: `/api/organizations/${organization.id}`, cookies: await cookie(root),
+      payload: { phone: "0100000003", maxDoctors: 0 } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(await Organization.findById(organization.id)).toMatchObject({ phone: "0100000003", maxDoctors: 0 });
+    expect(await Location.findById(firstBranch.id)).toMatchObject({ phone: "0100000001" });
+    expect(await Location.findById(secondBranch.id)).toMatchObject({ phone: "0100000002" });
+  });
+
+  it("requires an exact Root target for organization and SMTP settings", async () => {
+    const cookies = await cookie(root);
+    for (const suffix of ["", "/smtp"]) {
+      const route = "/api/onboarding/organization/me" + suffix;
+      expect((await app.inject({ method: "GET", url: route, cookies })).statusCode).toBe(403);
+      expect((await app.inject({ method: "GET", url: route + "?organizationId=invalid", cookies })).statusCode).toBe(400);
+      expect((await app.inject({ method: "GET", url: route + "?organizationId=" + orgB.id, cookies })).statusCode).toBe(200);
+    }
+    const response = await app.inject({ method: "PUT", url: "/api/onboarding/organization/me/smtp", cookies, payload: { fromName: "Unscoped sender" } });
+    expect(response.statusCode).toBe(403);
+    expect(await Organization.exists({ "smtp.fromName": "Unscoped sender" })).toBeNull();
+    const path = "/api/onboarding/organization/me/smtp?organizationId=" + orgB.id;
+    const update = (payload: object) => app.inject({ method: "PUT", url: path, cookies, payload });
+    expect((await update({ host: "smtp.test.invalid", port: 2525 })).statusCode).toBe(200);
+    const changed = await update({ fromName: "Scoped sender" });
+    expect(changed.statusCode, changed.body).toBe(200);
+    expect(changed.json().data).toMatchObject({ host: "smtp.test.invalid", port: 2525, fromName: "Scoped sender" });
+  });
+
+  it("archives organizations, keeps branch records and writes an attributed lifecycle event", async () => {
+    const organization = await Organization.create({ name: "Archive Review", city: "Mumbai" });
+    const branch = await Location.create({ organizationId: organization.id, name: "Retained Branch", city: "Mumbai" });
+    const archived = await app.inject({ method: "DELETE", url: `/api/organizations/${organization.id}`, cookies: await cookie(root) });
+    expect(archived.statusCode, archived.body).toBe(200);
+    expect(archived.json().data).toMatchObject({ archived: true });
+    expect(await Organization.findById(organization.id)).toMatchObject({ status: "inactive", isActive: false });
+    expect(await Location.findById(branch.id)).toMatchObject({ name: "Retained Branch" });
+    expect(await AuditLog.exists({ organizationId: organization.id, userId: root.id, action: "ORGANIZATION_ARCHIVED" })).toBeTruthy();
+  });
+
+  it("retires the public token-only setup draft endpoints", async () => {
+    expect((await app.inject({ method: "GET", url: "/api/onboarding/draft?token=retired" })).statusCode).toBe(404);
+    const result = await app.inject({ method: "POST", url: "/api/onboarding/draft",
+      payload: { token: "retired", formData: { name: "Synthetic draft input" } } });
+    expect(result.statusCode).toBe(404);
+  });
+
   it("creates without an image and keeps the generated administrator and primary location", async () => {
     const res = await app.inject({ method: "POST", url: "/api/onboarding/organization", cookies: (await cookie(root)), payload: base("Without Image") });
     expect(res.statusCode).toBe(201);
@@ -167,6 +217,8 @@ describe("organization branding persistence", () => {
     expect(create.statusCode, create.body).toBe(201);
     const location = create.json().data;
     expect(location.logo).toBe(reference);
+    expect((await app.inject({ method: "GET", url: reference })).statusCode).toBe(404);
+    await Location.updateOne({ _id: location.id }, { isPublished: true });
     expect((await app.inject({ method: "GET", url: reference })).statusCode).toBe(200);
     const foreign = await upload(root, orgB.id);
     const denied = await app.inject({ method: "PUT", url: `/api/onboarding/locations/${location.id}?organizationId=${orgA.id}`, cookies: await cookie(root), payload: { name: location.name, city: "Mumbai", logo: foreign.json().data.reference } });

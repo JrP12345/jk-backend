@@ -5,7 +5,7 @@ import { medicineSearchValue, normalizeMedicineSearch } from "./medicineSearchIn
 
 export const catalogueProviders = ["cdci", "abdm", "evitalrx", "reviewed"] as const;
 export type CatalogueProvider = typeof catalogueProviders[number];
-export const catalogueIdentityFields = ["sourceId", "name", "genericName", "composition", "strength", "dosageForm", "manufacturer", "supplierName", "sourceIds", "sourceUpdatedOn", "packSize", "barcodes"] as const;
+export const catalogueIdentityFields = ["sourceId", "name", "genericName", "composition", "strength", "dosageForm", "manufacturer", "marketer", "supplierName", "sourceIds", "sourceUpdatedOn", "packSize", "barcodes"] as const;
 export function normalizeGlobalProduct(raw: unknown) {
   const row = object(raw, [...catalogueIdentityFields]);
   const optional = (key: string, max: number) => row[key] === undefined || row[key] === "" ? "" : text(row[key], key, 1, max);
@@ -23,10 +23,10 @@ export function normalizeGlobalProduct(raw: unknown) {
   }
   const values = { sourceId: text(row.sourceId, "external source ID", 1, 200), name: text(row.name, "product name", 1, 200),
     genericName: optional("genericName", 500), composition: optional("composition", 500), strength: optional("strength", 80),
-    dosageForm: optional("dosageForm", 100), manufacturer: optional("manufacturer", 200), supplierName: optional("supplierName", 200), sourceIds, sourceUpdatedOn, packSize: optional("packSize", 200),
+    dosageForm: optional("dosageForm", 100), manufacturer: optional("manufacturer", 200), marketer: optional("marketer", 200), supplierName: optional("supplierName", 200), sourceIds, sourceUpdatedOn, packSize: optional("packSize", 200),
     barcodes: normalizeBarcodes(row.barcodes ?? []) };
   if (Object.values(values).some(value => typeof value === "string" && /[\p{Cc}\p{Cf}]/u.test(value))) throw new CommandError(400, "Catalogue identity cannot contain control characters");
-  return { ...values, search: medicineSearchValue([values.name, values.genericName, values.composition, values.strength, values.dosageForm, values.manufacturer, values.supplierName].join(" ")), rowSha256: commandHash(values) };
+  return { ...values, search: medicineSearchValue([values.name, values.genericName, values.composition, values.strength, values.dosageForm, values.manufacturer, values.marketer, values.supplierName].join(" ")), rowSha256: commandHash(values) };
 }
 /** Documented provider shape only; importing it still requires reviewed storage/redistribution rights. */
 export function normalizeEVitalProduct(row: Record<string, unknown>) {
@@ -35,6 +35,6 @@ export function normalizeEVitalProduct(row: Record<string, unknown>) {
 }
 /** Conservative duplicate key. Similar names never authorize a clinical match. */
 export function catalogueIdentity(row: Record<string, any>) {
-  return commandHash([row.name, row.genericName, row.strength, row.manufacturer, row.category,
+  return commandHash([row.name, row.genericName, row.strength, row.manufacturer, row.marketer, row.category,
     row.unitDefinition?.baseUnit, row.unitDefinition?.packUnit, String(row.unitDefinition?.unitsPerPack ?? ""), row.unitDefinition?.outerPackUnit, String(row.unitDefinition?.packsPerOuter ?? "")].map(value => normalizeMedicineSearch(value || "")));
 }

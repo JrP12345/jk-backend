@@ -56,7 +56,7 @@ describe("Root-assisted pharmacy setup", () => {
     expect(record).toMatchObject({ workspaceProfile: "pharmacy", primaryAdmin: { twoFactorEnabled: false, isActive: true } });
     await OrgMember.updateOne({ organizationId, role: "admin" }, { $set: { userId: new mongoose.Types.ObjectId() } });
     const missingOwner = await app.inject({ method: "GET", url: "/api/organizations", headers });
-    expect(missingOwner.json().data.find((row: any) => row.id === organizationId).primaryAdmin.isActive).toBe(false);
+    expect(missingOwner.json().data.find((row: any) => row.id === organizationId).primaryAdmin).toBeNull();
   });
   it("rejects stale published terms without creating an owner, organization or subscription", async () => {
     const { f, payload, headers } = await assistedInput();
@@ -65,6 +65,62 @@ describe("Root-assisted pharmacy setup", () => {
     expect(response.statusCode, response.body).toBe(409);
     expect(await Organization.exists({ name: payload.org_name })).toBeNull();
     expect(await User.exists({ email: payload.admin_email })).toBeNull();
+  });
+  it("shows a Root-only trial to platform Root and refuses public signup with the same terms", async () => {
+    const { f, payload, headers } = await assistedInput();
+    const saved = await app.inject({ method: "POST", url: "/api/admin/billing/plans", headers, payload: {
+      name: "Valsad pharmacy", slug: `valsad-pharmacy-${crypto.randomUUID()}`, description: "Single branch pharmacy trial",
+      currency: "INR", commercialFamily: "location_products", legacyTier: "starter", status: "active",
+      selfServicePharmacy: false, rootOnlyPharmacy: true, trialDays: 15,
+      limits: { maxLocations: 1, maxStaff: 5, maxDoctors: 0 }, commercialPricing: { revision: 1, monthly: {
+        clinicPaise: 0, pharmacyPaise: 99900, pharmacyAddonPaise: 0, extraDoctorPaise: 0, additionalPharmacyPaise: null,
+      }, taxMode: "inclusive", taxRateBps: 0, includedDoctors: 0, doctorsPerAdditionalClinic: 0 },
+    } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    const planId = saved.json().data.id;
+    const restrictedUrl = `/api/admin/pharmacy/onboarding/options?planId=${planId}`;
+    expect((await app.inject({ method: "GET", url: restrictedUrl, remoteAddress: f.ip })).statusCode).toBe(401);
+    const publicOptions = await app.inject({ method: "GET", url: "/api/pharmacy/onboarding/options", remoteAddress: f.ip });
+    expect(publicOptions.json().data.items).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: planId })]));
+    const publicCatalogue = await app.inject({ method: "GET", url: "/api/billing/plans?kind=location_products", remoteAddress: f.ip });
+    expect(publicCatalogue.statusCode, publicCatalogue.body).toBe(200);
+    expect(publicCatalogue.json().data).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: planId })]));
+    const options = await app.inject({ method: "GET", url: restrictedUrl, headers, remoteAddress: f.ip });
+    expect(options.statusCode, options.body).toBe(200);
+    const option = options.json().data.items[0];
+    expect(option).toMatchObject({ id: planId, trialDays: 15, maxStaff: 5, monthlyTotalPaise: 99900 });
+    expect((await post(f, "start", { ...f.input, planId, planFingerprint: option.fingerprint })).statusCode).toBe(409);
+    const created = await app.inject({ method: "POST", url: "/api/onboarding/organization", headers,
+      payload: { ...payload, pharmacyPlanId: planId, pharmacyPlanFingerprint: option.fingerprint } });
+    expect(created.statusCode, created.body).toBe(201);
+    const organizationId = created.json().data.organization.id;
+    expect(await Subscription.findOne({ organizationId })).toMatchObject({ status: "trialing", entitlementSource: "trial",
+      commercialQuote: { totalPaise: 99900, entitlements: { maxLocations: 1, maxStaff: 5, maxDoctors: 0 } } });
+    expect(await SubscriptionPayment.countDocuments({ organizationId })).toBe(0);
+    const owner = await User.findOne({ email: payload.admin_email });
+    const ownerHeaders = { authorization: `Bearer ${await fixtureAccessToken({ id: owner!.id, email: payload.admin_email, role: "admin", organization_id: organizationId })}` };
+    expect((await app.inject({ method: "GET", url: restrictedUrl, headers: ownerHeaders })).statusCode).toBe(403);
+    const current = await app.inject({ method: "GET", url: "/api/billing/subscription", headers: ownerHeaders });
+    expect(current.statusCode, current.body).toBe(200);
+    expect(current.json().data.planId).toMatchObject({ id: planId, name: "Valsad pharmacy" });
+    const tenantCatalogue = "/api/billing/plans/for-organization";
+    expect((await app.inject({ method: "GET", url: tenantCatalogue, remoteAddress: f.ip })).statusCode).toBe(401);
+    for (const actorHeaders of [headers, ownerHeaders]) {
+      const list = await app.inject({ method: "GET", url: `${tenantCatalogue}?organizationId=${organizationId}`, headers: actorHeaders });
+      expect(list.statusCode, list.body).toBe(200);
+      expect(list.headers["cache-control"]).toBe("no-store");
+      expect(list.json().data).toEqual(expect.arrayContaining([expect.objectContaining({ id: planId }), expect.objectContaining({ id: f.plan.id })]));
+    }
+    const otherEmail = `${crypto.randomUUID()}@example.test`;
+    const foreign = await app.inject({ method: "POST", url: "/api/onboarding/organization", headers,
+      payload: { ...payload, org_name: `Other pharmacy ${crypto.randomUUID()}`, admin_email: otherEmail } });
+    expect(foreign.statusCode, foreign.body).toBe(201);
+    const foreignId = foreign.json().data.organization.id;
+    const foreignList = await app.inject({ method: "GET", url: `${tenantCatalogue}?organizationId=${foreignId}`, headers });
+    expect(foreignList.statusCode, foreignList.body).toBe(200);
+    expect(foreignList.json().data).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: planId })]));
+    const crossTenant = await app.inject({ method: "GET", url: `${tenantCatalogue}?organizationId=${foreignId}`, headers: ownerHeaders });
+    expect(crossTenant.statusCode).toBe(403);
   });
   it("rejects missing product review, custom trial overrides, and incomplete branch details", async () => {
     const { payload, headers } = await assistedInput();
@@ -137,6 +193,13 @@ describe("Independent verified pharmacy business setup", () => {
     expect(completed.statusCode, completed.body).toBe(200);
     const { organization, locationId } = completed.json().data.onboarding, active = await enroll(cookies(completed));
     const request = (method: "GET" | "POST" | "PUT" | "PATCH", url: string, payload?: object) => app.inject({ method, url: `/api${url}`, headers: { cookie: active.cookie, "idempotency-key": crypto.randomUUID() }, ...(payload ? { payload } : {}) });
+    const readiness = async (step: string) => {
+      const result = await request("GET", `/onboarding/locations/${locationId}/readiness`);
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.headers["cache-control"]).toBe("no-store");
+      expect(result.json().data).toMatchObject({ organizationId: organization.id, locationId, profile: "pharmacy", step });
+    };
+    await readiness("issuer");
     const issuer = await request("PUT", `/pharmacy/locations/${locationId}/tax-profile`, { expectedRevision: 0, registration: "unregistered", legalName: f.input.businessName,
       address: f.input.address, stateCode: "27", drugLicenceNumbers: ["SYNTHETIC-TEST-LICENCE"],
       drugLicences: [
@@ -146,8 +209,10 @@ describe("Independent verified pharmacy business setup", () => {
       authorisedSignatory: f.input.ownerName,
       reviewReference: "Synthetic first-sale review, no professional approval", pricesIncludeTax: true, minimumHsnDigits: 4, electronicReportingRequired: false });
     expect(issuer.statusCode, issuer.body).toBe(200);
+    await readiness("enable_retail");
     const enabled = await request("PATCH", `/pharmacy/locations/${locationId}/settings`, { enabled: true, expectedRevision: 0, reviewReference: "Synthetic activation review" }); expect(enabled.statusCode, enabled.body).toBe(200);
     const capabilities = await request("GET", `/pharmacy/locations/${locationId}/capabilities`); expect(capabilities.statusCode, capabilities.body).toBe(200);
+    await readiness("product");
     expect(capabilities.json().data.actions).toMatchObject({ viewRxQueue: false, dispense: false, recoverDispense: false });
     const product = await request("POST", "/medicines", { locationId, name: "Synthetic ordinary product", genericName: "Synthetic generic", category: "tablet", price: 10, stockQuantity: 0, scheduleType: "general", hsnCode: "300490", gstRate: 0,
       unitDefinition: { baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 } }); expect(product.statusCode, product.body).toBe(201);
@@ -156,9 +221,11 @@ describe("Independent verified pharmacy business setup", () => {
     const classification = await request("PUT", `/pharmacy/medicines/${medicineId}/dispensing-classification`, { expectedRevision: 0, scheduleType: "general", reviewReference: "Synthetic ordinary classification review" }); expect(classification.statusCode, classification.body).toBe(200);
     const receipt = await request("POST", "/pharmacy/stock-receipts", { locationId, medicineId, kind: "opening", receiptLineId: crypto.randomUUID(), expectedUnitVersion: 1, packs: 1, looseUnits: 0,
       batchNumber: "SYNTHETIC-INITIAL-LOT", expiry: { precision: "month", value: "2099-12" }, purchaseTotalPaise: 101, sellingPricePaise: 1000, mrpPaise: 1200, openingSourceReference: "Synthetic actual opening count" }); expect(receipt.statusCode, receipt.body).toBe(201);
+    await readiness("first_bill");
     const input = { locationId, expectedProfileRevision: 1, expectedTotalPaise: 2000, lines: [{ lineId: crypto.randomUUID(), medicineId, quantity: 2, expectedUnitVersion: 1, expectedStockRevision: 1, discountPaise: 0 }] };
     const quote = await request("POST", "/pharmacy/sales/quote", { locationId, lines: input.lines.map(({ expectedStockRevision: _revision, ...line }) => { void _revision; return line; }) }); expect(quote.statusCode, quote.body).toBe(200);
     const sale = await request("POST", "/pharmacy/sales", quote.json().data.issueInput); expect(sale.statusCode, sale.body).toBe(201);
+    await readiness("complete");
     expect(await Invoice.findById(sale.json().data.invoiceId)).toMatchObject({ kind: "pharmacy", status: "unpaid", totalAmount: 20 });
     expect((await Medicine.findById(medicineId))!.stockQuantity).toBe(8);
     expect(await Patient.countDocuments({ organizationId: organization.id })).toBe(0); expect(await Doctor.countDocuments({ organizationId: organization.id })).toBe(0); expect(await Encounter.countDocuments({ organizationId: organization.id })).toBe(0);

@@ -10,6 +10,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
 import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
@@ -53,6 +54,8 @@ export async function createOpeningBalance(req: FastifyRequest) {
     requireStockTransaction(session);
     const recordedAt = new Date();
     if (input.sourceDate > locationDateKey(recordedAt, await getLocationTimezone(scope.locationId))) throw new CommandError(400, "Opening source cannot be dated in the future");
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: new Date(`${input.sourceDate}T12:00:00Z`), session, actorId: scope.actorId, reference: input.sourceReference });
+    await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: recordedAt, session, actorId: scope.actorId, reference: input.sourceReference });
     const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId, false, false), partyKind = input.kind === "supplier_due" ? "supplier" : "customer";
     const party = await PharmacyParty.findOneAndUpdate({ _id: input.partyId, organizationId: scope.organizationId, locationIds: scope.locationId, kinds: partyKind, revision: input.expectedPartyRevision, archived: false }, { $inc: { __v: 1 } }, { session, returnDocument: "after", timestamps: false });
     if (!party) throw new CommandError(409, "Opening source party or revision needs review");

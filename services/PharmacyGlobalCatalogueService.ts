@@ -16,7 +16,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { CommandError, commandHash } from "./CommandReceiptService.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 
-const projection = "name genericName composition strength dosageForm manufacturer supplierName sourceIds sourceUpdatedOn packSize barcodes provider sourceId revision source.release";
+const projection = "name genericName composition strength dosageForm manufacturer marketer supplierName sourceIds sourceUpdatedOn packSize barcodes provider sourceId revision source.release source.reference";
 export async function searchGlobalCatalogue(req: FastifyRequest) {
   const query = object(req.query, ["locationId", "search", "barcode", "cursor", "organizationId", "organization_id"]);
   const scope = await purchaseScope(req, query.locationId);
@@ -34,18 +34,22 @@ export async function searchGlobalCatalogue(req: FastifyRequest) {
   const literal = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const available = { active: true, "maintenance.status": { $nin: ["withdrawn" as const, "discontinued" as const] }, ...(organization?.countryCode !== "IN" ? { provider: { $ne: "cdci" as const } } : {}) };
   const filter = { ...available, ...(after ? { _id: { $gt: after } } : {}), ...(barcode ? { barcodes: barcode } : terms.length ? {
-    "search.grams": { $all: [...new Set(terms.map(medicineSearchAnchor))] }, $and: terms.map(term => ({ "search.value": { $regex: literal(term) } })) } : {}) };
+    "search.grams": { $all: [...new Set(terms.map(t => medicineSearchAnchor(t.replace(/-/g, "") || t)))] }, $and: terms.map(term => ({ "search.value": { $regex: literal(term).replace(/-/g, "[-\\s]*") } })) } : {}) };
   const rows = await PharmacyGlobalProduct.find(filter).select(projection).sort({ _id: 1 }).limit(26).maxTimeMS(3000).lean();
   const page = rows.slice(0, 25);
-  const owned = await Medicine.find({ locationId: scope.locationId, deletedAt: null, globalProductId: { $in: page.map(row => row._id) } }).select("globalProductId unitDefinition").lean();
-  const linked = new Map(owned.map(row => [String(row.globalProductId), row.unitDefinition]));
+  const owned = await Medicine.find({ locationId: scope.locationId, deletedAt: null, globalProductId: { $in: page.map(row => row._id) } }).select("globalProductId globalProductRevision unitDefinition").lean();
+  const linked = new Map(owned.map(row => [String(row.globalProductId), { unit: row.unitDefinition, revision: row.globalProductRevision }]));
   const ready = rows.length > 0 || Boolean(await PharmacyGlobalProduct.exists(available).maxTimeMS(3000));
   return { items: page.map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, composition: row.composition,
-    strength: row.strength, dosageForm: row.dosageForm, manufacturer: row.manufacturer, supplierName: row.supplierName, sourceIds: row.sourceIds, sourceUpdatedOn: row.sourceUpdatedOn, packSize: row.packSize, barcodes: row.barcodes,
-    provider: row.provider, sourceId: row.sourceId, release: row.source?.release, revision: row.revision, alreadyAdded: linked.has(String(row._id)), linkedUnit: linked.get(String(row._id)) })),
+    strength: row.strength, dosageForm: row.dosageForm, manufacturer: row.manufacturer, marketer: (row as any).marketer || "", supplierName: row.supplierName, sourceIds: row.sourceIds, sourceUpdatedOn: row.sourceUpdatedOn, packSize: row.packSize, barcodes: row.barcodes,
+    provider: row.provider, sourceId: row.sourceId, release: row.source?.release, sourceReference: row.source?.reference, revision: row.revision, alreadyAdded: linked.has(String(row._id)), linkedUnit: linked.get(String(row._id))?.unit, linkedRevision: linked.get(String(row._id))?.revision })),
     ready,
     nextCursor: rows.length > 25 ? `${hash}:${page[24]._id}` : null,
-    sourceNotice: "Only products from locally loaded, rights-reviewed sources appear here. No external API is called during search." };
+    sourceAttribution: {
+      cdciNotice: "Reference terminology adapted from Common Drug Codes for India (CDCI), NRCeS / C-DAC Pune, CC BY 4.0; SNOMED CT content subject to Affiliate Licence.",
+      countryRestricted: organization?.countryCode !== "IN",
+    },
+    sourceNotice: "Only products from locally loaded, rights-reviewed sources appear here. Schedules, tax rates, ceiling prices and unit conversions are never inferred automatically." };
 }
 
 export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
@@ -90,8 +94,9 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
     await assertDpcoCeilingCompliance({
       organizationId: scope.organizationId,
       genericName,
-      unitSellingPaiseExclTax: Number(body.sellingPricePaise),
-      gstRatePercent: typeof (source as any).gstRate === "number" ? (source as any).gstRate : undefined,
+      strength: source.strength || undefined,
+      dosageForm: source.dosageForm || body.category,
+      unitSellingPaiseInclTax: Number(body.sellingPricePaise),
     });
     const { assertFranchiseCatalogCompliance } = await import("./PharmacyFranchiseService.ts");
     await assertFranchiseCatalogCompliance({
@@ -100,18 +105,50 @@ export async function adoptGlobalProduct(req: FastifyRequest, id: string) {
       genericName,
       pricePaise: Number(body.sellingPricePaise),
     });
-    const fields = catalogueFields({ name: source.name, genericName, manufacturer: source.manufacturer, strength: source.strength, category: body.category, barcodes: source.barcodes });
+    const fields = catalogueFields({
+      name: source.name,
+      genericName,
+      ...(source.composition ? { composition: source.composition } : {}),
+      manufacturer: source.manufacturer,
+      ...((source as any).marketer ? { marketer: (source as any).marketer } : {}),
+      ...(source.supplierName ? { supplierName: source.supplierName } : {}),
+      ...(source.dosageForm ? { dosageFormText: source.dosageForm } : {}),
+      ...(source.packSize ? { packSizeText: source.packSize } : {}),
+      strength: source.strength,
+      category: body.category,
+      barcodes: source.barcodes,
+    });
+    const reviewedTaxSeed = source.provider !== "cdci"
+      ? {
+          ...((source as any).hsnCode ? { hsnCode: String((source as any).hsnCode) } : {}),
+          ...(typeof (source as any).gstRate === "number" ? { gstRate: Number((source as any).gstRate) } : {}),
+        }
+      : {};
     if (source.barcodes.length && await Medicine.exists({ locationId: scope.locationId, deletedAt: null, barcodes: { $in: source.barcodes } }).session(session)) throw new CommandError(409, "A branch product already uses this barcode. Review that existing product; no price or stock was changed.");
-    const candidates = await Medicine.find({ locationId: scope.locationId, deletedAt: null, "searchIndex.name.grams": medicineSearchAnchor(normalizeMedicineSearch(source.name)), "searchIndex.name.value": normalizeMedicineSearch(source.name) }).select("name genericName manufacturer strength category unitDefinition").limit(100).session(session).lean();
+    const candidates = await Medicine.find({ locationId: scope.locationId, deletedAt: null, "searchIndex.name.grams": medicineSearchAnchor(normalizeMedicineSearch(source.name)), "searchIndex.name.value": normalizeMedicineSearch(source.name) }).select("name genericName manufacturer marketer strength category unitDefinition").limit(100).session(session).lean();
     if (candidates.length === 100 || candidates.some(row => catalogueIdentity(row) === catalogueIdentity({ ...fields, unitDefinition }))) throw new CommandError(409, "This identity may already exist in the branch. Review the existing product before creating another.");
-    const inheritedTax = {
-      ...((source as any).hsnCode ? { hsnCode: (source as any).hsnCode } : {}),
-      ...(typeof (source as any).gstRate === "number" ? { gstRate: (source as any).gstRate } : {}),
-      ...((source as any).taxClassification ? { taxClassification: (source as any).taxClassification } : {}),
-    };
-    const medicine = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...fields, ...inheritedTax, locationId: scope.locationId, unitDefinition, price, stockQuantity: 0, ...(billingSupply ? { billingSupply } : {}),
-      globalProductId: source._id, globalProductRevision: source.revision,
-      catalogueSource: { provider: source.provider, sourceId: source.sourceId, release: source.source!.release, rowSha256: source.source!.rowSha256 } }, session);
+    // Terminology adoption never infers GST rates, HSN codes or dispensing schedules automatically.
+    const medicine = await createWithSession<InstanceType<typeof Medicine>>(Medicine, {
+      ...fields,
+      ...reviewedTaxSeed,
+      locationId: scope.locationId,
+      unitDefinition,
+      price,
+      stockQuantity: 0,
+      ...(billingSupply ? { billingSupply } : {}),
+      globalProductId: source._id,
+      globalProductRevision: source.revision,
+      catalogueSource: {
+        provider: source.provider,
+        sourceId: source.sourceId,
+        release: source.source!.release,
+        reference: source.source!.reference,
+        licenceSha256: source.source!.licenceSha256,
+        ...(source.source!.snomedAffiliateReference ? { snomedAffiliateReference: source.source!.snomedAffiliateReference } : {}),
+        ...(source.sourceUpdatedOn ? { sourceUpdatedOn: source.sourceUpdatedOn } : {}),
+        rowSha256: source.source!.rowSha256,
+      },
+    }, session);
     await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_GLOBAL_PRODUCT_ADOPTED", category: "ADMIN", targetModel: "Medicine", targetId: medicine._id,
       details: { globalProductId: String(source._id), revision: source.revision, provider: source.provider, sourceId: source.sourceId, stockQuantity: 0 } }, session);
     return { medicine: medicine.toJSON(), reused: false };

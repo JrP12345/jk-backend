@@ -5,6 +5,8 @@ import app from "../index.ts";
 import { User } from "../models/User.ts";
 import { SetupRequest } from "../models/SetupRequest.ts";
 import { SaaSPlan } from "../models/SaaSPlan.ts";
+import { Organization } from "../models/Organization.ts";
+import { AuditLog } from "../models/AuditLog.ts";
 
 const request = () => ({ requestKey: crypto.randomUUID(), organization: "Care Clinic", city: "Surat", name: "Asha", email: "asha@example.test", planSlug: "" });
 async function headers(role: string, impersonatedBy?: { id: string; name: string; email: string; originalRole: string }) {
@@ -29,6 +31,8 @@ describe("Saved setup requests", () => {
     const result = await app.inject({ method: "POST", url: "/api/public/setup-requests", payload: { ...request(), planSlug: plan.slug } });
     expect(result.statusCode, result.body).toBe(201);
     expect(await SetupRequest.findOne()).toMatchObject({ planSlug: plan.slug, planName: plan.name });
+    const privatePlan = await SaaSPlan.create({ name: "Private Practice", slug: `private-${crypto.randomUUID()}`, description: "Private", status: "active", rootOnlyPharmacy: true });
+    expect((await app.inject({ method: "POST", url: "/api/public/setup-requests", payload: { ...request(), planSlug: privatePlan.slug } })).statusCode).toBe(400);
   });
   it("restricts reading and updating contact details to the platform root account", async () => {
     await app.inject({ method: "POST", url: "/api/public/setup-requests", payload: request() });
@@ -47,5 +51,33 @@ describe("Saved setup requests", () => {
     expect((await app.inject({ method: "GET", url: "/api/admin/setup-requests?status=new", headers: root })).json().data.items).toEqual([]);
     expect((await app.inject({ method: "PATCH", url: `/api/admin/setup-requests/${entry.id}`, headers: root, payload: { status: "activated" } })).statusCode).toBe(400);
     expect((await app.inject({ method: "PATCH", url: `/api/admin/setup-requests/${crypto.randomBytes(12).toString("hex")}`, headers: root, payload: { status: "closed" } })).statusCode).toBe(404);
+  });
+
+  it("converts a request into one linked organization under concurrent retries", async () => {
+    const requestEntry = await SetupRequest.create({ ...request(), organization: "Converted Care Clinic" });
+    const root = await headers("root");
+    const detailUrl = `/api/admin/setup-requests/${requestEntry.id}`;
+    expect((await app.inject({ method: "GET", url: detailUrl, headers: await headers("admin") })).statusCode).toBe(403);
+    const detail = await app.inject({ method: "GET", url: detailUrl, headers: root });
+    expect(detail.statusCode, detail.body).toBe(200);
+    expect(detail.headers["cache-control"]).toBe("no-store");
+    expect(detail.json().data).toMatchObject({ organization: "Converted Care Clinic", status: "new" });
+    expect(detail.json().data).not.toHaveProperty("requestKey");
+
+    const convert = () => app.inject({ method: "POST", url: "/api/onboarding/organization", headers: root, payload: {
+      setupRequestId: requestEntry.id, org_name: "Converted Care Clinic", city: "Surat", facilityType: "clinic",
+      admin_name: "Clinic Owner", admin_email: "converted-owner@example.test", admin_password: "SyntheticPassword123!",
+      sendWelcomeEmail: false,
+    } });
+    const results = await Promise.all([convert(), convert()]);
+    for (const result of results) expect(result.statusCode, result.body).toBe(201);
+    const ids = new Set(results.map(result => result.json().data.organization.id));
+    expect(ids.size).toBe(1);
+    const organizationId = [...ids][0];
+    expect(await Organization.countDocuments({ name: "Converted Care Clinic" })).toBe(1);
+    expect(await SetupRequest.findById(requestEntry.id).then(row => ({ status: row?.status, organizationId: String(row?.organizationId) }))).toEqual({ status: "closed", organizationId });
+    expect(await AuditLog.countDocuments({ organizationId, action: "SETUP_REQUEST_PROVISIONED" })).toBe(1);
+    expect((await app.inject({ method: "PATCH", url: detailUrl, headers: root, payload: { status: "new" } })).statusCode).toBe(409);
+    expect((await app.inject({ method: "GET", url: detailUrl, headers: root })).json().data.organizationId).toBe(organizationId);
   });
 });

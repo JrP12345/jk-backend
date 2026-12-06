@@ -5,6 +5,7 @@ import { OutboundMessage } from "../models/OutboundMessage.ts";
 import type { SendMessageOptions } from "./SmsWhatsAppService.ts";
 import type { EmailOptions, SmtpConfig } from "../notifications/providers/emailProvider.ts";
 import { patientCommunicationPolicy, CommunicationPolicyError, type PatientCommunicationContext } from './PatientCommunicationPolicy.ts';
+import { assertPharmacyWhatsAppEligible, type PharmacyWhatsAppToggleKey } from "./PharmacyCommunicationPolicy.ts";
 
 export interface WhatsAppDocumentMessage {
   communicationContext?: PatientCommunicationContext;
@@ -33,6 +34,42 @@ export interface TransactionalEmailMessage extends EmailOptions {
   session?: mongoose.ClientSession | null;
   /** Optional organization SMTP settings; encrypted with the email body. */
   orgSmtp?: SmtpConfig | null;
+}
+
+export interface PharmacyWhatsAppDocumentMessage {
+  domain: "pharmacy";
+  organizationId: string;
+  locationId: string;
+  partyId?: string;
+  to?: string;
+  filename: string;
+  caption?: string;
+  templateName: string;
+  parameters: string[];
+  documentKind: "retail_invoice" | "wholesale_invoice" | "delivery_challan" | "purchase_order";
+  documentId: string;
+  toggleKey?: PharmacyWhatsAppToggleKey;
+  allowWithoutOptIn?: boolean;
+  optInReference?: string;
+  idempotencyKey?: string;
+  session?: mongoose.ClientSession | null;
+}
+
+export interface PharmacyWhatsAppTemplateMessage {
+  domain: "pharmacy";
+  organizationId: string;
+  locationId: string;
+  partyId?: string;
+  to?: string;
+  templateName: string;
+  parameters: string[];
+  messageText: string;
+  reminderId?: string;
+  toggleKey?: PharmacyWhatsAppToggleKey;
+  allowWithoutOptIn?: boolean;
+  optInReference?: string;
+  idempotencyKey?: string;
+  session?: mongoose.ClientSession | null;
 }
 
 function getCommunicationIdempotencyKey(options: SendMessageOptions): string {
@@ -115,7 +152,7 @@ export async function enqueueCommunicationTemplate(options: SendMessageOptions) 
 }
 
 async function enqueueEncryptedOutbound(
-  kind: "whatsapp_document" | "whatsapp_freeform" | "transactional_email",
+  kind: "whatsapp_document" | "whatsapp_freeform" | "transactional_email" | "communication_template",
   idempotencyKey: string,
   payload: Record<string, unknown>,
   safeMetadata: Record<string, unknown>,
@@ -210,6 +247,80 @@ export async function enqueueTransactionalEmail(options: TransactionalEmailMessa
     idempotencyKey,
     { ...normalized, idempotencyKey },
     { deliveryType: "transactional_email", ...(options.communicationContext || {}) },
+    session,
+  );
+}
+
+/** Persist a pharmacy PDF WhatsApp share; outbound worker renders PDF bytes and dispatches after commit. */
+export async function enqueuePharmacyWhatsAppDocument(options: PharmacyWhatsAppDocumentMessage) {
+  const { session, ...rest } = options;
+  const eligibility = await assertPharmacyWhatsAppEligible({
+    organizationId: rest.organizationId,
+    locationId: rest.locationId,
+    partyId: rest.partyId,
+    recipientPhone: rest.to,
+    expectedPhone: rest.to,
+    toggleKey: rest.toggleKey || "sendPharmacyReceiptWhatsApp",
+    allowWithoutOptIn: rest.allowWithoutOptIn,
+    optInReference: rest.optInReference,
+    session,
+  });
+  const idempotencyKey =
+    rest.idempotencyKey ||
+    `pharmacy-whatsapp-doc:${crypto
+      .createHash("sha256")
+      .update(JSON.stringify([rest.organizationId, rest.locationId, rest.documentKind, rest.documentId, eligibility.phone, rest.filename]))
+      .digest("hex")}`;
+  return enqueueEncryptedOutbound(
+    "whatsapp_document",
+    idempotencyKey,
+    { ...rest, to: eligibility.phone, idempotencyKey },
+    {
+      domain: "pharmacy",
+      deliveryType: "pharmacy_document",
+      organizationId: rest.organizationId,
+      locationId: rest.locationId,
+      documentKind: rest.documentKind,
+      documentId: rest.documentId,
+      ...(rest.partyId ? { partyId: rest.partyId } : {}),
+    },
+    session,
+  );
+}
+
+/** Persist a pharmacy WhatsApp template / reminder message using the shared OutboundMessage worker. */
+export async function enqueuePharmacyWhatsAppTemplate(options: PharmacyWhatsAppTemplateMessage) {
+  const { session, ...rest } = options;
+  const eligibility = await assertPharmacyWhatsAppEligible({
+    organizationId: rest.organizationId,
+    locationId: rest.locationId,
+    partyId: rest.partyId,
+    recipientPhone: rest.to,
+    expectedPhone: rest.to,
+    toggleKey: rest.toggleKey,
+    allowWithoutOptIn: rest.allowWithoutOptIn,
+    optInReference: rest.optInReference,
+    session,
+  });
+  const idempotencyKey =
+    rest.idempotencyKey ||
+    `pharmacy-whatsapp-tpl:${crypto
+      .createHash("sha256")
+      .update(JSON.stringify([rest.organizationId, rest.locationId, rest.partyId || null, eligibility.phone, rest.templateName, rest.parameters]))
+      .digest("hex")}`;
+  return enqueueEncryptedOutbound(
+    "communication_template",
+    idempotencyKey,
+    { ...rest, to: eligibility.phone, idempotencyKey },
+    {
+      domain: "pharmacy",
+      deliveryType: "pharmacy_template",
+      organizationId: rest.organizationId,
+      locationId: rest.locationId,
+      templateId: rest.templateName,
+      ...(rest.partyId ? { partyId: rest.partyId } : {}),
+      ...(rest.reminderId ? { pharmacyReminderId: rest.reminderId } : {}),
+    },
     session,
   );
 }

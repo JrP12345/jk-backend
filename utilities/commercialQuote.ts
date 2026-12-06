@@ -56,7 +56,7 @@ export function commercialFingerprint(value: unknown) {
   return crypto.createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 }
 export const quoteFingerprint = (value: Omit<CommercialQuote, "fingerprint">) => commercialFingerprint(value);
-export function calculateCommercialQuote(organizationId: string, plan: Parameters<typeof validateCommercialPlan>[0] & { id: string }, selection: ProductSelection, now = new Date()): CommercialQuote {
+export function calculateCommercialQuote(organizationId: string, plan: Parameters<typeof validateCommercialPlan>[0] & { id: string; standalonePharmacyOnly?: boolean }, selection: ProductSelection, now = new Date()): CommercialQuote {
   const config = validateCommercialPlan(plan);
   if (selection.priceRevision !== config.revision) throw new CommandError(409, "Commercial prices changed; reload the catalogue before quoting");
   if (!["monthly", "annual"].includes(selection.billingCycle)) throw new CommandError(400, "Invalid billing cycle");
@@ -71,6 +71,7 @@ export function calculateCommercialQuote(organizationId: string, plan: Parameter
   }).sort((a, b) => a.locationId.localeCompare(b.locationId));
   if (new Set(locations.map(location => location.locationId)).size !== locations.length) throw new CommandError(400, "Select each physical location once");
   const clinics = locations.filter(location => location.clinic).length;
+  if (plan.standalonePharmacyOnly && (clinics > 0 || selection.doctorSeats > 0)) throw new CommandError(409, "This plan supports standalone pharmacy locations with no doctor seats");
   const pharmacies = locations.filter(location => location.pharmacy && !location.clinic).length;
   const includedDoctors = clinics ? config.includedDoctors + (clinics - 1) * config.doctorsPerAdditionalClinic : 0;
   const maxDoctors = Math.max(selection.doctorSeats, includedDoctors);

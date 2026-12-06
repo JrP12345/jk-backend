@@ -5,7 +5,7 @@ import { Organization } from "../../models/Organization.ts";
 import { checkLocationAccess } from "../../utilities/tenant.ts";
 import { calculateCommercialQuote, type ProductSelection } from "../../utilities/commercialQuote.ts";
 import { CommandError } from "../CommandReceiptService.ts";
-import { sealProductQuote, validateProductFootprint } from "./ProductActivationService.ts";
+import { requireProductCatalogueAccess, sealProductQuote, validateProductFootprint } from "./ProductActivationService.ts";
 
 export interface ProductQuoteInput extends Omit<ProductSelection, "locations"> {
   planId: string;
@@ -17,6 +17,7 @@ export async function createProductQuote(req: FastifyRequest, organizationId: st
   if (organization.countryCode !== "IN" || organization.currency !== "INR") throw new CommandError(409, "Product quotes require an explicit India/INR organization");
   const plan = await SaaSPlan.findOne({ _id: input.planId, status: "active", commercialFamily: "location_products" });
   if (!plan) throw new CommandError(404, "Active product catalogue not found");
+  await requireProductCatalogueAccess(plan, organizationId);
   const selections = [];
   for (const selected of input.locations) {
     const access = await checkLocationAccess(req, selected.locationId);

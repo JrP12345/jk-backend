@@ -19,6 +19,7 @@ export const PHARMACY_PERMISSION_CATALOG = [
   ["PHARMACY_VIEW_WHOLESALE", "Read wholesale B2B parties and outbound wholesale records"],
   ["PHARMACY_OVERRIDE_WHOLESALE_PRICE", "Override wholesale unit rates manually on B2B quotes"],
   ["PHARMACY_OVERRIDE_CREDIT_LIMIT", "Authorise commercial credit limit and overdue exceptions"],
+  ["PHARMACY_APPROVE_RATE_VARIANCE", "Approve supplier purchase rate variances"],
 ].map(([code, name]) => ({ code, name, category: "Pharmacy", description: name }));
 
 export const PHARMACY_ACTION_GRANTS = {
@@ -62,6 +63,7 @@ export const PHARMACY_ACTION_GRANTS = {
   manageWholesaleParties: ["PHARMACY_MANAGE_B2B_PARTIES", "PHARMACY_PURCHASE", "MANAGE_ORGANIZATION"],
   overrideWholesalePrice: ["PHARMACY_OVERRIDE_WHOLESALE_PRICE", "PHARMACY_MANAGE_SETTINGS", "MANAGE_ORGANIZATION"],
   overrideCreditPolicy: ["PHARMACY_OVERRIDE_CREDIT_LIMIT", "MANAGE_ORGANIZATION"],
+  approvePurchaseVariance: ["PHARMACY_APPROVE_RATE_VARIANCE", "MANAGE_ORGANIZATION"],
 } as const;
 export type PharmacyAction = keyof typeof PHARMACY_ACTION_GRANTS;
 export const PHARMACY_NEW_ACTIVITY = new Set<PharmacyAction>(["manageCatalog", "manageCustomers", "manageWholesaleParties", "receiveStock", "adjustStock", "viewRxQueue", "dispense", "wardSupply", "externalDispense", "managePurchases", "sell", "sellWholesale", "collect", "openingBalances"]);

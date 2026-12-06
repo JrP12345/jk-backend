@@ -675,6 +675,186 @@ export function buildDeliveryChallanPdf(challan: any): Buffer {
   return serializePdf(ctx);
 }
 
+/** Generate Retail Tax Invoice / Bill of Supply PDF (clean receipt without internal ObjectIds). */
+export function buildRetailInvoicePdf(invoice: any): Buffer {
+  const doc = invoice.taxDocument || {};
+  const issuer = doc.issuer || {};
+  const recipient = doc.recipient || {};
+  const calc = invoice.calculation || {};
+  const totals = calc.totals || {};
+
+  const docTitle =
+    doc.kind === "bill_of_supply"
+      ? "BILL OF SUPPLY (RETAIL)"
+      : doc.kind === "invoice_cum_bill_of_supply"
+        ? "TAX INVOICE-CUM-BILL OF SUPPLY (RETAIL)"
+        : "TAX INVOICE (RETAIL)";
+
+  const ctx: DrawContext = { pages: [], y: PAGE_H - MARGIN };
+  addPage(ctx);
+
+  cmdRect(ctx, MARGIN, ctx.y - 46, CONTENT_W, 46, 0.95);
+  cmdRect(ctx, MARGIN, ctx.y - 46, CONTENT_W, 46);
+  cmdText(ctx, MARGIN + 10, ctx.y - 18, docTitle, 11.5, true);
+  cmdText(ctx, MARGIN + 10, ctx.y - 34, `Bill No: ${invoice.invoiceNumber || "-"}`, 9.5, true);
+  cmdTextRight(ctx, PAGE_W - MARGIN - 10, ctx.y - 17, `Date: ${fmtDateTimeIst(invoice.issuedAt)}`, 8.5, false);
+  cmdTextRight(ctx, PAGE_W - MARGIN - 10, ctx.y - 31, `Status: ${String(invoice.status || "unpaid").toUpperCase()}`, 8.5, true);
+  ctx.y -= 56;
+
+  const halfW = (CONTENT_W - 10) / 2;
+  const sellerLines = [
+    issuer.legalName || "Pharmacy",
+    ...wrapLines(issuer.address || "-", 44),
+    ...(issuer.gstin ? [`GSTIN: ${issuer.gstin}`] : []),
+    `DL: ${(issuer.drugLicenceNumbers || []).join(", ") || "-"}`,
+  ];
+  const buyerLines = [
+    recipient.name || invoice.customerSnapshot?.name || "Walk-in Customer",
+    ...(recipient.phone || invoice.customerSnapshot?.phone ? [`Phone: ${recipient.phone || invoice.customerSnapshot?.phone}`] : []),
+    ...(recipient.gstin ? [`GSTIN: ${recipient.gstin}`] : []),
+  ];
+  const boxH = Math.max(sellerLines.length, buyerLines.length) * 12 + 22;
+  cmdRect(ctx, MARGIN, ctx.y - boxH, halfW, boxH);
+  cmdRect(ctx, MARGIN + halfW + 10, ctx.y - boxH, halfW, boxH);
+  cmdText(ctx, MARGIN + 8, ctx.y - 13, "PHARMACY ISSUER", 8, true);
+  cmdText(ctx, MARGIN + halfW + 18, ctx.y - 13, "CUSTOMER", 8, true);
+  sellerLines.forEach((l, i) => cmdText(ctx, MARGIN + 8, ctx.y - 27 - i * 12, l, 8, i === 0));
+  buyerLines.forEach((l, i) => cmdText(ctx, MARGIN + halfW + 18, ctx.y - 27 - i * 12, l, 8, i === 0));
+  ctx.y -= boxH + 10;
+
+  const drawHdr = () => {
+    cmdRect(ctx, MARGIN, ctx.y - 20, CONTENT_W, 20, 0.92);
+    cmdRect(ctx, MARGIN, ctx.y - 20, CONTENT_W, 20);
+    cmdText(ctx, MARGIN + 4, ctx.y - 13, "#", 7.5, true);
+    cmdText(ctx, MARGIN + 20, ctx.y - 13, "Medicine / HSN / Batch & Expiry", 7.5, true);
+    cmdTextRight(ctx, MARGIN + 280, ctx.y - 13, "Qty", 7.5, true);
+    cmdTextRight(ctx, MARGIN + 355, ctx.y - 13, "Rate", 7.5, true);
+    cmdTextRight(ctx, MARGIN + 425, ctx.y - 13, "Tax", 7.5, true);
+    cmdTextRight(ctx, PAGE_W - MARGIN - 4, ctx.y - 13, "Total (INR)", 7.5, true);
+    ctx.y -= 20;
+  };
+  drawHdr();
+
+  const items = Array.isArray(invoice.items) ? invoice.items : [];
+  items.forEach((item: any, idx: number) => {
+    const descLines = wrapLines(item.description || "-", 38);
+    const meta = `HSN ${item.hsnSacCode || "-"} | GST ${item.gstRate ?? 0}%`;
+    const batches = (item.batches || []).map((b: any) => `Batch ${b.batchNumber} (${b.expiryValue || "-"}) x ${b.quantity}`);
+    const rowH = Math.max(24, (descLines.length + 1 + batches.length) * 10 + 8);
+    if (ctx.y - rowH < MARGIN + 80) {
+      addPage(ctx);
+      drawHdr();
+    }
+    const topY = ctx.y;
+    cmdText(ctx, MARGIN + 4, topY - 12, String(idx + 1), 8, false);
+    descLines.forEach((l, li) => cmdText(ctx, MARGIN + 20, topY - 12 - li * 10, l, 8, li === 0));
+    cmdText(ctx, MARGIN + 20, topY - 12 - descLines.length * 10, meta, 7, false);
+    batches.forEach((bl: string, bi: number) => cmdText(ctx, MARGIN + 24, topY - 12 - (descLines.length + 1 + bi) * 10, bl, 7, false));
+    cmdTextRight(ctx, MARGIN + 280, topY - 12, String(item.quantity ?? 0), 8, false);
+    cmdTextRight(ctx, MARGIN + 355, topY - 12, formatInr(Math.round((item.amount || 0) * 100)), 8, false);
+    const lineTax = (item.cgstPaise ?? Math.round((item.cgstAmount || 0) * 100)) + (item.sgstPaise ?? Math.round((item.sgstAmount || 0) * 100)) + (item.igstPaise ?? Math.round((item.igstAmount || 0) * 100)) + (item.utgstPaise ?? Math.round((item.utgstAmount || 0) * 100));
+    cmdTextRight(ctx, MARGIN + 425, topY - 12, formatInr(lineTax), 8, false);
+    const lineGross = item.grossAmountPaise ?? Math.round((item.totalItemAmount || item.amount * item.quantity || 0) * 100);
+    cmdTextRight(ctx, PAGE_W - MARGIN - 4, topY - 12, formatInr(lineGross), 8, true);
+    cmdLine(ctx, MARGIN, topY - rowH, PAGE_W - MARGIN, topY - rowH, 0.3);
+    ctx.y -= rowH;
+  });
+
+  ensureSpace(ctx, 85);
+  const payable = totals.payablePaise ?? Math.round((invoice.totalAmount || 0) * 100);
+  const sumTop = ctx.y - 8;
+  const totLines: Array<[string, string, boolean?]> = [
+    ["Taxable Value", formatInr(totals.baseAmountPaise ?? Math.round((invoice.subtotal || 0) * 100))],
+    ["Total GST", formatInr(totals.taxPaise ?? Math.round((invoice.tax || 0) * 100))],
+    ["Grand Total", formatInr(payable), true],
+  ];
+  const boxW = 220;
+  const tBoxH = totLines.length * 14 + 12;
+  cmdRect(ctx, PAGE_W - MARGIN - boxW, sumTop - tBoxH, boxW, tBoxH);
+  totLines.forEach(([lbl, val, b], idx) => {
+    cmdText(ctx, PAGE_W - MARGIN - boxW + 8, sumTop - 15 - idx * 14, lbl, 8.5, Boolean(b));
+    cmdTextRight(ctx, PAGE_W - MARGIN - 8, sumTop - 15 - idx * 14, val, 8.5, Boolean(b));
+  });
+  cmdText(ctx, MARGIN, sumTop - 15, `For ${issuer.legalName || "Pharmacy"}`, 8.5, true);
+  cmdText(ctx, MARGIN, MARGIN + 6, `Pharmacy Bill ${invoice.invoiceNumber || ""}`, 7, false);
+  return serializePdf(ctx);
+}
+
+/** Generate Pharmacy Purchase Order PDF for supplier sharing without internal ObjectIds. */
+export function buildPurchaseOrderPdf(order: any): Buffer {
+  const buyer = order.buyerSnapshot || {};
+  const supplier = order.supplierSnapshot || {};
+
+  const ctx: DrawContext = { pages: [], y: PAGE_H - MARGIN };
+  addPage(ctx);
+
+  cmdRect(ctx, MARGIN, ctx.y - 46, CONTENT_W, 46, 0.95);
+  cmdRect(ctx, MARGIN, ctx.y - 46, CONTENT_W, 46);
+  cmdText(ctx, MARGIN + 10, ctx.y - 18, "PHARMACY PURCHASE ORDER", 12, true);
+  cmdText(ctx, MARGIN + 10, ctx.y - 34, `Order Ref: ${order.reference || "-"}`, 9.5, true);
+  cmdTextRight(ctx, PAGE_W - MARGIN - 10, ctx.y - 17, `Date: ${fmtDateTimeIst(order.createdAt)}`, 8.5, false);
+  cmdTextRight(ctx, PAGE_W - MARGIN - 10, ctx.y - 31, `Status: ${String(order.state || "draft").toUpperCase()}`, 8.5, true);
+  ctx.y -= 56;
+
+  const halfW = (CONTENT_W - 10) / 2;
+  const buyerLines = [
+    buyer.name || "Buyer Pharmacy",
+    ...wrapLines(buyer.address || "-", 44),
+    ...(buyer.gstin ? [`GSTIN: ${buyer.gstin}`] : []),
+  ];
+  const supLines = [
+    supplier.name || "Supplier",
+    ...wrapLines(supplier.address || "-", 44),
+    ...(supplier.gstin ? [`GSTIN: ${supplier.gstin}`] : []),
+  ];
+  const boxH = Math.max(buyerLines.length, supLines.length) * 12 + 22;
+  cmdRect(ctx, MARGIN, ctx.y - boxH, halfW, boxH);
+  cmdRect(ctx, MARGIN + halfW + 10, ctx.y - boxH, halfW, boxH);
+  cmdText(ctx, MARGIN + 8, ctx.y - 13, "BUYER / ORDERING BRANCH", 8, true);
+  cmdText(ctx, MARGIN + halfW + 18, ctx.y - 13, "SUPPLIER", 8, true);
+  buyerLines.forEach((l, i) => cmdText(ctx, MARGIN + 8, ctx.y - 27 - i * 12, l, 8, i === 0));
+  supLines.forEach((l, i) => cmdText(ctx, MARGIN + halfW + 18, ctx.y - 27 - i * 12, l, 8, i === 0));
+  ctx.y -= boxH + 10;
+
+  const drawHdr = () => {
+    cmdRect(ctx, MARGIN, ctx.y - 20, CONTENT_W, 20, 0.92);
+    cmdRect(ctx, MARGIN, ctx.y - 20, CONTENT_W, 20);
+    cmdText(ctx, MARGIN + 4, ctx.y - 13, "#", 7.5, true);
+    cmdText(ctx, MARGIN + 22, ctx.y - 13, "Ordered Medicine / Generic / Manufacturer", 7.5, true);
+    cmdTextRight(ctx, MARGIN + 390, ctx.y - 13, "Pack", 7.5, true);
+    cmdTextRight(ctx, PAGE_W - MARGIN - 4, ctx.y - 13, "Ordered Qty", 7.5, true);
+    ctx.y -= 20;
+  };
+  drawHdr();
+
+  const lines = Array.isArray(order.lines) ? order.lines : [];
+  lines.forEach((line: any, idx: number) => {
+    const snap = line.medicineSnapshot || {};
+    const unit = line.unitSnapshot || {};
+    const label = [snap.name, snap.strength, snap.genericName].filter(Boolean).join(" · ") || "Item";
+    const descLines = wrapLines(label, 52);
+    const meta = snap.manufacturer ? `Mfr: ${snap.manufacturer}` : "";
+    const rowH = Math.max(22, (descLines.length + (meta ? 1 : 0)) * 10 + 8);
+    if (ctx.y - rowH < MARGIN + 60) {
+      addPage(ctx);
+      drawHdr();
+    }
+    const topY = ctx.y;
+    cmdText(ctx, MARGIN + 4, topY - 12, String(idx + 1), 8, false);
+    descLines.forEach((l, li) => cmdText(ctx, MARGIN + 22, topY - 12 - li * 10, l, 8, li === 0));
+    if (meta) cmdText(ctx, MARGIN + 22, topY - 12 - descLines.length * 10, meta, 7, false);
+    cmdTextRight(ctx, MARGIN + 390, topY - 12, unit.packUnit ? `${unit.unitsPerPack || 1}/${unit.packUnit}` : "-", 8, false);
+    cmdTextRight(ctx, PAGE_W - MARGIN - 4, topY - 12, `${line.quantity ?? 0} ${unit.baseUnit || "unit"}`, 8, true);
+    cmdLine(ctx, MARGIN, topY - rowH, PAGE_W - MARGIN, topY - rowH, 0.3);
+    ctx.y -= rowH;
+  });
+
+  ensureSpace(ctx, 48);
+  cmdText(ctx, MARGIN, ctx.y - 18, "Rates, GST split, batches, and delivery remain subject to pharmacy verification upon receipt.", 8, false);
+  cmdText(ctx, MARGIN, MARGIN + 6, `Purchase Order ${order.reference || ""}`, 7, false);
+  return serializePdf(ctx);
+}
+
 /** Generate Consolidated B2B Customer Period Statement PDF (statutory alternative to prohibited consolidated tax invoices). */
 export function buildCustomerStatementPdf(statement: any): Buffer {
   const period = statement.period || {};

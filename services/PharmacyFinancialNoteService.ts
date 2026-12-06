@@ -33,6 +33,8 @@ import { enqueueEinvoiceOutboxJob } from "./PharmacyComplianceService.ts";
 import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { supplierPurchaseBalance } from "./PharmacySettlementService.ts";
+import { assertAccountingDateOpen } from "./PharmacyAccountingPeriodService.ts";
+import { recordSupplierNoteItcAdjustmentInTransaction } from "./PharmacyItcService.ts";
 
 type Scope = Awaited<ReturnType<typeof purchaseScope>>;
 const commandScope = (scope: Scope) => `pharmacy-financial-note:${scope.organizationId}:${scope.locationId}`;
@@ -262,6 +264,11 @@ export async function issueFinancialNote(req: FastifyRequest) {
         const issuedAt = new Date();
         const timezone = await getLocationTimezone(scope.locationId);
         const todayKey = locationDateKey(issuedAt, timezone);
+        if (sourceDate > todayKey) {
+          throw new CommandError(400, "Note source date cannot be in the future");
+        }
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: issuedAt, session, actorId: scope.actorId, reference: "financial_note_issue" });
+        await assertAccountingDateOpen({ organizationId: scope.organizationId, locationId: scope.locationId, date: new Date(`${sourceDate}T12:00:00Z`), session, actorId: scope.actorId, reference: sourceDate });
         if (sourceDate > todayKey) {
           throw new CommandError(400, "Financial note date cannot be in the future");
         }
@@ -541,6 +548,29 @@ export async function issueFinancialNote(req: FastifyRequest) {
                 session,
               );
             }
+          }
+          if (taxTreatment === "gst_adjusted" && issuer.registration === "regular" && (cgstPaise + sgstPaise + utgstPaise + igstPaise) > 0) {
+            await recordSupplierNoteItcAdjustmentInTransaction(
+              {
+                organizationId: scope.organizationId,
+                locationId: scope.locationId,
+                actorId: scope.actorId,
+                financialNoteId: noteId,
+                noteKind,
+                supplierId: party._id,
+                supplierGstin: party.gstin || undefined,
+                noteNumber: numbering.noteNumber,
+                invoiceDate: sourceDate,
+                relatedPurchaseId: purchase?._id,
+                taxablePaise: baseAmountPaise,
+                cgstPaise,
+                sgstPaise,
+                utgstPaise,
+                igstPaise,
+                reason,
+              },
+              session,
+            );
           }
         }
 

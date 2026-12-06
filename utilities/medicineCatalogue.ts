@@ -63,10 +63,11 @@ export function assertMedicineBodyTypes(input: unknown) {
   for (const key of ["stockQuantity", "price", "costPrice", "reorderLevel", "gstRate", "expectedUnitVersion"]) {
     if (body[key] !== undefined && (typeof body[key] !== "number" || !Number.isFinite(body[key]))) throw new CommandError(400, `${key} must be a finite number`);
   }
-  for (const key of ["name", "genericName", "manufacturer", "strength", "rackLocation", "category", "scheduleType", "hsnCode", "expiryDate", "batchNumber"]) {
+  for (const key of ["name", "genericName", "composition", "manufacturer", "marketer", "supplierName", "dosageFormText", "packSizeText", "strength", "rackLocation", "category", "scheduleType", "hsnCode", "expiryDate", "batchNumber"]) {
     if (body[key] !== undefined && typeof body[key] !== "string") throw new CommandError(400, `${key} must be a string`);
   }
   if (body.barcodes !== undefined) normalizeBarcodes(body.barcodes);
+  if (body.packBarcodes !== undefined) normalizePackBarcodes(body.packBarcodes);
   if (body.wholesalePricing !== undefined) {
     if (!body.wholesalePricing || typeof body.wholesalePricing !== "object" || Array.isArray(body.wholesalePricing)) throw new CommandError(400, "Wholesale pricing must be an object");
     const pricing = body.wholesalePricing as Record<string, unknown>;
@@ -104,9 +105,38 @@ export function normalizeUnitDefinition(input: unknown, version: number) {
   if (outer && (!MEDICINE_PACK_UNITS.includes(unit.outerPackUnit as typeof MEDICINE_PACK_UNITS[number]) || unit.outerPackUnit === unit.packUnit || unit.outerPackUnit === unit.baseUnit || !Number.isSafeInteger(unit.packsPerOuter) || unit.packsPerOuter! < 2 || toBaseUnits(unit.packsPerOuter!, unit.unitsPerPack!) > 1_000_000)) throw new CommandError(400, "Record a distinct outer pack and an exact whole factor of at least two; at most 1,000,000 base units per outer pack");
   return { version, baseUnit: unit.baseUnit as typeof MEDICINE_BASE_UNITS[number], packUnit: unit.packUnit as typeof MEDICINE_PACK_UNITS[number], unitsPerPack: unit.unitsPerPack!, ...(outer ? { outerPackUnit: unit.outerPackUnit as typeof MEDICINE_PACK_UNITS[number], packsPerOuter: unit.packsPerOuter! } : {}) };
 }
+export function normalizePackBarcodes(input: unknown) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new CommandError(400, "Pack barcodes must be an object");
+  }
+  const row = input as Record<string, unknown>;
+  const out: { baseBarcode?: string; packBarcode?: string; outerPackBarcode?: string } = {};
+  for (const key of ["baseBarcode", "packBarcode", "outerPackBarcode"] as const) {
+    if (row[key] !== undefined && row[key] !== "") {
+      out[key] = normalizeBarcodes([row[key]])[0];
+    }
+  }
+  const vals = Object.values(out);
+  if (new Set(vals).size !== vals.length) {
+    throw new CommandError(400, "Pack-tier barcodes (base, pack, outer pack) must be distinct");
+  }
+  return out;
+}
+
 export function catalogueFields(body: Record<string, unknown>) {
   const result: Record<string, unknown> = {};
-  for (const [key, max] of [["name", 200], ["genericName", 500], ["manufacturer", 200], ["strength", 80], ["rackLocation", 60]] as const) if (body[key] !== undefined) {
+  for (const [key, max] of [
+    ["name", 200],
+    ["genericName", 500],
+    ["composition", 500],
+    ["manufacturer", 200],
+    ["marketer", 200],
+    ["supplierName", 200],
+    ["dosageFormText", 100],
+    ["packSizeText", 200],
+    ["strength", 80],
+    ["rackLocation", 60],
+  ] as const) if (body[key] !== undefined) {
     const value = body[key];
     if (typeof value !== "string" || value.trim().length > max || key === "rackLocation" && /[\p{Cc}\p{Cf}]/u.test(value) || ["name", "genericName"].includes(key) && !value.trim()) throw new CommandError(400, `Invalid ${key}`);
     result[key] = value.trim();
@@ -119,7 +149,14 @@ export function catalogueFields(body: Record<string, unknown>) {
     if (!Number.isSafeInteger(body.reorderLevel) || (body.reorderLevel as number) < 0) throw new CommandError(400, "Reorder level must be a non-negative safe integer");
     result.reorderLevel = body.reorderLevel;
   }
-  if (body.barcodes !== undefined) result.barcodes = normalizeBarcodes(body.barcodes);
+  const explicitBarcodes = body.barcodes !== undefined ? normalizeBarcodes(body.barcodes) : undefined;
+  const packBarcodes = body.packBarcodes !== undefined ? normalizePackBarcodes(body.packBarcodes) : undefined;
+  if (packBarcodes !== undefined) result.packBarcodes = packBarcodes;
+  if (explicitBarcodes !== undefined || (packBarcodes && Object.values(packBarcodes).length)) {
+    const merged = [...new Set([...(explicitBarcodes || []), ...Object.values(packBarcodes || {})])];
+    if (merged.length > 20) throw new CommandError(400, "Each product supports up to 20 barcode aliases");
+    result.barcodes = merged;
+  }
   if (body.wholesalePricing !== undefined) {
     const pricing = body.wholesalePricing as Record<string, unknown>;
     const normalized: Record<string, unknown> = {};

@@ -15,6 +15,7 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 import { purchaseScope } from "../services/PharmacyPurchaseDraftService.ts";
 import { object, identifier, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
+import { medicineSearchFilter } from "../utilities/pharmacySearch.ts";
 import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { postCounterInvoice, postCounterQuote, getCounterInvoice } from "./pharmacySales.ts";
@@ -36,9 +37,9 @@ export function externalPrescriptionController(action: "list" | "read" | "bill" 
         return getCounterInvoice(req, reply);
       }
       if (action === "products") {
-        const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100), escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100).trim();
         const [rows, location, org, taxProfile, canDispense] = await Promise.all([
-          Medicine.find({ locationId: scope.locationId, deletedAt: null, ...(search ? { $or: [{ name: new RegExp(`^${escaped}`, "i") }, { genericName: new RegExp(`^${escaped}`, "i") }] } : {}) }).select("name genericName scheduleType requiresScheduleC unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).lean(),
+          Medicine.find({ locationId: scope.locationId, deletedAt: null, ...(search ? medicineSearchFilter(search) : {}) }).select("name genericName strength manufacturer marketer scheduleType requiresScheduleC unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).maxTimeMS(3000).lean(),
           Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
           Organization.findById(scope.organizationId).select("workspaceProfile").lean(),
           PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").lean(),
@@ -60,7 +61,7 @@ export function externalPrescriptionController(action: "list" | "read" | "bill" 
             stateCode: taxProfile?.stateCode,
           }).eligible;
         });
-        return reply.send(successResponse({ items: items.map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, scheduleType: row.scheduleType, baseUnit: row.unitDefinition!.baseUnit, unitVersion: row.unitDefinition!.version, dispensingRevision: row.dispensingRevision })) }));
+        return reply.send(successResponse({ items: items.map(row => ({ id: String(row._id), name: row.name, genericName: row.genericName, strength: row.strength || "", manufacturer: row.manufacturer || "", marketer: (row as any).marketer || "", scheduleType: row.scheduleType, baseUnit: row.unitDefinition!.baseUnit, packUnit: row.unitDefinition!.packUnit, unitsPerPack: row.unitDefinition!.unitsPerPack, unitVersion: row.unitDefinition!.version, dispensingRevision: row.dispensingRevision })) }));
       }
       if (action === "list") {
         const rows = await PharmacyExternalPrescription.find({ organizationId: scope.organizationId, locationId: scope.locationId, ...(query.cursor ? { _id: { $lt: identifier(query.cursor) } } : {}) }).select("+evidenceCiphertext").sort({ _id: -1 }).limit(26);

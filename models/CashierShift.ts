@@ -49,8 +49,34 @@ const CashierShiftSchema = new Schema(
     },
     actualCashCounted: { type: Number, required: function (this: { status?: string }) { return this.status === "closed"; } },
     cashVariance: { type: Number, required: function (this: { status?: string }) { return this.status === "closed"; } },
+    countedCashPaise: { type: Number, min: 0, validate: Number.isSafeInteger },
+    cashVariancePaise: { type: Number, validate: Number.isSafeInteger },
     varianceReason: { type: String, default: "" },
     handoverNotes: { type: String, default: "" },
+    varianceResolutionStatus: {
+      type: String,
+      enum: ["balanced", "pending_supervisor", "resolved"],
+      default: "balanced",
+    },
+    varianceResolution: {
+      type: new Schema(
+        {
+          resolutionType: {
+            type: String,
+            enum: ["shortage_recovered", "excess_deposited", "approved_write_off", "count_reconciled"],
+            required: true,
+          },
+          referenceNumber: { type: String, trim: true, maxlength: 120 },
+          cashEventId: { type: Schema.Types.ObjectId, ref: "PharmacyCashEvent" },
+          notes: { type: String, trim: true, maxlength: 500 },
+          resolvedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          resolvedByName: { type: String, trim: true, maxlength: 120, required: true },
+          resolvedAt: { type: Date, required: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     status: { type: String, enum: ["active", "closed"], default: "closed", index: true },
   },
   { timestamps: true }
@@ -69,12 +95,32 @@ CashierShiftSchema.pre("validate", function () {
 const openingFacts = ["kind", "organizationId", "locationId", "cashierId", "cashierName", "drawerCode", "openingFloatPaise", "organizationName", "locationName", "currency", "timezone", "shiftDate", "startedAt", "collectionBasis", "pharmacyOfflineOwner"];
 CashierShiftSchema.pre("save", async function () {
   if (this.isNew) return;
-  const prior = await mongoose.model("CashierShift").findById(this._id).select("status").session(this.$session()).lean() as { status?: string } | null;
-  if (prior?.status === "closed" || openingFacts.some(path => this.isModified(path))) throw new CommandError(409, "Drawer opening facts and closed reports are immutable");
+  const prior = await mongoose.model("CashierShift").findById(this._id).select("status varianceResolutionStatus").session(this.$session()).lean() as { status?: string; varianceResolutionStatus?: string } | null;
+  if (prior?.status === "closed") {
+    const modified = this.modifiedPaths();
+    const onlyResolution =
+      prior.varianceResolutionStatus === "pending_supervisor" &&
+      this.varianceResolutionStatus === "resolved" &&
+      modified.every(p => p === "varianceResolutionStatus" || p === "varianceResolution" || p.startsWith("varianceResolution.") || p === "updatedAt");
+    if (!onlyResolution) {
+      throw new CommandError(409, "Drawer opening facts and closed reports are immutable");
+    }
+    return;
+  }
+  if (openingFacts.some(path => this.isModified(path))) throw new CommandError(409, "Drawer opening facts and closed reports are immutable");
 });
 for (const op of ["updateOne", "updateMany", "findOneAndUpdate", "replaceOne", "findOneAndReplace", "deleteOne", "deleteMany", "findOneAndDelete"] as const) CashierShiftSchema.pre(op, function () {
   const update = this.getUpdate() as Record<string, any> | null;
   const filter = this.getFilter();
+  if (["updateOne", "findOneAndUpdate"].includes(op) && update && filter.kind === "drawer" && filter.status === "closed" &&
+      filter.varianceResolutionStatus === "pending_supervisor" &&
+      Object.keys(update).every(key => key === "$set" || key === "$inc") &&
+      Object.keys(update.$set || {}).every(key => key === "varianceResolutionStatus" || key === "varianceResolution") &&
+      update.$set?.varianceResolutionStatus === "resolved" && Boolean(update.$set?.varianceResolution) &&
+      (!update.$inc || Object.keys(update.$inc).every(key => key === "__v")) &&
+      this.getOptions().session?.inTransaction()) {
+    return;
+  }
   if (["updateOne", "findOneAndUpdate"].includes(op) && update && Object.keys(update).every(key => ["$inc", "$set", "$unset"].includes(key)) &&
       Object.keys(update.$inc || {}).every(key => ["revision", "__v"].includes(key)) && update.$inc?.revision === 1 && update.$inc?.__v === 1 &&
       Object.keys(update.$set || {}).every(key => key === "pharmacyOfflineOwner") && Object.keys(update.$unset || {}).every(key => key === "pharmacyOfflineOwner") &&

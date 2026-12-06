@@ -54,6 +54,7 @@ import {
   closeTill,
   getTillHistory,
 } from "../controllers/cashierShift.ts";
+import { getOrganizationProductCatalogue } from "../controllers/billingProductCatalogue.ts";
 
 export default async function billingRoutes(app: FastifyInstance) {
   const checkSaaSPermission = checkAnyPermission("MANAGE_ORGANIZATION");
@@ -92,6 +93,7 @@ export default async function billingRoutes(app: FastifyInstance) {
   // ─── Commercial SaaS Plans & Subscriptions ─────────────────────
   // Public Plans Listing
   app.get("/api/billing/plans", getSaaSPlans);
+  app.get("/api/billing/plans/for-organization", manageSaaS, getOrganizationProductCatalogue);
   app.post("/api/billing/quote", { preHandler: [...manageSaaS.preHandler, denyRoles("patient", "family_member", "guest")], schema: productQuoteSchema }, quoteProductsController);
 
   // Authenticated Organization Subscription & Usage

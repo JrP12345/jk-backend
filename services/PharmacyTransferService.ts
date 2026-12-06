@@ -29,15 +29,30 @@ import { transferInput, type TransferAction } from "../schemas/pharmacyTransfers
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
 import { validateCapturedLot } from "../utilities/pharmacyLot.ts";
-import { resolveJurisdictionTaxMode, resolvePharmacyDocumentKind, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
+import { resolveEffectiveMedicineTax, resolveJurisdictionTaxMode, resolvePharmacyDocumentKind, validatePharmacyProfile } from "../utilities/pharmacyTax.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
+import { isOrdinaryCounterSchedule } from "../utilities/pharmacyControlledPolicy.ts";
+import { medicineSearchFilter } from "../utilities/pharmacySearch.ts";
 import { normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import { pinActivePharmacyLocation, pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { buildB2bInvoicePdf, buildDeliveryChallanPdf } from "../utilities/b2bInvoicePdf.ts";
 import { evaluateCompliancePolicy, assertMandatoryRegistrationForCompliance, validateDispatchPartBCompleteness } from "../utilities/pharmacyCompliance.ts";
-import { getDocumentNicEwbJson, getWholesaleInvoiceNicEinvoiceJson, recordManualDocumentEwayBill, recordManualWholesaleInvoiceIrn, generateDocumentEwayBill, generateOrRetryWholesaleIrn, reconcileWholesaleInvoiceIrn } from "./PharmacyComplianceService.ts";
+import {
+  cancelDocumentEwayBill,
+  cancelWholesaleInvoiceIrn,
+  extendDocumentEwayBill,
+  generateDocumentEwayBill,
+  generateOrRetryWholesaleIrn,
+  getDocumentNicEwbJson,
+  getWholesaleInvoiceNicEinvoiceJson,
+  reconcileDocumentEwayBill,
+  reconcileWholesaleInvoiceIrn,
+  recordManualDocumentEwayBill,
+  recordManualWholesaleInvoiceIrn,
+  updateDocumentEwayBillPartB,
+} from "./PharmacyComplianceService.ts";
 import { updateDocumentDispatch } from "./PharmacyDispatchService.ts";
 
 const fail = (message = "Transfer changed or its approved product/lot evidence needs review") => new CommandError(409, message);
@@ -58,7 +73,7 @@ function lotFacts(lot: any) {
 }
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 async function requireRestrictedTransferReview(medicine: any, organizationId: string, locationId: string, actorId: string) {
-  if (medicine.scheduleType === "general") return;
+  if (isOrdinaryCounterSchedule(medicine.scheduleType)) return;
   if (!["schedule_h", "schedule_h1"].includes(medicine.scheduleType) || !Number.isSafeInteger(medicine.dispensingRevision) || medicine.dispensingRevision < 1 || medicine.dispensingReview?.scheduleType !== medicine.scheduleType ||
       !genuineDetail(medicine.dispensingReview?.reviewReference) || !medicine.dispensingReview?.confirmedAt || !medicine.dispensingReview?.confirmedBy) throw fail("Restricted transfer requires current reviewed product classification");
   const member = await OrgMember.findOneAndUpdate({ organizationId, userId: actorId, role: { $nin: ["patient", "family_member", "guest"] },
@@ -186,16 +201,16 @@ async function issueTransferComplianceDocuments(params: {
   }
 
   const unitCostPaise = Math.round(lot.costBasis.totalPaise / lot.costBasis.receivedBaseUnits);
-  const gstRateNum = Number(source.gstRate ?? lot.gstRate ?? 0);
+  const dispatchDateKey = locationDateKey(issuedAt || new Date(), await getLocationTimezone(sourceBranch));
+  const effectiveTax = resolveEffectiveMedicineTax(source, dispatchDateKey);
+  const gstRateNum = effectiveTax.gstRate;
   const gstRateBps = Math.round(gstRateNum * 100);
-  const hsnCode = String(source.hsnCode || lot.hsnCode || "3004");
+  const hsnCode = effectiveTax.hsnCode;
   const jurisdiction = resolveJurisdictionTaxMode(srcProfile.stateCode, dstProfile.stateCode, srcProfile.registration);
   const isInterstate = jurisdiction.isInterstate;
   const taxMode = jurisdiction.taxMode;
-  const classification = source.taxClassification;
-  if (!classification?.confirmedAt || !classification.confirmedBy || !classification.reviewReference || classification.hsnCode !== hsnCode || classification.gstRate !== gstRateNum || !["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(classification.treatment) || !/^[A-Z]{3}$/.test(classification.unitCode || "")) throw fail("Review product HSN, GST and unit classification before transfer dispatch");
-  const lineTaxTreatment = classification.treatment;
-  const lineUnitCode = classification.unitCode;
+  const lineTaxTreatment = effectiveTax.treatment;
+  const lineUnitCode = effectiveTax.unitCode;
   const transferDocKind = resolvePharmacyDocumentKind(srcProfile.registration, [lineTaxTreatment]);
   const calc = calculatePharmacyDocument({
     policy: PHARMACY_CALCULATION_POLICY,
@@ -614,7 +629,14 @@ export async function transferCompliance(req: FastifyRequest, transferId: string
   }
   if (operation === "einvoice_json" && targetKind === "invoice") return getWholesaleInvoiceNicEinvoiceJson(req, id);
   if (operation === "ewb_json") return getDocumentNicEwbJson(req, targetKind, id);
-  if (transfer.status !== "approved") throw fail("Transfer clearance can be edited only before physical dispatch");
+  const inTransitAllowed = ["ewb_reconcile", "ewb_part_b", "ewb_extend"].includes(operation);
+  if (inTransitAllowed) {
+    if (!["approved", "in_transit"].includes(transfer.status)) {
+      throw fail("Transfer E-Way Bill Part B, reconciliation, or validity extension requires an approved or in-transit transfer");
+    }
+  } else if (transfer.status !== "approved") {
+    throw fail("Transfer clearance can be edited only before physical dispatch");
+  }
   if (operation === "dispatch") {
     const status = (req.body as any)?.status;
     if (status && !["not_dispatched", "packed"].includes(status)) throw fail("Use the transfer dispatch stage to move stock");
@@ -624,7 +646,12 @@ export async function transferCompliance(req: FastifyRequest, transferId: string
   if (operation === "ewb_manual") return recordManualDocumentEwayBill(req, targetKind, id);
   if (operation === "irn_generate" && targetKind === "invoice") return generateOrRetryWholesaleIrn(req, id);
   if (operation === "irn_reconcile" && targetKind === "invoice") return reconcileWholesaleInvoiceIrn(req, id);
+  if (operation === "irn_cancel" && targetKind === "invoice") return cancelWholesaleInvoiceIrn(req, id);
   if (operation === "ewb_generate") return generateDocumentEwayBill(req, targetKind, id);
+  if (operation === "ewb_reconcile") return reconcileDocumentEwayBill(req, targetKind, id);
+  if (operation === "ewb_part_b") return updateDocumentEwayBillPartB(req, targetKind, id);
+  if (operation === "ewb_extend") return extendDocumentEwayBill(req, targetKind, id);
+  if (operation === "ewb_cancel") return cancelDocumentEwayBill(req, targetKind, id);
   throw new CommandError(400, "Unsupported transfer compliance operation");
 }
 
@@ -827,9 +854,13 @@ export async function pharmacyTransferDocument(req: FastifyRequest, transferId: 
 export async function transferProducts(req: FastifyRequest, locationId: string, search: unknown = "") {
   const scope = await authority(req, locationId);
   if (typeof search !== "string" || search.length > 100) throw new CommandError(400, "Search up to 100 characters within one branch");
-  const pattern = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-  const rows = await Medicine.find({ locationId: scope.locationId, deletedAt: null, $or: [{ name: pattern }, { genericName: pattern }, { barcodes: search.trim() }] }).select("name genericName manufacturer strength category scheduleType unitDefinition stockQuantity").sort({ _id: -1 }).limit(20).maxTimeMS(5000).lean();
-  return { locationId: scope.locationId, items: rows.map(row => ({ id: String(row._id), name: row.name, identity: [row.genericName, row.strength, row.manufacturer].filter(Boolean).join(" / "), stockQuantity: row.stockQuantity, unit: row.unitDefinition?.baseUnit || null })) };
+  const term = search.trim();
+  const rows = await Medicine.find({
+    locationId: scope.locationId,
+    deletedAt: null,
+    ...(term ? (/^[A-Za-z0-9._/-]{6,64}$/.test(term) && /\d/.test(term) ? { $or: [{ barcodes: term }, medicineSearchFilter(term)] } : medicineSearchFilter(term)) : {}),
+  }).select("name genericName manufacturer marketer strength category scheduleType unitDefinition stockQuantity").sort({ _id: -1 }).limit(20).maxTimeMS(5000).lean();
+  return { locationId: scope.locationId, items: rows.map(row => ({ id: String(row._id), name: row.name, identity: [row.genericName, row.strength, row.manufacturer || row.marketer].filter(Boolean).join(" / "), stockQuantity: row.stockQuantity, unit: row.unitDefinition?.baseUnit || null })) };
 }
 export async function transferSourceLots(req: FastifyRequest, locationId: string, medicineId: string, cursor?: string) {
   const scope = await authority(req, locationId);

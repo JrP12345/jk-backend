@@ -8,6 +8,10 @@ import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts"
 import { receivePharmacyStockInTransaction, requireReceiptIndexes } from "../services/PharmacyStockReceiptService.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
 import { catalogueFields, normalizeBarcodes, normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { medicineSearchAnchor, normalizeMedicineSearch } from "../utilities/medicineSearchIndex.ts";
+import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
+import { assertDpcoCeilingCompliance } from "../services/PharmacyDpcoService.ts";
+import { Location } from "../models/Location.ts";
 import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { pinActivePharmacyLocation, pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { COUNTER_PRODUCT_FIELDS, counterProduct } from "../utilities/pharmacyCounterProduct.ts";
@@ -63,6 +67,7 @@ export async function assignPharmacyBarcodes(req: FastifyRequest, reply: Fastify
       medicineId?: unknown;
       barcode?: unknown;
       mode?: unknown;
+      tier?: unknown;
       medicineIds?: unknown;
       prefix?: unknown;
     };
@@ -71,10 +76,21 @@ export async function assignPharmacyBarcodes(req: FastifyRequest, reply: Fastify
     const access = await checkLocationAccess(req, locationId);
     if (!access.allowed) return reply.code(access.statusCode).send(errorResponse(access.message));
 
+    if (body.mode === "suggest") {
+      const prefix = typeof body.prefix === "string" && body.prefix.trim() ? body.prefix.trim().toUpperCase() : "EKV";
+      if (!/^[A-Z0-9]{2,6}$/.test(prefix)) throw new CommandError(400, "Barcode prefix must be 2 to 6 uppercase letters or digits");
+      const suggested = await withTransaction(async session => {
+        requireStockTransaction(session);
+        return generateUniqueStoreBarcode(locationId, prefix, new Set<string>(), session);
+      });
+      return reply.code(200).send(successResponse({ barcode: suggested }, "Suggested unique store barcode"));
+    }
+
     if (typeof body.medicineId === "string") {
       if (!mongoose.Types.ObjectId.isValid(body.medicineId)) throw new CommandError(400, "Invalid medicine ID");
       const [code] = normalizeBarcodes([body.barcode]);
       const mode = body.mode === "primary" ? "primary" : "append";
+      const tier = body.tier === "baseBarcode" || body.tier === "packBarcode" || body.tier === "outerPackBarcode" ? body.tier : undefined;
       const result = await withTransaction(async session => {
         requireStockTransaction(session);
         const medicine = await Medicine.findOne({ _id: body.medicineId, locationId, deletedAt: null }).session(session);
@@ -83,13 +99,27 @@ export async function assignPharmacyBarcodes(req: FastifyRequest, reply: Fastify
         if (!rec.allowed) throw new CommandError(rec.statusCode, rec.message);
         const conflict = await Medicine.findOne({ _id: { $ne: medicine._id }, locationId, deletedAt: null, barcodes: code }).select("name").session(session).lean();
         if (conflict) throw new CommandError(409, `Barcode ${code} is already assigned to ${conflict.name}`);
+        const orgLocIds = await Location.find({ organizationId: access.organizationId, _id: { $ne: medicine.locationId } }).select("_id").session(session).lean();
+        const orgDuplicateCount = orgLocIds.length
+          ? await Medicine.countDocuments({ locationId: { $in: orgLocIds.map(l => l._id) }, deletedAt: null, barcodes: code }).session(session)
+          : 0;
         const existing = (medicine.barcodes || []).filter((item: string) => item !== code);
         const updated = mode === "primary" ? [code, ...existing] : [...existing, code];
         if (updated.length > 20) throw new CommandError(400, "Each product supports up to 20 barcode aliases");
         medicine.barcodes = updated;
+        if (tier) {
+          const nextPackBarcodes = { ...((medicine as any).packBarcodes || {}), [tier]: code };
+          medicine.set("packBarcodes", nextPackBarcodes);
+        }
         await medicine.save({ session });
         await pinActivePharmacyLocation(locationId, session, true, false);
-        return { id: String(medicine._id), name: medicine.name, barcodes: updated };
+        return {
+          id: String(medicine._id),
+          name: medicine.name,
+          barcodes: updated,
+          ...((medicine as any).packBarcodes ? { packBarcodes: (medicine as any).packBarcodes } : {}),
+          orgDuplicateCount,
+        };
       });
       return reply.code(200).send(successResponse(result, "Barcode assigned"));
     }
@@ -156,7 +186,9 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     const metadata = catalogueFields({
       name: raw.name,
       genericName: raw.genericName,
+      ...(raw.composition !== undefined ? { composition: raw.composition } : {}),
       ...(raw.manufacturer !== undefined ? { manufacturer: raw.manufacturer } : {}),
+      ...(raw.marketer !== undefined ? { marketer: raw.marketer } : {}),
       ...(raw.strength !== undefined ? { strength: raw.strength } : {}),
       ...(raw.rackLocation !== undefined ? { rackLocation: raw.rackLocation } : {}),
       ...(raw.category !== undefined ? { category: raw.category } : {}),
@@ -170,6 +202,14 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     const gstRate = raw.gstRate === undefined ? 5 : Number(raw.gstRate);
     if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) throw new CommandError(400, "GST rate must be between 0 and 100");
     inclusiveTax(0, gstRate);
+    await assertDpcoCeilingCompliance({
+      organizationId: access.organizationId,
+      genericName: String(metadata.genericName || raw.genericName),
+      strength: metadata.strength ? String(metadata.strength) : undefined,
+      dosageForm: metadata.category ? String(metadata.category) : undefined,
+      unitSellingPaiseInclTax: pricePaise,
+      gstRatePercent: gstRate,
+    });
     const taxTreatment = raw.taxTreatment ? String(raw.taxTreatment) : gstRate === 0 ? "nil_rated" : "taxable";
     if (!["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(taxTreatment) || (taxTreatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
       throw new CommandError(400, "Tax treatment and GST rate must match");
@@ -232,6 +272,14 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       if (barcodeList?.length) {
         const conflict = await Medicine.findOne({ locationId, deletedAt: null, barcodes: { $in: barcodeList } }).select("name").session(session).lean();
         if (conflict) throw new CommandError(409, `A barcode is already assigned to ${conflict.name} at this branch`);
+      } else {
+        const normName = normalizeMedicineSearch(String(metadata.name));
+        const candidates = await Medicine.find({ locationId, deletedAt: null, "searchIndex.name.grams": medicineSearchAnchor(normName), "searchIndex.name.value": normName })
+          .select("name genericName manufacturer marketer strength category unitDefinition").limit(100).session(session).lean();
+        const nextId = catalogueIdentity({ ...metadata, unitDefinition });
+        if (candidates.length === 100 || candidates.some(row => catalogueIdentity(row) === nextId)) {
+          throw new CommandError(409, "A barcode-free product with this identity and pack already exists at this branch");
+        }
       }
 
       const now = new Date();

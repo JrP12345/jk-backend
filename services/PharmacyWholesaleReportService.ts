@@ -1,10 +1,14 @@
 import { Invoice } from "../models/Invoice.ts";
 import { InvoiceCreditNote } from "../models/InvoiceCreditNote.ts";
+import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { PharmacyCreditNoteCompliance } from "../models/PharmacyCreditNoteCompliance.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
 import { PharmacyFinancialNote } from "../models/PharmacyFinancialNote.ts";
 import { PharmacyFinancialNoteCompliance } from "../models/PharmacyFinancialNoteCompliance.ts";
+import { PharmacyParty } from "../models/PharmacyParty.ts";
+import { PharmacyPurchaseReturn } from "../models/PharmacyPurchaseReturn.ts";
+import { PharmacyPurchaseReturnCompliance } from "../models/PharmacyPurchaseReturnCompliance.ts";
 import { PharmacyReturn } from "../models/PharmacyReturn.ts";
 import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
 import { PharmacyDeliveryChallan } from "../models/PharmacyDeliveryChallan.ts";
@@ -117,26 +121,24 @@ async function loadReconciledCreditNotes(params: {
   const invoiceIds = Array.from(new Set(rawNotes.map(n => n.invoiceId)));
   const returnIds = Array.from(new Set(rawNotes.map(n => n.returnId)));
   const noteIds = rawNotes.map(n => n._id);
-  const [invoices, returns, compRows] = await Promise.all([
-    Invoice.find({ ...params.owner, _id: { $in: invoiceIds }, kind: "pharmacy", deletedAt: null })
-      .select("documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
-      .limit(params.limit + 1)
-      .maxTimeMS(5000)
-      .session(params.session)
-      .lean(),
-    PharmacyReturn.find({ ...params.owner, _id: { $in: returnIds } })
-      .select("invoiceId disposition lines")
-      .limit(params.limit + 1)
-      .maxTimeMS(5000)
-      .session(params.session)
-      .lean(),
-    PharmacyCreditNoteCompliance.find({ ...params.owner, creditNoteId: { $in: noteIds } })
-      .select("creditNoteId status")
-      .limit(params.limit + 1)
-      .maxTimeMS(5000)
-      .session(params.session)
-      .lean(),
-  ]);
+  const invoices = await Invoice.find({ ...params.owner, _id: { $in: invoiceIds }, kind: "pharmacy", deletedAt: null })
+    .select("documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  const returns = await PharmacyReturn.find({ ...params.owner, _id: { $in: returnIds } })
+    .select("invoiceId disposition lines")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  const compRows = await PharmacyCreditNoteCompliance.find({ ...params.owner, creditNoteId: { $in: noteIds } })
+    .select("creditNoteId status")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
 
   const invMap = new Map(invoices.map(inv => [String(inv._id), inv]));
   const retMap = new Map(returns.map(ret => [String(ret._id), ret]));
@@ -217,13 +219,245 @@ async function loadReconciledCreditNotes(params: {
   return out;
 }
 
+async function loadOptionAPurchaseReturnOutwardSupplies(params: {
+  owner: { organizationId: string; locationId: string };
+  dates: { $gte: Date; $lte: Date };
+  session: any;
+  sellerStateCode: string;
+  limit: number;
+}): Promise<Gstr1SourceInvoice[]> {
+  const returns = await PharmacyPurchaseReturn.find({
+    ...params.owner,
+    circularMode: "circular_72_option_a_tax_invoice",
+    createdAt: params.dates,
+  })
+    .select("supplierId circularDocumentNumber createdAt lines expectedCreditPaise")
+    .sort({ _id: 1 })
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  requireReportBound(returns, params.limit);
+  if (!returns.length) return [];
+
+  const returnIds = returns.map((r: any) => r._id);
+  const supplierIds = Array.from(new Set(returns.map((r: any) => r.supplierId)));
+  const medicineIds = Array.from(
+    new Set((returns as any[]).flatMap(r => (r.lines || []).map((l: any) => l.medicineId)).filter(Boolean)),
+  );
+  const compRows = await PharmacyPurchaseReturnCompliance.find({
+    ...params.owner,
+    purchaseReturnId: { $in: returnIds },
+    circularMode: "circular_72_option_a_tax_invoice",
+  })
+    .select("purchaseReturnId documentNumber taxablePaise cgstPaise sgstPaise utgstPaise igstPaise gstRate supplyType dispatch")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  const parties = await PharmacyParty.find({ organizationId: params.owner.organizationId, _id: { $in: supplierIds } })
+    .select("name gstin stateCode licence.stateCode")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
+  const medicines = medicineIds.length
+    ? await Medicine.find({ _id: { $in: medicineIds }, locationId: params.owner.locationId })
+        .select("name hsnSacCode gstRate unitDefinition.baseUnitCode")
+        .limit(params.limit + 1)
+        .maxTimeMS(5000)
+        .session(params.session)
+        .lean()
+    : [];
+  const compMap = new Map((compRows as any[]).map(c => [String(c.purchaseReturnId), c]));
+  const partyMap = new Map((parties as any[]).map(p => [String(p._id), p]));
+  const medMap = new Map((medicines as any[]).map(m => [String(m._id), m]));
+
+  const out: Gstr1SourceInvoice[] = [];
+  for (const pr of returns as any[]) {
+    const comp = compMap.get(String(pr._id));
+    if (!comp || !Number.isSafeInteger(comp.taxablePaise) || comp.taxablePaise <= 0) continue;
+    const party = partyMap.get(String(pr.supplierId));
+    const prLines = Array.isArray(pr.lines) && pr.lines.length ? pr.lines : [{ quantity: 0, expectedCreditPaise: pr.expectedCreditPaise || 1 }];
+    const weights = prLines.map((l: any) => BigInt(Math.max(1, l.expectedCreditPaise || l.quantity || 1)));
+    const bases = distributePaise(comp.taxablePaise, weights);
+    const cgsts = distributePaise(comp.cgstPaise ?? 0, weights);
+    const sgsts = distributePaise(comp.sgstPaise ?? 0, weights);
+    const utgsts = distributePaise(comp.utgstPaise ?? 0, weights);
+    const igsts = distributePaise(comp.igstPaise ?? 0, weights);
+    const cgstPaise = comp.cgstPaise ?? 0;
+    const sgstPaise = comp.sgstPaise ?? 0;
+    const utgstPaise = comp.utgstPaise ?? 0;
+    const igstPaise = comp.igstPaise ?? 0;
+    const pos = String(comp.dispatch?.shippingStateCode || party?.stateCode || party?.licence?.stateCode || params.sellerStateCode || "").trim();
+    const isInterstate = comp.supplyType ? comp.supplyType === "inter_state" || comp.supplyType === "interstate" : Boolean(params.sellerStateCode && pos && params.sellerStateCode !== pos);
+    const defaultRate = typeof comp.gstRate === "number" ? comp.gstRate : 0;
+    out.push({
+      id: String(pr._id),
+      invoiceNumber: comp.documentNumber || pr.circularDocumentNumber || `PR-${String(pr._id).slice(-8).toUpperCase()}`,
+      invoiceSeries: "PR-TAX",
+      issuedAt: pr.createdAt,
+      documentVersion: 4,
+      invoiceType: "B2B",
+      status: "completed",
+      placeOfSupply: pos,
+      isInterstate,
+      customerName: party?.name || "Supplier",
+      customerGstin: party?.gstin ? String(party.gstin).trim().toUpperCase() : undefined,
+      reverseCharge: false,
+      payablePaise: comp.taxablePaise + cgstPaise + sgstPaise + utgstPaise + igstPaise,
+      baseAmountPaise: comp.taxablePaise,
+      cgstPaise,
+      sgstPaise,
+      utgstPaise,
+      igstPaise,
+      roundOffPaise: 0,
+      lines: prLines.map((l: any, idx: number) => {
+        const med = l.medicineId ? medMap.get(String(l.medicineId)) : undefined;
+        const ratePct = typeof comp.gstRate === "number" ? comp.gstRate : typeof med?.gstRate === "number" ? med.gstRate : defaultRate;
+        return {
+          hsnCode: String(med?.hsnSacCode || "3004"),
+          description: String(med?.name || "Circular 72(A) Return Supply"),
+          unitCode: String(med?.unitDefinition?.baseUnitCode || "OTH"),
+          quantity: Number(l.quantity || 0),
+          gstRateBps: Math.round(ratePct * 100),
+          taxTreatment: ratePct > 0 ? "taxable" : "nil_rated",
+          baseAmountPaise: bases[idx],
+          cgstPaise: cgsts[idx],
+          sgstPaise: sgsts[idx],
+          utgstPaise: utgsts[idx],
+          igstPaise: igsts[idx],
+        };
+      }),
+    });
+  }
+  return out;
+}
+
+export async function loadPeriodGstSources(params: {
+  organizationId: string;
+  locationId: string;
+  start: Date;
+  end: Date;
+  session: any;
+  customerId?: string;
+  requireTaxProfile?: boolean;
+}) {
+  const owner = { organizationId: params.organizationId, locationId: params.locationId };
+  const dates = { $gte: params.start, $lte: params.end };
+  const timezone = await getLocationTimezone(params.locationId);
+  const profile = await PharmacyTaxProfile.findOne(owner).session(params.session).lean();
+  if (params.requireTaxProfile && !profile) {
+    throw new CommandError(409, "Configure and review the branch tax profile before GST return export");
+  }
+
+  const invoices = await Invoice.find({
+    ...owner,
+    kind: "pharmacy",
+    deletedAt: null,
+    documentVersion: { $in: [1, 2, 4] },
+    issuedAt: dates,
+    ...(params.customerId ? { "customerSnapshot.partyId": params.customerId } : {}),
+  })
+    .select(
+      "invoiceNumber invoiceSeries issuedAt currency status eInvoice.status eInvoice.irn eInvoiceIrn documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate calculation taxDocument items totalAmount amountPaid balanceDue",
+    )
+    .sort({ _id: 1 })
+    .limit(25001)
+    .maxTimeMS(10000)
+    .session(params.session)
+    .lean();
+  const creditNotes = await loadReconciledCreditNotes({
+    owner,
+    dates,
+    session: params.session,
+    customerId: params.customerId,
+    limit: 25000,
+    strictGstr1: true,
+  });
+  const financialNotes = await loadFinancialNotesForGstr1({
+    owner,
+    dates,
+    session: params.session,
+    customerId: params.customerId,
+    limit: 25000,
+  });
+  const optionAReturnInvoices = params.customerId
+    ? []
+    : await loadOptionAPurchaseReturnOutwardSupplies({
+        owner,
+        dates,
+        session: params.session,
+        sellerStateCode: String(profile?.stateCode || ""),
+        limit: 25000,
+      });
+  const challans = await PharmacyDeliveryChallan.find({
+    ...owner,
+    issuedAt: dates,
+  })
+    .select("challanNumber series status challanType")
+    .sort({ _id: 1 })
+    .limit(25001)
+    .maxTimeMS(10000)
+    .session(params.session)
+    .lean();
+  requireReportBound(invoices, 25000);
+  requireReportBound(challans, 25000);
+
+  const gstr1InvoiceDocs: Gstr1SourceInvoice[] = (invoices as any[]).map(inv => {
+    if (inv.currency !== "INR") throw new CommandError(409, `Invoice ${inv.invoiceNumber} currency requires review for GST export`);
+    const totals = inv.calculation?.totals;
+    if (!totals || !Number.isSafeInteger(totals.baseAmountPaise) || !Number.isSafeInteger(totals.payablePaise)) {
+      throw new CommandError(409, `Invoice ${inv.invoiceNumber} is missing captured tax totals`);
+    }
+    return {
+      id: String(inv._id),
+      invoiceNumber: inv.invoiceNumber,
+      invoiceSeries: inv.invoiceSeries,
+      issuedAt: inv.issuedAt,
+      documentVersion: inv.documentVersion,
+      invoiceType: inv.invoiceType,
+      status: inv.status,
+      eInvoiceStatus: inv.eInvoice?.status,
+      placeOfSupply: String(inv.placeOfSupply || inv.taxDocument?.placeOfSupply || profile?.stateCode || ""),
+      isInterstate: Boolean(inv.isInterstate),
+      customerName: inv.taxDocument?.recipient?.name || inv.customerSnapshot?.name,
+      customerGstin: inv.customerGstin || inv.taxDocument?.recipient?.gstin,
+      reverseCharge: Boolean(inv.taxDocument?.reverseCharge),
+      payablePaise: totals.payablePaise,
+      baseAmountPaise: totals.baseAmountPaise,
+      cgstPaise: totals.cgstPaise ?? 0,
+      sgstPaise: totals.sgstPaise ?? 0,
+      utgstPaise: totals.utgstPaise ?? 0,
+      igstPaise: totals.igstPaise ?? 0,
+      roundOffPaise: totals.roundOffPaise ?? 0,
+      lines: invoiceLinesForGstr1(inv),
+    };
+  });
+
+  const gstr1Invoices: Gstr1SourceInvoice[] = [...gstr1InvoiceDocs, ...optionAReturnInvoices];
+  const allNotesForGstr1: Array<Gstr1SourceCreditNote & { customerName?: string }> = [...creditNotes, ...financialNotes];
+
+  return {
+    timezone,
+    profile,
+    rawInvoices: invoices as any[],
+    creditNotes,
+    financialNotes,
+    optionAReturnInvoices,
+    challans: challans as any[],
+    gstr1Invoices,
+    allNotesForGstr1,
+  };
+}
+
 async function loadFinancialNotesForGstr1(params: {
   owner: { organizationId: string; locationId: string };
   dates: { $gte: Date; $lte: Date };
   session: any;
   customerId?: string;
   limit: number;
-}): Promise<Gstr1SourceCreditNote[]> {
+}): Promise<Array<Gstr1SourceCreditNote & { customerName?: string }>> {
   const notes = await PharmacyFinancialNote.find({
     ...params.owner,
     partyRole: "customer",
@@ -243,26 +477,24 @@ async function loadFinancialNotesForGstr1(params: {
 
   const srcIds = Array.from(new Set(notes.map((n: any) => n.sourceInvoiceId).filter(Boolean)));
   const fnoteIds = notes.map((n: any) => n._id);
-  const [srcInvoices, fnCompRows] = await Promise.all([
-    srcIds.length
-      ? Invoice.find({ ...params.owner, _id: { $in: srcIds }, kind: "pharmacy", deletedAt: null })
-          .select("issuedAt invoiceNumber documentVersion invoiceType customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
-          .limit(params.limit + 1)
-          .maxTimeMS(5000)
-          .session(params.session)
-          .lean()
-      : Promise.resolve([]),
-    PharmacyFinancialNoteCompliance.find({ ...params.owner, financialNoteId: { $in: fnoteIds } })
-      .select("financialNoteId status")
-      .limit(params.limit + 1)
-      .maxTimeMS(5000)
-      .session(params.session)
-      .lean(),
-  ]);
+  const srcInvoices = srcIds.length
+    ? await Invoice.find({ ...params.owner, _id: { $in: srcIds }, kind: "pharmacy", deletedAt: null })
+        .select("issuedAt invoiceNumber documentVersion invoiceType customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient taxDocument.issuer items")
+        .limit(params.limit + 1)
+        .maxTimeMS(5000)
+        .session(params.session)
+        .lean()
+    : [];
+  const fnCompRows = await PharmacyFinancialNoteCompliance.find({ ...params.owner, financialNoteId: { $in: fnoteIds } })
+    .select("financialNoteId status")
+    .limit(params.limit + 1)
+    .maxTimeMS(5000)
+    .session(params.session)
+    .lean();
   const srcMap = new Map((srcInvoices as any[]).map((inv: any) => [String(inv._id), inv]));
   const fnCompMap = new Map((fnCompRows as any[]).map((c: any) => [String(c.financialNoteId), c]));
 
-  const out: Gstr1SourceCreditNote[] = [];
+  const out: Array<Gstr1SourceCreditNote & { customerName?: string }> = [];
   for (const n of notes as any[]) {
     const eInvoiceStatus = fnCompMap.get(String(n._id))?.status;
     if (n.taxTreatment === "commercial_no_gst") {
@@ -270,7 +502,8 @@ async function loadFinancialNotesForGstr1(params: {
       out.push({
         id: String(n._id),
         creditNoteNumber: n.noteNumber,
-        noteKind: "commercial_credit_note",
+        noteKind: n.noteKind === "debit_note" ? "commercial_debit_note" : "commercial_credit_note",
+        ...(eInvoiceStatus ? { eInvoiceStatus } : {}),
         issuedAt: n.issuedAt,
         sourceInvoiceId: n.sourceInvoiceId ? String(n.sourceInvoiceId) : String(n._id),
         sourceInvoiceNumber: n.sourceInvoiceNumber || n.noteNumber,
@@ -278,6 +511,7 @@ async function loadFinancialNotesForGstr1(params: {
         sourceInvoiceType: srcInv?.invoiceType,
         sourceDocumentVersion: srcInv?.documentVersion,
         sourcePayablePaise: srcInv?.calculation?.totals?.payablePaise ?? Math.round((srcInv?.totalAmount ?? 0) * 100),
+        customerName: srcInv?.taxDocument?.recipient?.name || srcInv?.customerSnapshot?.name || n.partySnapshot?.name,
         customerGstin: String(srcInv?.customerGstin || srcInv?.taxDocument?.recipient?.gstin || n.partySnapshot?.gstin || "").trim().toUpperCase() || undefined,
         placeOfSupply: String(srcInv?.placeOfSupply || n.partySnapshot?.stateCode || ""),
         isInterstate: n.taxMode === "igst",
@@ -313,6 +547,7 @@ async function loadFinancialNotesForGstr1(params: {
       sourceInvoiceType: srcInv.invoiceType,
       sourceDocumentVersion: srcInv.documentVersion,
       sourcePayablePaise: srcInv.calculation?.totals?.payablePaise ?? Math.round((srcInv.totalAmount ?? 0) * 100),
+      customerName: srcInv.taxDocument?.recipient?.name || srcInv.customerSnapshot?.name || n.partySnapshot?.name,
       customerGstin: buyerGstin || undefined,
       placeOfSupply: pos,
       isInterstate: n.taxMode === "igst",
@@ -413,10 +648,52 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       };
     });
 
+    const optionARows: ReportRow[] =
+      !nextCursor && !input.customerId && input.channel !== "retail"
+        ? (
+            await loadOptionAPurchaseReturnOutwardSupplies({
+              owner,
+              dates,
+              session,
+              sellerStateCode: "",
+              limit: summaryBudget,
+            })
+          ).map(op => {
+            const buyerGstin = String(op.customerGstin || "").trim().toUpperCase();
+            const hasRegisteredGstin = GSTIN_PATTERN.test(buyerGstin);
+            return {
+              id: op.id,
+              number: op.invoiceNumber,
+              issuedAt: reportDate(op.issuedAt),
+              channel: "B2B (PR-72A)",
+              customer: op.customerName || "Supplier",
+              gstin: buyerGstin || "Unregistered",
+              buyerType: "supplier_return_option_a",
+              placeOfSupply: op.placeOfSupply || "",
+              supplyType: op.isInterstate ? "Inter-State" : "Intra-State",
+              invTyp: hasRegisteredGstin ? "R" : "B2CS/L",
+              reverseCharge: "N",
+              gstRates: Array.from(new Set(op.lines.map(l => `${Number((l.gstRateBps / 100).toFixed(2))}%`))).join(", ") || "0%",
+              freeUnits: 0,
+              baseAmountPaise: op.baseAmountPaise,
+              cgstPaise: op.cgstPaise,
+              sgstPaise: op.sgstPaise,
+              utgstPaise: op.utgstPaise,
+              igstPaise: op.igstPaise,
+              unallocatedTaxPaise: 0,
+              roundOffPaise: 0,
+              payablePaise: op.payablePaise,
+              ewayIrn: "",
+              review: !hasRegisteredGstin ? "Unregistered supplier — reported in B2CS/L (not Table 4 B2B)" : "",
+            };
+          })
+        : [];
+    const mergedB2bRows = optionARows.length ? [...rows, ...optionARows] : rows;
+
     return {
-      rows,
+      rows: mergedB2bRows,
       nextCursor,
-      scanned: page.length,
+      scanned: page.length + optionARows.length,
       columns: reportColumns([
         ["number", "B2B invoice"],
         ["issuedAt", "Invoice date", "date"],
@@ -458,22 +735,22 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
     const { page, nextCursor } = sourcePage(rawNotes, input);
     const invIds = Array.from(new Set(page.map((n: any) => n.invoiceId)));
     const retIds = Array.from(new Set(page.map((n: any) => n.returnId)));
-    const [invs, rets] = page.length
-      ? await Promise.all([
-          Invoice.find({ ...owner, _id: { $in: invIds }, kind: "pharmacy", deletedAt: null })
-            .select("documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient")
-            .limit(input.limit + 1)
-            .maxTimeMS(5000)
-            .session(session)
-            .lean(),
-          PharmacyReturn.find({ ...owner, _id: { $in: retIds } })
-            .select("disposition")
-            .limit(input.limit + 1)
-            .maxTimeMS(5000)
-            .session(session)
-            .lean(),
-        ])
-      : [[], []];
+    const invs = page.length
+      ? await Invoice.find({ ...owner, _id: { $in: invIds }, kind: "pharmacy", deletedAt: null })
+          .select("documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate totalAmount calculation.totals taxDocument.recipient")
+          .limit(input.limit + 1)
+          .maxTimeMS(5000)
+          .session(session)
+          .lean()
+      : [];
+    const rets = page.length
+      ? await PharmacyReturn.find({ ...owner, _id: { $in: retIds } })
+          .select("disposition")
+          .limit(input.limit + 1)
+          .maxTimeMS(5000)
+          .session(session)
+          .lean()
+      : [];
     const invMap = new Map(invs.map(i => [String(i._id), i]));
     const retMap = new Map(rets.map(r => [String(r._id), r]));
 
@@ -523,10 +800,62 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       });
     }
 
+    const financialCdnRows: ReportRow[] = !nextCursor
+      ? (
+          await loadFinancialNotesForGstr1({
+            owner,
+            dates,
+            session,
+            customerId: input.customerId,
+            limit: summaryBudget,
+          })
+        )
+          .filter(fn => {
+            if (input.channel === "wholesale" && fn.sourceDocumentVersion !== 4) return false;
+            if (input.channel === "retail" && ![1, 2].includes(fn.sourceDocumentVersion || 0)) return false;
+            return true;
+          })
+          .map(fn => {
+            const buyerGstin = String(fn.customerGstin || "").trim().toUpperCase();
+            const isRegB2b = fn.sourceDocumentVersion === 4 && GSTIN_PATTERN.test(buyerGstin);
+            const isCommercial = fn.noteKind === "commercial_credit_note" || fn.noteKind === "commercial_debit_note";
+            const gstr1Table = isCommercial
+              ? `Excluded (${fn.noteKind === "commercial_debit_note" ? "Commercial DN" : "Commercial CN"})`
+              : isRegB2b
+                ? "9B CDNR"
+                : fn.isInterstate && (fn.sourcePayablePaise ?? 0) > 10_000_000
+                  ? "9B CDNUR (B2CL)"
+                  : "7 B2CS Net";
+            return {
+              id: fn.id,
+              number: fn.creditNoteNumber,
+              noteType: fn.noteKind === "gst_debit_note" || fn.noteKind === "commercial_debit_note" ? "Debit Note" : "Credit Note",
+              noteKind: fn.noteKind,
+              gstr1Table,
+              channel: fn.sourceDocumentVersion === 4 ? "B2B" : "B2C",
+              recordedAt: reportDate(fn.issuedAt),
+              invoice: fn.sourceInvoiceNumber,
+              sourceIssuedAt: reportDate(fn.sourceIssuedAt),
+              customer: fn.customerName || "Customer",
+              gstin: buyerGstin || "Unregistered",
+              placeOfSupply: fn.placeOfSupply,
+              disposition: "financial_only",
+              basePaise: fn.baseAmountPaise,
+              cgstPaise: fn.cgstPaise,
+              sgstPaise: fn.sgstPaise,
+              utgstPaise: fn.utgstPaise,
+              igstPaise: fn.igstPaise,
+              roundOffPaise: fn.roundOffPaise,
+              creditPaise: fn.payablePaise,
+              taxAdjustment: isCommercial ? "Commercial (No GST)" : "GST Sec 34",
+            };
+          })
+      : [];
+
     return {
-      rows,
+      rows: financialCdnRows.length ? [...rows, ...financialCdnRows] : rows,
       nextCursor,
-      scanned: page.length,
+      scanned: page.length + financialCdnRows.length,
       columns: reportColumns([
         ["number", "Note number"],
         ["noteType", "Type"],
@@ -582,6 +911,29 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       customerId: input.customerId,
       limit: summaryBudget,
     });
+    const financialNotes = await loadFinancialNotesForGstr1({
+      owner,
+      dates,
+      session,
+      customerId: input.customerId,
+      limit: summaryBudget,
+    });
+    const optionAReturns =
+      !input.customerId && input.channel !== "retail"
+        ? await loadOptionAPurchaseReturnOutwardSupplies({
+            owner,
+            dates,
+            session,
+            sellerStateCode: "",
+            limit: summaryBudget,
+          })
+        : [];
+    const filteredFnHsn = financialNotes.filter(fn => {
+      if (input.channel === "wholesale") return fn.sourceDocumentVersion === 4;
+      if (input.channel === "retail") return [1, 2].includes(fn.sourceDocumentVersion || 0);
+      return true;
+    });
+    const combinedHsnNotes = [...creditNotes, ...filteredFnHsn];
     const buckets = new Map<
       string,
       {
@@ -645,8 +997,44 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       }
     }
 
-    for (const cn of creditNotes) {
-      if (cn.noteKind === "commercial_credit_note") continue;
+    for (const op of optionAReturns) {
+      const buyerGstin = String(op.customerGstin || "").trim().toUpperCase();
+      const segment: "B2B" | "B2C" = GSTIN_PATTERN.test(buyerGstin) ? "B2B" : "B2C";
+      for (const line of op.lines) {
+        if (input.gstRateBps !== undefined && line.gstRateBps !== input.gstRateBps) continue;
+        const uqc = normalizeGstr1Uqc(line.unitCode);
+        const hsn = String(line.hsnCode || "").trim();
+        const key = `${segment}:${hsn}:${uqc}:${line.gstRateBps}`;
+        const bucket = buckets.get(key) || {
+          segment,
+          hsnCode: hsn,
+          uqc,
+          desc: pharmaHsnDescription(hsn, line.description),
+          gstRateBps: line.gstRateBps,
+          billedQty: 0,
+          freeQty: 0,
+          totalQty: 0,
+          returnedQty: 0,
+          taxablePaise: 0n,
+          cgstPaise: 0n,
+          sgstPaise: 0n,
+          utgstPaise: 0n,
+          igstPaise: 0n,
+        };
+        bucket.billedQty += line.quantity;
+        bucket.totalQty += line.quantity;
+        bucket.taxablePaise += BigInt(line.baseAmountPaise);
+        bucket.cgstPaise += BigInt(line.cgstPaise);
+        bucket.sgstPaise += BigInt(line.sgstPaise);
+        bucket.utgstPaise += BigInt(line.utgstPaise);
+        bucket.igstPaise += BigInt(line.igstPaise);
+        buckets.set(key, bucket);
+      }
+    }
+
+    for (const cn of combinedHsnNotes) {
+      if (cn.noteKind === "commercial_credit_note" || cn.noteKind === "commercial_debit_note") continue;
+      const sign: 1 | -1 = cn.noteKind === "gst_debit_note" ? 1 : -1;
       const buyerGstin = String(cn.customerGstin || "").trim().toUpperCase();
       const segment: "B2B" | "B2C" = cn.sourceDocumentVersion === 4 && GSTIN_PATTERN.test(buyerGstin) ? "B2B" : "B2C";
       for (const line of cn.lines) {
@@ -670,12 +1058,17 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
           utgstPaise: 0n,
           igstPaise: 0n,
         };
-        bucket.returnedQty += line.quantity;
-        bucket.taxablePaise -= BigInt(line.baseAmountPaise);
-        bucket.cgstPaise -= BigInt(line.cgstPaise);
-        bucket.sgstPaise -= BigInt(line.sgstPaise);
-        bucket.utgstPaise -= BigInt(line.utgstPaise);
-        bucket.igstPaise -= BigInt(line.igstPaise);
+        if (sign > 0) {
+          bucket.billedQty += line.quantity;
+          bucket.totalQty += line.quantity;
+        } else {
+          bucket.returnedQty += line.quantity;
+        }
+        bucket.taxablePaise += BigInt(sign * line.baseAmountPaise);
+        bucket.cgstPaise += BigInt(sign * line.cgstPaise);
+        bucket.sgstPaise += BigInt(sign * line.sgstPaise);
+        bucket.utgstPaise += BigInt(sign * line.utgstPaise);
+        bucket.igstPaise += BigInt(sign * line.igstPaise);
         buckets.set(key, bucket);
       }
     }
@@ -710,7 +1103,7 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
     return {
       rows,
       nextCursor: null,
-      scanned: invoiceDocs.length + creditNotes.length,
+      scanned: invoiceDocs.length + combinedHsnNotes.length + optionAReturns.length,
       columns: reportColumns([
         ["segment", "Table 12"],
         ["hsnCode", "HSN / SAC"],
@@ -743,6 +1136,29 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       customerId: input.customerId,
       limit: summaryBudget,
     });
+    const financialNotes = await loadFinancialNotesForGstr1({
+      owner,
+      dates,
+      session,
+      customerId: input.customerId,
+      limit: summaryBudget,
+    });
+    const optionAReturns =
+      !input.customerId && input.channel !== "retail"
+        ? await loadOptionAPurchaseReturnOutwardSupplies({
+            owner,
+            dates,
+            session,
+            sellerStateCode: "",
+            limit: summaryBudget,
+          })
+        : [];
+    const filteredFnTax = financialNotes.filter(fn => {
+      if (input.channel === "wholesale") return fn.sourceDocumentVersion === 4;
+      if (input.channel === "retail") return [1, 2].includes(fn.sourceDocumentVersion || 0);
+      return true;
+    });
+    const combinedTaxNotes = [...creditNotes, ...filteredFnTax];
     const buckets = new Map<
       string,
       {
@@ -790,10 +1206,38 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
       }
     }
 
-    for (const cn of creditNotes) {
-      if (cn.noteKind === "commercial_credit_note") continue;
+    for (const op of optionAReturns) {
+      const supplyType = op.isInterstate ? "Inter-State" : "Intra-State";
+      for (const line of op.lines) {
+        if (input.gstRateBps !== undefined && line.gstRateBps !== input.gstRateBps) continue;
+        const key = `B2B:${supplyType}:${line.gstRateBps}`;
+        const bucket = buckets.get(key) || {
+          channel: "B2B" as const,
+          supplyType,
+          gstRateBps: line.gstRateBps,
+          invoiceIds: new Set<string>(),
+          taxablePaise: 0n,
+          cgstPaise: 0n,
+          sgstPaise: 0n,
+          utgstPaise: 0n,
+          igstPaise: 0n,
+          creditTaxablePaise: 0n,
+          creditTaxPaise: 0n,
+        };
+        bucket.invoiceIds.add(op.id);
+        bucket.taxablePaise += BigInt(line.baseAmountPaise);
+        bucket.cgstPaise += BigInt(line.cgstPaise);
+        bucket.sgstPaise += BigInt(line.sgstPaise);
+        bucket.utgstPaise += BigInt(line.utgstPaise);
+        bucket.igstPaise += BigInt(line.igstPaise);
+        buckets.set(key, bucket);
+      }
+    }
+
+    for (const cn of combinedTaxNotes) {
+      if (cn.noteKind === "commercial_credit_note" || cn.noteKind === "commercial_debit_note") continue;
       const ch: "B2B" | "B2C" = cn.sourceDocumentVersion === 4 ? "B2B" : "B2C";
-      const supplyType = cn.sourceInvoice ? resolveSupplyType(cn.sourceInvoice) : cn.isInterstate ? "Inter-State" : "Intra-State";
+      const supplyType = "sourceInvoice" in cn && cn.sourceInvoice ? resolveSupplyType(cn.sourceInvoice) : cn.isInterstate ? "Inter-State" : "Intra-State";
       for (const line of cn.lines) {
         if (input.gstRateBps !== undefined && line.gstRateBps !== input.gstRateBps) continue;
         const key = `${ch}:${supplyType}:${line.gstRateBps}`;
@@ -810,8 +1254,16 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
           creditTaxablePaise: 0n,
           creditTaxPaise: 0n,
         };
-        bucket.creditTaxablePaise += BigInt(line.baseAmountPaise);
-        bucket.creditTaxPaise += BigInt(line.cgstPaise + line.sgstPaise + line.utgstPaise + line.igstPaise);
+        if (cn.noteKind === "gst_debit_note") {
+          bucket.taxablePaise += BigInt(line.baseAmountPaise);
+          bucket.cgstPaise += BigInt(line.cgstPaise);
+          bucket.sgstPaise += BigInt(line.sgstPaise);
+          bucket.utgstPaise += BigInt(line.utgstPaise);
+          bucket.igstPaise += BigInt(line.igstPaise);
+        } else {
+          bucket.creditTaxablePaise += BigInt(line.baseAmountPaise);
+          bucket.creditTaxPaise += BigInt(line.cgstPaise + line.sgstPaise + line.utgstPaise + line.igstPaise);
+        }
         buckets.set(key, bucket);
       }
     }
@@ -842,7 +1294,7 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
     return {
       rows,
       nextCursor: null,
-      scanned: invoiceDocs.length + creditNotes.length,
+      scanned: invoiceDocs.length + combinedTaxNotes.length + optionAReturns.length,
       columns: reportColumns([
         ["channel", "Channel"],
         ["supplyType", "Supply type"],
@@ -980,22 +1432,22 @@ export async function wholesaleOrGstReport(ctx: ReportContext, summaryBudget = 2
 
   // wholesale_products or wholesale_batches
   const invoiceIds = invoiceDocs.map(i => i._id);
-  const [dispenses, periodReturns] = invoiceIds.length
-    ? await Promise.all([
-        PharmacyDispense.find({ ...owner, kind: "pharmacy", invoiceId: { $in: invoiceIds } })
-          .select("invoiceId inventoryMode lines")
-          .limit(summaryBudget + 1)
-          .maxTimeMS(5000)
-          .session(session)
-          .lean(),
-        PharmacyReturn.find({ ...owner, invoiceId: { $in: invoiceIds }, createdAt: dates })
-          .select("invoiceId lines")
-          .limit(summaryBudget + 1)
-          .maxTimeMS(5000)
-          .session(session)
-          .lean(),
-      ])
-    : [[], []];
+  const dispenses = invoiceIds.length
+    ? await PharmacyDispense.find({ ...owner, kind: "pharmacy", invoiceId: { $in: invoiceIds } })
+        .select("invoiceId inventoryMode lines")
+        .limit(summaryBudget + 1)
+        .maxTimeMS(5000)
+        .session(session)
+        .lean()
+    : [];
+  const periodReturns = invoiceIds.length
+    ? await PharmacyReturn.find({ ...owner, invoiceId: { $in: invoiceIds }, createdAt: dates })
+        .select("invoiceId lines")
+        .limit(summaryBudget + 1)
+        .maxTimeMS(5000)
+        .session(session)
+        .lean()
+    : [];
   requireReportBound(dispenses, summaryBudget);
   requireReportBound(periodReturns, summaryBudget);
 
@@ -1330,101 +1782,25 @@ export async function exportPeriodGstr1Json(params: {
   session: any;
   customerId?: string;
 }) {
-  const owner = { organizationId: params.organizationId, locationId: params.locationId };
-  const dates = { $gte: params.start, $lte: params.end };
-  const timezone = await getLocationTimezone(params.locationId);
-  const profile = await PharmacyTaxProfile.findOne(owner).session(params.session).lean();
-  if (!profile) {
-    throw new CommandError(409, "Configure and review the branch tax profile before GSTR-1 JSON export");
-  }
-
-  const invoices = await Invoice.find({
-    ...owner,
-    kind: "pharmacy",
-    deletedAt: null,
-    documentVersion: { $in: [1, 2, 4] },
-    issuedAt: dates,
-    ...(params.customerId ? { "customerSnapshot.partyId": params.customerId } : {}),
-  })
-    .select(
-      "invoiceNumber invoiceSeries issuedAt currency status eInvoice.status documentVersion invoiceType customerSnapshot customerGstin placeOfSupply isInterstate calculation taxDocument items totalAmount",
-    )
-    .sort({ _id: 1 })
-    .limit(25001)
-    .maxTimeMS(10000)
-    .session(params.session)
-    .lean();
-  const [creditNotes, financialNotes] = await Promise.all([
-    loadReconciledCreditNotes({
-      owner,
-      dates,
-      session: params.session,
-      customerId: params.customerId,
-      limit: 25000,
-      strictGstr1: true,
-    }),
-    loadFinancialNotesForGstr1({
-      owner,
-      dates,
-      session: params.session,
-      customerId: params.customerId,
-      limit: 25000,
-    }),
-  ]);
-  const allNotesForGstr1: Gstr1SourceCreditNote[] = [...creditNotes, ...financialNotes];
-  const challans = await PharmacyDeliveryChallan.find({
-    ...owner,
-    issuedAt: dates,
-  })
-    .select("challanNumber series status")
-    .sort({ _id: 1 })
-    .limit(25001)
-    .maxTimeMS(10000)
-    .session(params.session)
-    .lean();
-  requireReportBound(invoices, 25000);
-  requireReportBound(challans, 25000);
-
-  const gstr1Invoices: Gstr1SourceInvoice[] = (invoices as any[]).map(inv => {
-    if (inv.currency !== "INR") throw new CommandError(409, `Invoice ${inv.invoiceNumber} currency requires review for GST export`);
-    const totals = inv.calculation?.totals;
-    if (!totals || !Number.isSafeInteger(totals.baseAmountPaise) || !Number.isSafeInteger(totals.payablePaise)) {
-      throw new CommandError(409, `Invoice ${inv.invoiceNumber} is missing captured tax totals`);
-    }
-    return {
-      id: String(inv._id),
-      invoiceNumber: inv.invoiceNumber,
-      invoiceSeries: inv.invoiceSeries,
-      issuedAt: inv.issuedAt,
-      documentVersion: inv.documentVersion,
-      invoiceType: inv.invoiceType,
-      status: inv.status,
-      eInvoiceStatus: inv.eInvoice?.status,
-      placeOfSupply: String(inv.placeOfSupply || inv.taxDocument?.placeOfSupply || profile.stateCode || ""),
-      isInterstate: Boolean(inv.isInterstate),
-      customerName: inv.taxDocument?.recipient?.name || inv.customerSnapshot?.name,
-      customerGstin: inv.customerGstin || inv.taxDocument?.recipient?.gstin,
-      reverseCharge: Boolean(inv.taxDocument?.reverseCharge),
-      payablePaise: totals.payablePaise,
-      baseAmountPaise: totals.baseAmountPaise,
-      cgstPaise: totals.cgstPaise ?? 0,
-      sgstPaise: totals.sgstPaise ?? 0,
-      utgstPaise: totals.utgstPaise ?? 0,
-      igstPaise: totals.igstPaise ?? 0,
-      roundOffPaise: totals.roundOffPaise ?? 0,
-      lines: invoiceLinesForGstr1(inv),
-    };
+  const sources = await loadPeriodGstSources({
+    organizationId: params.organizationId,
+    locationId: params.locationId,
+    start: params.start,
+    end: params.end,
+    session: params.session,
+    customerId: params.customerId,
+    requireTaxProfile: true,
   });
 
   return buildGstr1Payload({
-    sellerGstin: profile.gstin,
-    sellerStateCode: profile.stateCode,
-    sellerRegistration: profile.registration,
-    timezone,
+    sellerGstin: sources.profile!.gstin,
+    sellerStateCode: sources.profile!.stateCode,
+    sellerRegistration: sources.profile!.registration,
+    timezone: sources.timezone,
     startDate: params.startDate,
     endDate: params.endDate,
-    invoices: gstr1Invoices,
-    creditNotes: allNotesForGstr1,
-    challans: challans.map(c => ({ challanNumber: c.challanNumber, series: c.series, status: c.status })),
+    invoices: sources.gstr1Invoices,
+    creditNotes: sources.allNotesForGstr1,
+    challans: sources.challans.map(c => ({ challanNumber: c.challanNumber, series: c.series, status: c.status })),
   });
 }

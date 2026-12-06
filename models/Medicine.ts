@@ -3,15 +3,26 @@ import { auditPlugin } from "../utilities/auditPlugin.ts";
 import { MEDICINE_BASE_UNITS, MEDICINE_PACK_UNITS } from "../utilities/medicineCatalogue.ts";
 import { installMedicineSearchIndex, medicineSearchFields } from "../utilities/medicineSearchIndex.ts";
 import { pharmacySaleControlSchema } from "../utilities/pharmacySaleControl.ts";
+import { MEDICINE_SCHEDULE_TYPES } from "../utilities/pharmacyControlledPolicy.ts";
 
 const MedicineSchema = new Schema({
   locationId: { type: Schema.Types.ObjectId, ref: "Location", required: true, index: true },
   globalProductId: { type: Schema.Types.ObjectId, ref: "PharmacyGlobalProduct" },
   globalProductRevision: { type: Number, min: 1, validate: Number.isSafeInteger },
-  catalogueSource: { provider: String, sourceId: String, release: String, rowSha256: String },
+  catalogueSource: {
+    provider: String,
+    sourceId: String,
+    release: String,
+    reference: String,
+    licenceSha256: String,
+    snomedAffiliateReference: String,
+    sourceUpdatedOn: String,
+    rowSha256: String,
+  },
   saleControl: { type: pharmacySaleControlSchema, default: undefined },
   name: { type: String, required: true, index: true, maxlength: 200 },
   genericName: { type: String, required: true, maxlength: 500 },
+  composition: { type: String, trim: true, maxlength: 500 },
   searchIndex: { type: new Schema(Object.fromEntries(medicineSearchFields.map(field => [field, { value: String, grams: [String] }])), { _id: false }), select: false },
   stockQuantity: { type: Number, required: true, default: 0, min: 0,
     validate: { validator: Number.isSafeInteger, message: "Stock must be a safe integer" } },
@@ -44,9 +55,21 @@ const MedicineSchema = new Schema({
     mrpPaise: { type: Number, required: true, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },
   }, { _id: false }), default: undefined },
   manufacturer: { type: String, trim: true, maxlength: 200 },
+  marketer: { type: String, trim: true, maxlength: 200 },
+  supplierName: { type: String, trim: true, maxlength: 200 },
+  dosageFormText: { type: String, trim: true, maxlength: 100 },
+  packSizeText: { type: String, trim: true, maxlength: 200 },
   strength: { type: String, trim: true, maxlength: 80 },
   rackLocation: { type: String, trim: true, maxlength: 60 },
   barcodes: { type: [String], default: undefined },
+  packBarcodes: {
+    type: new Schema({
+      baseBarcode: { type: String, trim: true, maxlength: 64 },
+      packBarcode: { type: String, trim: true, maxlength: 64 },
+      outerPackBarcode: { type: String, trim: true, maxlength: 64 },
+    }, { _id: false }),
+    default: undefined,
+  },
   unitDefinition: { type: new Schema({ version: { type: Number, min: 1, required: true, validate: Number.isSafeInteger },
     baseUnit: { type: String, enum: MEDICINE_BASE_UNITS, required: true }, packUnit: { type: String, enum: MEDICINE_PACK_UNITS, required: true },
     unitsPerPack: { type: Number, min: 1, max: 1_000_000, required: true, validate: Number.isSafeInteger },
@@ -58,7 +81,7 @@ const MedicineSchema = new Schema({
   },
   scheduleType: {
     type: String,
-    enum: ["general", "schedule_h", "schedule_h1", "schedule_x", "narcotic"],
+    enum: MEDICINE_SCHEDULE_TYPES,
     default: "general"
   },
   requiresScheduleC: { type: Boolean, default: false },

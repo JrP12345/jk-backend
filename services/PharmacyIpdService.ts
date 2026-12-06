@@ -5,16 +5,26 @@ import { Medicine } from "../models/Medicine.ts";
 import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { Organization } from "../models/Organization.ts";
+import { Claim } from "../models/Claim.ts";
+import { Encounter } from "../models/Encounter.ts";
+import { OrgMember } from "../models/OrgMember.ts";
+import { Patient } from "../models/Patient.ts";
 import { PharmacyIpdRequisition } from "../models/PharmacyIpdRequisition.ts";
 import { PharmacyCrashCart } from "../models/PharmacyCrashCart.ts";
+import { PharmacyProfessionalReview } from "../models/PharmacyProfessionalReview.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
+import { dispenseMedicineFEFO } from "./PharmacyInventoryService.ts";
 import { appendStockMovement } from "./PharmacyStockMovementService.ts";
 import { loadPharmacyIssuer } from "./PharmacyDocumentService.ts";
 import { qualifyPharmacyProfessional } from "./PharmacyPharmacistAuthority.ts";
-import { prepareRestrictedSupply, recordRestrictedSupply } from "./PharmacyRestrictedSupply.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { calculatePharmacyDocument, PHARMACY_CALCULATION_POLICY, type CalculationLine } from "./InvoiceCalculationService.ts";
+import { calculatePharmacyInsuranceSplit } from "./PharmacyInsuranceService.ts";
+import { allocatePharmacyInvoiceNumber } from "../utilities/invoiceNumber.ts";
+import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
+import { resolveEffectiveMedicineTax, resolveJurisdictionTaxMode, toPaise } from "../utilities/pharmacyTax.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
@@ -70,6 +80,11 @@ export async function createIpdRequisition(req: FastifyRequest, reply: FastifyRe
     });
   }
 
+  const verifiedPatientId = input.patientId ? identifier(input.patientId) : undefined;
+  if (verifiedPatientId && !await Patient.exists({ _id: verifiedPatientId, organizationId: scope.organizationId, deletedAt: null })) {
+    throw new CommandError(404, "Patient not found in this organization");
+  }
+
   const created = await withTransaction(async session => {
     if (!session) throw new CommandError(503, "IPD requisition requires transaction support");
     const doc = await createWithSession(
@@ -77,7 +92,7 @@ export async function createIpdRequisition(req: FastifyRequest, reply: FastifyRe
       {
         organizationId: scope.organizationId,
         locationId: scope.locationId,
-        ...(input.patientId ? { patientId: identifier(input.patientId) } : {}),
+        ...(verifiedPatientId ? { patientId: verifiedPatientId } : {}),
         admissionRef,
         wardName,
         ...(typeof input.bedNumber === "string" && input.bedNumber.trim() ? { bedNumber: input.bedNumber.trim() } : {}),
@@ -122,11 +137,9 @@ export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyRep
     if (!reqDoc) throw new CommandError(404, "IPD requisition not found");
     if (reqDoc.status !== "requested") throw new CommandError(409, "IPD requisition is already issued or closed");
 
-    const [issuer, org, timezone] = await Promise.all([
-      loadPharmacyIssuer(scope.organizationId, scope.locationId),
-      Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
-      getLocationTimezone(scope.locationId),
-    ]);
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+    const org = await Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean();
+    const timezone = await getLocationTimezone(scope.locationId);
     const todayKey = locationDateKey(new Date(), timezone);
     const issuedAt = new Date();
     const ipdDispenseId = new mongoose.Types.ObjectId();
@@ -144,80 +157,43 @@ export async function issueIpdRequisition(req: FastifyRequest, reply: FastifyRep
         locationId: scope.locationId,
         stateCode: issuer.stateCode,
       });
-      let restrictedPlan: Awaited<ReturnType<typeof prepareRestrictedSupply>> = null;
+      const restrictedDoctorId: string | undefined = input.doctorId ? identifier(input.doctorId) : undefined;
       if (isControlledSchedule(med.scheduleType)) {
         if (req.user?.role !== "root" && !await pharmacyRequestAllows(req, "dispense")) {
           throw new CommandError(403, "Controlled medicine permission (PHARMACY_DISPENSE_RESTRICTED) is required for IPD controlled issue");
         }
-        if (!input.doctorId) {
+        if (!restrictedDoctorId) {
           throw new CommandError(409, "Prescriber review (doctorId) is required for IPD controlled medicine issues");
         }
-        restrictedPlan = await prepareRestrictedSupply(String(med._id), scope.locationId, line.requestedQty, {
-          organizationId: scope.organizationId,
-          patientId: reqDoc.patientId,
-          doctorId: identifier(input.doctorId),
-          dispenseId: ipdDispenseId,
-          dispensedBy: scope.actorId,
-          dispensedAt: issuedAt,
-          channel: "hospital_ipd",
-          hospitalIpd: true,
-          vaultCustodyVerified: input.vaultCustodyVerified === true,
-          prescriptionCopyRef: `IPD-${reqDoc.admissionRef}`,
-        });
       } else if (med.scheduleType === "schedule_h" || med.scheduleType === "schedule_h1") {
         await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, scope.actorId, "pharmacist");
-        if (!input.doctorId) {
+        if (!restrictedDoctorId) {
           throw new CommandError(409, "Prescriber review (doctorId) is required for IPD Schedule H / H1 ward issues");
         }
-        await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, identifier(input.doctorId), "prescriber");
+        await qualifyPharmacyProfessional(scope.organizationId, scope.locationId, restrictedDoctorId, "prescriber");
       }
-      let remaining = line.requestedQty;
-      const batches = await MedicineBatch.find({
+      if (restrictedDoctorId && !reqDoc.prescriberDoctorId) {
+        reqDoc.prescriberDoctorId = new mongoose.Types.ObjectId(restrictedDoctorId);
+      }
+
+      const fefo = await dispenseMedicineFEFO(String(med._id), scope.locationId, line.requestedQty, session, {
         organizationId: scope.organizationId,
-        locationId: scope.locationId,
-        medicineId: line.medicineId,
-        status: "active",
-        quantity: { $gt: 0 },
-      })
-        .sort({ expiryDate: 1, _id: 1 })
-        .session(session);
-
-      const allocations: Array<{ batchId: mongoose.Types.ObjectId; beforeQuantity: number; afterQuantity: number; quantityDelta: number }> = [];
-      const recordLots: Array<{ batchId?: string; batchNumber: string; expiryDate?: Date; quantity: number }> = [];
-      for (const batch of batches) {
-        if (remaining <= 0) break;
-        const take = Math.min(remaining, batch.quantity);
-        const nextQty = batch.quantity - take;
-        await MedicineBatch.updateOne(
-          { _id: batch._id, quantity: batch.quantity },
-          { $inc: { quantity: -take }, $set: { status: nextQty === 0 ? "depleted" : "active" } },
-          { session },
-        );
-        allocations.push({
-          batchId: batch._id,
-          beforeQuantity: batch.quantity,
-          afterQuantity: nextQty,
-          quantityDelta: -take,
-        });
-        recordLots.push({ batchId: String(batch._id), batchNumber: batch.batchNumber, expiryDate: batch.expiryDate, quantity: take });
-        line.batchAllocations.push({ batchId: batch._id, quantity: take });
-        remaining -= take;
-      }
-      if (remaining > 0) throw new CommandError(409, `Insufficient active batch stock for ${line.medicineName}`);
-      if (restrictedPlan) {
-        await recordRestrictedSupply(restrictedPlan, recordLots);
-      }
-
-      const afterMedQty = med.stockQuantity - line.requestedQty;
-      await Medicine.updateOne(
-        { _id: med._id, stockQuantity: med.stockQuantity },
-        { $inc: { stockQuantity: -line.requestedQty, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || new Date() } },
-        { session },
-      );
-      await appendStockMovement(med, "dispense", afterMedQty, allocations, session, {
-        actorId: scope.actorId,
+        patientId: reqDoc.patientId,
+        ...(restrictedDoctorId ? { doctorId: restrictedDoctorId } : {}),
+        dispenseId: ipdDispenseId,
+        dispensedBy: scope.actorId,
+        dispensedAt: issuedAt,
+        channel: "hospital_ipd",
+        hospitalIpd: true,
+        vaultCustodyVerified: input.vaultCustodyVerified === true,
+        prescriptionCopyRef: `IPD-${reqDoc.admissionRef}`,
         notes: `IPD ward issue (${reqDoc.wardName} / ${reqDoc.admissionRef})`,
       });
+      for (const allocated of fefo.dispensedBatches) {
+        if (allocated.batchId) {
+          line.batchAllocations.push({ batchId: new mongoose.Types.ObjectId(allocated.batchId), quantity: allocated.quantity, returnedQuantity: 0 });
+        }
+      }
       line.issuedQty = line.requestedQty;
     }
 
@@ -264,6 +240,9 @@ export async function recordMarAdministration(req: FastifyRequest, reply: Fastif
     if (!["issued", "partially_returned"].includes(reqDoc.status)) {
       throw new CommandError(409, "MAR can only be recorded after ward issue");
     }
+    if (reqDoc.dischargeReconciled) {
+      throw new CommandError(409, "Cannot record MAR after IPD discharge reconciliation");
+    }
     const line = reqDoc.lines.find(l => l.lineId === lineId);
     if (!line) throw new CommandError(404, "Requisition line not found");
     const administeredSoFar = line.marEntries.reduce((s, e) => s + e.doseQty, 0);
@@ -303,6 +282,9 @@ export async function returnIpdWardStock(req: FastifyRequest, reply: FastifyRepl
     if (!["issued", "partially_returned"].includes(reqDoc.status)) {
       throw new CommandError(409, "Only issued ward stock can be returned");
     }
+    if (reqDoc.dischargeReconciled) {
+      throw new CommandError(409, "Cannot return ward stock after IPD discharge reconciliation");
+    }
     const line = reqDoc.lines.find(l => l.lineId === lineId);
     if (!line) throw new CommandError(404, "Requisition line not found");
     const administered = line.marEntries.reduce((s, e) => s + e.doseQty, 0);
@@ -313,32 +295,53 @@ export async function returnIpdWardStock(req: FastifyRequest, reply: FastifyRepl
 
     const med = await Medicine.findOne({ _id: line.medicineId, locationId: scope.locationId, deletedAt: null }).session(session);
     if (!med) throw new CommandError(404, "Medicine not found");
-    const targetBatchId = line.batchAllocations[0]?.batchId;
-    const batch = targetBatchId
-      ? await MedicineBatch.findOne({ _id: targetBatchId, locationId: scope.locationId }).session(session)
-      : null;
-    if (!batch) throw new CommandError(409, "Original ward-issued batch not found for return");
-
-    const afterBatchQty = batch.quantity + returnQty;
-    await MedicineBatch.updateOne(
-      { _id: batch._id },
-      { $inc: { quantity: returnQty }, $set: { status: "active" } },
-      { session },
-    );
+    const now = new Date();
+    const batchMovements: Array<{ batchId: mongoose.Types.ObjectId; beforeQuantity: number; afterQuantity: number; quantityDelta: number }> = [];
+    let remainingReturn = returnQty;
+    for (const alloc of line.batchAllocations) {
+      if (remainingReturn <= 0) break;
+      const alreadyReturned = alloc.returnedQuantity || 0;
+      const capacity = alloc.quantity - alreadyReturned;
+      if (capacity <= 0) continue;
+      const take = Math.min(remainingReturn, capacity);
+      const batch = await MedicineBatch.findOne({ _id: alloc.batchId, organizationId: scope.organizationId, locationId: scope.locationId }).session(session);
+      if (!batch) throw new CommandError(409, "Original ward-issued batch not found for return");
+      const beforeBatchQty = batch.quantity;
+      const afterBatchQty = beforeBatchQty + take;
+      const nextBatchStatus = ["quarantined", "recalled", "blocked"].includes(batch.status)
+        ? batch.status
+        : (batch as any).saleControl?.blocked
+          ? "quarantined"
+          : batch.expiryDate > now ? "active" : "expired";
+      const batchUpd = await MedicineBatch.updateOne(
+        { _id: batch._id, organizationId: scope.organizationId, locationId: scope.locationId, quantity: beforeBatchQty, status: batch.status },
+        { $inc: { quantity: take }, $set: { status: nextBatchStatus } },
+        { session },
+      );
+      if (batchUpd.modifiedCount !== 1) throw new CommandError(409, "Batch stock changed concurrently during ward return");
+      alloc.returnedQuantity = alreadyReturned + take;
+      batchMovements.push({ batchId: batch._id, beforeQuantity: beforeBatchQty, afterQuantity: afterBatchQty, quantityDelta: take });
+      remainingReturn -= take;
+    }
+    if (remainingReturn > 0) {
+      throw new CommandError(409, "Original ward-issued batch allocations are insufficient for return");
+    }
     const afterMedQty = med.stockQuantity + returnQty;
-    await Medicine.updateOne(
-      { _id: med._id },
-      { $inc: { stockQuantity: returnQty, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || new Date() } },
+    const medUpd = await Medicine.updateOne(
+      { _id: med._id, locationId: scope.locationId, deletedAt: null, stockQuantity: med.stockQuantity },
+      { $inc: { stockQuantity: returnQty, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || now } },
       { session },
     );
+    if (medUpd.modifiedCount !== 1) throw new CommandError(409, "Medicine stock changed concurrently during ward return");
     await appendStockMovement(
       med,
       "adjustment",
       afterMedQty,
-      [{ batchId: batch._id, beforeQuantity: batch.quantity, afterQuantity: afterBatchQty, quantityDelta: returnQty }],
+      batchMovements,
       session,
       { reason: "restock", actorId: scope.actorId, notes: `IPD ward return (${reqDoc.wardName} / ${reqDoc.admissionRef})` },
     );
+    await pinActivePharmacyLocation(scope.locationId, session, false);
 
     line.returnedQty += returnQty;
     const allReturned = reqDoc.lines.every(l => l.returnedQty >= l.issuedQty);
@@ -379,34 +382,101 @@ export async function saveCrashCart(req: FastifyRequest, reply: FastifyReply) {
   const rawItems = Array.isArray(input.items) ? input.items : [];
   if (!rawItems.length) throw new CommandError(400, "Crash cart requires at least 1 par-level medicine item");
 
-  const items: Array<{ medicineId: mongoose.Types.ObjectId; medicineName: string; parLevelQty: number; currentQty: number }> = [];
-  for (const r of rawItems as Array<Record<string, unknown>>) {
-    const medicineId = identifier(r?.medicineId);
-    const parLevelQty = whole(r?.parLevelQty, "par level quantity");
-    const currentQty = whole(r?.currentQty ?? parLevelQty, "current quantity");
-    const med = await Medicine.findOne({ _id: medicineId, locationId: scope.locationId, deletedAt: null }).select("name").lean();
-    if (!med) throw new CommandError(404, "Crash cart medicine not found");
-    items.push({ medicineId: new mongoose.Types.ObjectId(medicineId), medicineName: med.name, parLevelQty, currentQty });
-  }
+  let doc;
+  try {
+    doc = await withTransaction(async session => {
+      requireStockTransaction(session);
+      const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+      const org = await Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean();
+      const timezone = await getLocationTimezone(scope.locationId);
+      const now = new Date();
+      const todayKey = locationDateKey(now, timezone);
 
-  const belowPar = items.some(i => i.currentQty < i.parLevelQty);
-  const doc = await PharmacyCrashCart.create({
-    organizationId: scope.organizationId,
-    locationId: scope.locationId,
-    cartCode,
-    wardOrOtName,
-    ...(typeof input.sealNumber === "string" && input.sealNumber.trim() ? { sealNumber: input.sealNumber.trim() } : {}),
-    status: belowPar ? "replenishment_due" : "sealed",
-    items,
-    lastCheckedAt: new Date(),
-    lastCheckedBy: scope.actorId,
-  });
+      const items: Array<{ medicineId: mongoose.Types.ObjectId; medicineName: string; parLevelQty: number; currentQty: number; batchNumber?: string; expiryDate?: Date }> = [];
+      for (const r of rawItems as Array<Record<string, unknown>>) {
+        const medicineId = identifier(r?.medicineId);
+        const parLevelQty = whole(r?.parLevelQty, "par level quantity");
+        const currentQty = whole(r?.currentQty ?? 0, "current quantity");
+        const med = await Medicine.findOne({ _id: medicineId, locationId: scope.locationId, deletedAt: null })
+          .select("name scheduleType requiresScheduleC")
+          .session(session)
+          .lean();
+        if (!med) throw new CommandError(404, "Crash cart medicine not found");
+        let lastBatch: { batchNumber?: string; expiryDate?: Date } | undefined;
+        if (currentQty > 0) {
+          if (isControlledSchedule(med.scheduleType)) {
+            throw new CommandError(409, "Controlled Schedule X / NDPS medicines cannot be seeded as unverified crash-cart initial stock");
+          }
+          validateSellerLicences(issuer, todayKey, {
+            channel: "hospital_ipd",
+            scheduleType: med.scheduleType,
+            requiresScheduleC: Boolean((med as any).requiresScheduleC),
+            workspaceProfile: org?.workspaceProfile,
+            locationId: scope.locationId,
+            stateCode: issuer.stateCode,
+          });
+          const fefo = await dispenseMedicineFEFO(medicineId, scope.locationId, currentQty, session, {
+            organizationId: scope.organizationId,
+            dispensedBy: scope.actorId,
+            dispensedAt: now,
+            channel: "hospital_ipd",
+            notes: `Crash cart initial fill (${cartCode})`,
+          });
+          const tail = fefo.pricedAllocations[fefo.pricedAllocations.length - 1];
+          if (tail) lastBatch = { batchNumber: tail.batchNumber, expiryDate: tail.expiryDate };
+        }
+        items.push({
+          medicineId: new mongoose.Types.ObjectId(medicineId),
+          medicineName: med.name,
+          parLevelQty,
+          currentQty,
+          ...(lastBatch?.batchNumber ? { batchNumber: lastBatch.batchNumber } : {}),
+          ...(lastBatch?.expiryDate ? { expiryDate: lastBatch.expiryDate } : {}),
+        });
+      }
+
+      const belowPar = items.some(i => i.currentQty < i.parLevelQty);
+      return createWithSession(
+        PharmacyCrashCart,
+        {
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          cartCode,
+          wardOrOtName,
+          ...(typeof input.sealNumber === "string" && input.sealNumber.trim() ? { sealNumber: input.sealNumber.trim() } : {}),
+          status: belowPar ? "replenishment_due" : "sealed",
+          items,
+          lastCheckedAt: now,
+          lastCheckedBy: scope.actorId,
+        },
+        session,
+      );
+    });
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) {
+      throw new CommandError(409, "A crash cart with this code already exists at this branch");
+    }
+    throw err;
+  }
 
   return reply.code(201).send({ success: true, data: doc.toJSON() });
 }
 
 export async function reconcileIpdDischarge(req: FastifyRequest, reply: FastifyReply) {
-  const input = object(req.body, ["locationId", "admissionRef", "patientId", "encounterId", "organizationId", "organization_id"]);
+  const input = object(req.body, [
+    "locationId",
+    "admissionRef",
+    "patientId",
+    "encounterId",
+    "doctorId",
+    "payerName",
+    "policyNumber",
+    "preAuthCode",
+    "preAuthCeilingPaise",
+    "defaultCopayPercent",
+    "organizationId",
+    "organization_id",
+  ]);
   const scope = await purchaseScope(req, input.locationId);
   const admissionRef = text(input.admissionRef, "admission reference", 2, 80);
 
@@ -425,55 +495,182 @@ export async function reconcileIpdDischarge(req: FastifyRequest, reply: FastifyR
 
     const patientId = input.patientId ? identifier(input.patientId) : reqs.find(r => r.patientId)?.patientId;
     if (!patientId) throw new CommandError(400, "Patient ID is required to post IPD discharge pharmacy charges");
+    if (!await Patient.exists({ _id: patientId, organizationId: scope.organizationId, deletedAt: null }).session(session)) {
+      throw new CommandError(404, "Patient not found in this organization");
+    }
 
     const qtyByMed = new Map<string, { medicineId: mongoose.Types.ObjectId; name: string; qty: number }>();
     for (const r of reqs) {
       for (const l of r.lines) {
-        const net = l.issuedQty - l.returnedQty;
-        if (net <= 0) continue;
+        const netIssued = l.issuedQty - l.returnedQty;
+        if (netIssued <= 0) continue;
+        const marAdministered = l.marEntries.reduce((s, e) => s + e.doseQty, 0);
+        if (l.marEntries.length > 0 && netIssued - marAdministered > 0) {
+          throw new CommandError(409, `Return unadministered ward stock for ${l.medicineName} before discharge reconciliation`);
+        }
+        const billQty = l.marEntries.length > 0 ? marAdministered : netIssued;
+        if (billQty <= 0) continue;
         const key = String(l.medicineId);
         const cur = qtyByMed.get(key) || { medicineId: l.medicineId, name: l.medicineName, qty: 0 };
-        cur.qty += net;
+        cur.qty += billQty;
         qtyByMed.set(key, cur);
       }
     }
     if (qtyByMed.size === 0) {
-      throw new CommandError(409, "All ward-issued doses were returned; no discharge charges to post");
+      throw new CommandError(409, "No administered or billable ward doses found for discharge");
     }
 
     const meds = await Medicine.find({
       _id: { $in: [...qtyByMed.values()].map(v => v.medicineId) },
       locationId: scope.locationId,
     })
-      .select("price")
+      .select("price hsnCode gstRate taxClassification")
       .session(session)
       .lean();
-    const priceById = new Map(meds.map(m => [String(m._id), Number((m as any).price || 0)]));
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+    const timezone = await getLocationTimezone(scope.locationId);
+    const fallbackPrescriber = await PharmacyProfessionalReview.findOne({
+      organizationId: scope.organizationId,
+      locationId: scope.locationId,
+      profession: "prescriber",
+      active: true,
+    })
+      .select("userId")
+      .session(session)
+      .lean();
+    const now = new Date();
+    const todayKey = locationDateKey(now, timezone);
+    const medById = new Map(meds.map(m => [String(m._id), m]));
+    const taxMode = issuer.stateCode
+      ? resolveJurisdictionTaxMode(issuer.stateCode, issuer.stateCode, issuer.registration).taxMode
+      : "none";
 
-    const invoiceItems: Array<{ description: string; quantity: number; amount: number; lineAmount: number }> = [];
-    let totalAmount = 0;
+    const calcLines: CalculationLine[] = [];
+    const preparedItems: Array<{
+      lineId: string;
+      medicineName: string;
+      qty: number;
+      hsnSacCode: string;
+      gstRate: number;
+      taxTreatment: string;
+      unitCode: string;
+    }> = [];
+    let idx = 0;
     for (const entry of qtyByMed.values()) {
-      const unitPrice = priceById.get(String(entry.medicineId)) ?? 0;
-      const lineTotal = Number((unitPrice * entry.qty).toFixed(2));
-      totalAmount = Number((totalAmount + lineTotal).toFixed(2));
-      invoiceItems.push({ description: `${entry.name} (IPD ${admissionRef})`, quantity: entry.qty, amount: unitPrice, lineAmount: lineTotal });
+      idx++;
+      const med = medById.get(String(entry.medicineId));
+      const unitPricePaise = toPaise(Number((med as any)?.price || 0));
+      let hsnCode = String((med as any)?.hsnCode || "3004");
+      let gstRate = Number((med as any)?.gstRate || 0);
+      let treatment = gstRate > 0 ? "taxable" : "exempt";
+      let unitCode = "NOS";
+      if ((med as any)?.taxClassification?.confirmedAt) {
+        const eff = resolveEffectiveMedicineTax(med, todayKey);
+        hsnCode = eff.hsnCode;
+        gstRate = eff.gstRate;
+        treatment = eff.treatment;
+        unitCode = eff.unitCode;
+      }
+      if (taxMode === "none") {
+        gstRate = 0;
+        treatment = issuer.registration === "composition" ? "exempt" : "nil_rated";
+      }
+      const lineId = `ipd-dis-${idx}`;
+      calcLines.push({
+        lineId,
+        quantity: entry.qty,
+        unitPrice: { numeratorPaise: unitPricePaise, denominatorUnits: 1 },
+        gstRateBps: Math.round(gstRate * 100),
+        lineDiscountPaise: 0,
+      });
+      preparedItems.push({
+        lineId,
+        medicineName: entry.name,
+        qty: entry.qty,
+        hsnSacCode: hsnCode,
+        gstRate,
+        taxTreatment: treatment,
+        unitCode,
+      });
     }
 
-    const invoiceNumber = `IPD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+    const calculation = calculatePharmacyDocument({
+      policy: PHARMACY_CALCULATION_POLICY,
+      currency: "INR",
+      priceMode: issuer.pricesIncludeTax === false ? "exclusive" : "inclusive",
+      taxMode,
+      lines: calcLines,
+      invoiceDiscountPaise: 0,
+      roundOffPaise: 0,
+    });
+
+    const totals = calculation.totals;
+    const totalTaxPaise = totals.cgstPaise + totals.sgstPaise + totals.utgstPaise + totals.igstPaise;
+    const invoiceItems = preparedItems.map((meta, i) => {
+      const cl = calculation.lines[i];
+      return {
+        calculationLineId: meta.lineId,
+        description: `${meta.medicineName} (IPD ${admissionRef})`,
+        quantity: meta.qty,
+        amount: cl.baseAmountPaise / meta.qty / 100,
+        totalItemAmount: cl.grossAmountPaise / 100,
+        lineAmount: cl.grossAmountPaise / 100,
+        hsnSacCode: meta.hsnSacCode,
+        gstRate: meta.gstRate,
+        unitCode: meta.unitCode,
+        taxTreatment: meta.taxTreatment,
+        baseAmountPaise: cl.baseAmountPaise,
+        cgstPaise: cl.cgstPaise,
+        sgstPaise: cl.sgstPaise,
+        utgstPaise: cl.utgstPaise,
+        igstPaise: cl.igstPaise,
+        grossAmountPaise: cl.grossAmountPaise,
+        cgstAmount: cl.cgstPaise / 100,
+        sgstAmount: cl.sgstPaise / 100,
+        utgstAmount: cl.utgstPaise / 100,
+        igstAmount: cl.igstPaise / 100,
+      };
+    });
+
+    const doctorId = input.doctorId
+      ? identifier(input.doctorId)
+      : reqs.find(r => r.prescriberDoctorId)?.prescriberDoctorId || (fallbackPrescriber as any)?.userId || scope.actorId;
+    if (String(doctorId) !== String(scope.actorId) && !await OrgMember.exists({ organizationId: scope.organizationId, userId: doctorId }).session(session)) {
+      throw new CommandError(404, "Attending doctor does not belong to this organization");
+    }
+    const encounterId = input.encounterId
+      ? identifier(input.encounterId)
+      : reqs.find(r => r.encounterId)?.encounterId;
+    if (encounterId && !await Encounter.exists({ _id: encounterId, organizationId: scope.organizationId, deletedAt: null }).session(session)) {
+      throw new CommandError(404, "Linked encounter not found in this organization");
+    }
+
+    const numbering = await allocatePharmacyInvoiceNumber(scope.locationId, now);
     const invoice = await createWithSession(
       Invoice,
       {
         organizationId: scope.organizationId,
         locationId: scope.locationId,
         patientId,
-        doctorId: scope.actorId,
-        ...(input.encounterId ? { encounterId: identifier(input.encounterId) } : {}),
+        doctorId,
+        ...(encounterId ? { encounterId } : {}),
         kind: "clinical",
-        invoiceNumber,
-        subtotal: totalAmount,
-        taxAmount: 0,
-        totalAmount,
-        balanceDue: totalAmount,
+        createdBy: scope.actorId,
+        issuedAt: now,
+        ...numbering,
+        supplierGstin: issuer.gstin,
+        placeOfSupply: issuer.stateCode,
+        isInterstate: taxMode === "igst",
+        calculation,
+        subtotal: totals.baseAmountPaise / 100,
+        taxableAmount: totals.baseAmountPaise / 100,
+        tax: totalTaxPaise / 100,
+        cgstTotal: totals.cgstPaise / 100,
+        sgstTotal: totals.sgstPaise / 100,
+        utgstTotal: totals.utgstPaise / 100,
+        igstTotal: totals.igstPaise / 100,
+        totalAmount: totals.payablePaise / 100,
+        balanceDue: totals.payablePaise / 100,
         status: "unpaid",
         items: invoiceItems,
         notes: `IPD Pharmacy Discharge Reconciliation (${admissionRef})`,
@@ -481,7 +678,40 @@ export async function reconcileIpdDischarge(req: FastifyRequest, reply: FastifyR
       session,
     );
 
-    const now = new Date();
+    let linkedClaim: { claimId: string; claimNumber: string; payerSharePaise: number; patientCopayPaise: number } | undefined;
+    if (typeof input.payerName === "string" && input.payerName.trim() && typeof input.policyNumber === "string" && input.policyNumber.trim()) {
+      const split = await calculatePharmacyInsuranceSplit({
+        organizationId: scope.organizationId,
+        tpaName: input.payerName.trim(),
+        defaultCopayPercent: input.defaultCopayPercent !== undefined ? Number(input.defaultCopayPercent) : 0,
+        preAuthCeilingPaise: input.preAuthCeilingPaise !== undefined ? whole(input.preAuthCeilingPaise, "pre-auth ceiling") : undefined,
+        lines: [{ totalPaise: totals.payablePaise }],
+      });
+      const claimDoc = await createWithSession(
+        Claim,
+        {
+          claimNumber: `CLM-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
+          organizationId: scope.organizationId,
+          locationId: scope.locationId,
+          patientId,
+          invoiceId: invoice._id,
+          payerName: input.payerName.trim(),
+          policyNumber: input.policyNumber.trim(),
+          preAuthCode: typeof input.preAuthCode === "string" ? input.preAuthCode.trim() : "",
+          totalClaimAmount: split.payerSharePaise / 100,
+          status: "submitted",
+          submittedAt: now,
+        },
+        session,
+      );
+      linkedClaim = {
+        claimId: String(claimDoc._id),
+        claimNumber: claimDoc.claimNumber,
+        payerSharePaise: split.payerSharePaise,
+        patientCopayPaise: split.patientCopayPaise,
+      };
+    }
+
     await PharmacyIpdRequisition.updateMany(
       { _id: { $in: reqs.map(r => r._id) }, dischargeReconciled: { $ne: true } },
       { $set: { dischargeReconciled: true, dischargeInvoiceId: invoice._id, dischargedAt: now } },
@@ -497,12 +727,28 @@ export async function reconcileIpdDischarge(req: FastifyRequest, reply: FastifyR
         category: "BILLING",
         targetModel: "Invoice",
         targetId: invoice._id,
-        details: { admissionRef, totalAmount, requisitionsCount: reqs.length },
+        details: {
+          admissionRef,
+          invoiceNumber: numbering.invoiceNumber,
+          totalAmount: totals.payablePaise / 100,
+          taxAmount: totalTaxPaise / 100,
+          requisitionsCount: reqs.length,
+          ...(linkedClaim ? { claimId: linkedClaim.claimId, claimNumber: linkedClaim.claimNumber } : {}),
+        },
       },
       session,
     );
+    await pinActivePharmacyLocation(scope.locationId, session, false);
 
-    return { invoiceId: String(invoice._id), invoiceNumber, totalAmount, requisitionsCount: reqs.length, items: invoiceItems };
+    return {
+      invoiceId: String(invoice._id),
+      invoiceNumber: numbering.invoiceNumber,
+      totalAmount: totals.payablePaise / 100,
+      taxAmount: totalTaxPaise / 100,
+      requisitionsCount: reqs.length,
+      items: invoiceItems,
+      ...(linkedClaim ? { claim: linkedClaim } : {}),
+    };
   });
 
   return reply.code(201).send({ success: true, data: result });
@@ -555,11 +801,9 @@ export async function replenishCrashCart(req: FastifyRequest, reply: FastifyRepl
     }).session(session);
     if (!cart) throw new CommandError(404, "Crash cart not found");
 
-    const [issuer, org, timezone] = await Promise.all([
-      loadPharmacyIssuer(scope.organizationId, scope.locationId),
-      Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
-      getLocationTimezone(scope.locationId),
-    ]);
+    const issuer = await loadPharmacyIssuer(scope.organizationId, scope.locationId);
+    const org = await Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean();
+    const timezone = await getLocationTimezone(scope.locationId);
     const todayKey = locationDateKey(new Date(), timezone);
     for (const item of cart.items) {
       const needed = item.parLevelQty - item.currentQty;
@@ -579,44 +823,14 @@ export async function replenishCrashCart(req: FastifyRequest, reply: FastifyRepl
         locationId: scope.locationId,
         stateCode: issuer.stateCode,
       });
-      let remaining = needed;
-      const batches = await MedicineBatch.find({
+      const fefo = await dispenseMedicineFEFO(String(med._id), scope.locationId, needed, session, {
         organizationId: scope.organizationId,
-        locationId: scope.locationId,
-        medicineId: item.medicineId,
-        status: "active",
-        quantity: { $gt: 0 },
-      })
-        .sort({ expiryDate: 1, _id: 1 })
-        .session(session);
-
-      const allocations: Array<{ batchId: mongoose.Types.ObjectId; beforeQuantity: number; afterQuantity: number; quantityDelta: number }> = [];
-      let lastBatch: { batchNumber?: string; expiryDate?: Date } | null = null;
-      for (const batch of batches) {
-        if (remaining <= 0) break;
-        const take = Math.min(remaining, batch.quantity);
-        const nextQty = batch.quantity - take;
-        await MedicineBatch.updateOne(
-          { _id: batch._id, quantity: batch.quantity },
-          { $inc: { quantity: -take }, $set: { status: nextQty === 0 ? "depleted" : "active" } },
-          { session },
-        );
-        allocations.push({ batchId: batch._id, beforeQuantity: batch.quantity, afterQuantity: nextQty, quantityDelta: -take });
-        lastBatch = { batchNumber: batch.batchNumber, expiryDate: batch.expiryDate };
-        remaining -= take;
-      }
-      if (remaining > 0) throw new CommandError(409, `Insufficient active batch stock to replenish ${item.medicineName}`);
-
-      const afterMedQty = med.stockQuantity - needed;
-      await Medicine.updateOne(
-        { _id: med._id, stockQuantity: med.stockQuantity },
-        { $inc: { stockQuantity: -needed, stockRevision: 1 }, $set: { stockLedgerStartedAt: med.stockLedgerStartedAt || new Date() } },
-        { session },
-      );
-      await appendStockMovement(med, "dispense", afterMedQty, allocations, session, {
-        actorId: scope.actorId,
+        dispensedBy: scope.actorId,
+        dispensedAt: new Date(),
+        channel: "hospital_ipd",
         notes: `Crash cart replenishment (${cart.cartCode})`,
       });
+      const lastBatch = fefo.pricedAllocations[fefo.pricedAllocations.length - 1];
 
       item.currentQty = item.parLevelQty;
       if (lastBatch?.batchNumber) item.batchNumber = lastBatch.batchNumber;
