@@ -6,11 +6,11 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 import { indiaFinancialYear } from "./indiaFinancialYear.ts";
 import { allocateConfiguredPharmacyNumber } from "../services/PharmacyInvoiceNumberingService.ts";
 import type { PharmacyNumberSnapshot } from "./pharmacyInvoiceNumberFormat.ts";
+import { advanceBoundedCounter } from "./boundedCounter.ts";
 export { indiaFinancialYear, sec34CreditNoteDeadline } from "./indiaFinancialYear.ts";
 
 async function nextBounded(id: string, max: number) {
-  await Counter.updateOne({ id }, { $setOnInsert: { seq: 0 } }, { upsert: true });
-  const counter = await Counter.findOneAndUpdate({ id, seq: { $gte: 0, $lt: max } }, { $inc: { seq: 1 } }, { returnDocument: "after" });
+  const counter = await advanceBoundedCounter(id, max);
   if (!counter || !Number.isSafeInteger(counter.seq)) throw new CommandError(409, "Invoice series exhausted or invalid; review numbering before issuing another document");
   return counter.seq;
 }

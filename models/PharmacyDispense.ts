@@ -31,7 +31,7 @@ const line = new Schema({
   billedRateNumeratorPaise: nonNegativeInt,
   billedRateDenominatorUnits: { type: Number, min: 1, validate: Number.isSafeInteger },
   scheme: { type: schemeSnapshot, default: undefined },
-  pricingAllocations: [new Schema({ batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch" }, batchNumber: String,
+  pricingAllocations: [new Schema({ nonLot: Boolean, batchId: { type: Schema.Types.ObjectId, ref: "MedicineBatch" }, batchNumber: String,
     expiryDate: Date, expiryPrecision: String, expiryValue: String, mrpPaise: Number, unitRatePaise: Number,
     billedQuantity: nonNegativeInt, freeQuantity: nonNegativeInt,
     quantity, unitPrice: money, hsnCode: String, gstRate: Number }, { _id: false })],
@@ -87,7 +87,11 @@ schema.pre("validate", function () {
   const selected = this.prescriptionIds.map(String).sort();
   const mapped = this.lines.flatMap(item => item.prescriptions.map(rx => String(rx.prescriptionId))).sort();
   const retail = this.kind === "pharmacy";
-  if (this.inventoryMode === "billing_only" && (!retail || this.lines.some(item => item.pricingAllocations.length !== 1 || item.pricingAllocations.some(lot => !lot.batchNumber || !lot.expiryDate || !lot.expiryValue || !["day", "month"].includes(lot.expiryPrecision || "") || !Number.isSafeInteger(lot.mrpPaise) || lot.unitPrice * 100 > lot.mrpPaise! || lot.quantity !== item.quantity)))) throw new Error("Billing-only supply evidence is incomplete");
+  if (this.inventoryMode === "billing_only" && (!retail || this.lines.some(item => item.pricingAllocations.length !== 1 || item.pricingAllocations.some(lot =>
+    lot.quantity !== item.quantity || (lot.nonLot
+      ? Boolean(this.externalPrescriptionId || lot.batchId || lot.batchNumber || lot.expiryDate || lot.expiryValue || lot.expiryPrecision || lot.mrpPaise !== undefined)
+      : !lot.batchNumber || !lot.expiryDate || !lot.expiryValue || !["day", "month"].includes(lot.expiryPrecision || "") || !Number.isSafeInteger(lot.mrpPaise) || Math.round(lot.unitPrice * 100) > lot.mrpPaise!))))) throw new Error("Billing-only supply evidence is incomplete");
+  if (this.inventoryMode !== "billing_only" && this.lines.some(item => item.pricingAllocations.some(lot => lot.nonLot))) throw new Error("Untracked supply evidence requires billing-only mode");
   if (this.externalPrescriptionId && (!retail || !Number.isSafeInteger(this.externalPrescriptionRevision) || this.externalPrescriptionRevision! < 1) || !this.externalPrescriptionId && this.externalPrescriptionRevision !== undefined) throw new Error("External prescription source is incomplete");
   const progress = this.prescriptionProgress || [];
   if (progress.length && (progress.length !== selected.length || new Set(progress.map(row => String(row.prescriptionId))).size !== selected.length || progress.some(row => {

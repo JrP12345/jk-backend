@@ -39,7 +39,7 @@ export function externalPrescriptionController(action: "list" | "read" | "bill" 
       if (action === "products") {
         const search = query.search === undefined ? "" : text(query.search, "medicine search", 0, 100).trim();
         const [rows, location, org, taxProfile, canDispense] = await Promise.all([
-          Medicine.find({ locationId: scope.locationId, deletedAt: null, ...(search ? medicineSearchFilter(search) : {}) }).select("name genericName strength manufacturer marketer scheduleType requiresScheduleC unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).maxTimeMS(3000).lean(),
+          Medicine.find({ locationId: scope.locationId, deletedAt: null, retailNonLot: { $ne: true }, ...(search ? medicineSearchFilter(search) : {}) }).select("name genericName strength manufacturer marketer scheduleType requiresScheduleC retailNonLot unitDefinition dispensingRevision dispensingReview").sort({ name: 1, _id: 1 }).limit(50).maxTimeMS(3000).lean(),
           Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId }).select("pharmacyCapability").lean(),
           Organization.findById(scope.organizationId).select("workspaceProfile").lean(),
           PharmacyTaxProfile.findOne({ organizationId: scope.organizationId, locationId: scope.locationId }).select("dispensaryMode medicalPractitionerRegNo stateCode locationId drugLicences").lean(),

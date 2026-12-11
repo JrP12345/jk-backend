@@ -17,6 +17,7 @@ import { withTransaction } from "../utilities/transaction.ts";
 import { successResponse, errorResponse } from "../utilities/helpers.ts";
 import { PHARMACY_ROLE_PRESETS } from "../utilities/pharmacyPermissions.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
+import { Medicine } from "../models/Medicine.ts";
 import { createWithSession } from "../utilities/transaction.ts";
 
 function failure(reply: FastifyReply, error: unknown) {
@@ -81,6 +82,7 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
         }
       }
       if (inventoryMode === "tracked" && current.inventoryMode === "billing_only" && await PharmacyDispense.exists({ locationId, organizationId: current.organizationId, inventoryMode: "billing_only" }).session(session)) throw new CommandError(409, "Billing-only sales exist. Reconcile physical stock before enabling stock tracking; automatic switching is unavailable.");
+      if (inventoryMode === "tracked" && current.inventoryMode === "billing_only" && await Medicine.exists({ locationId, deletedAt: null, retailNonLot: true }).session(session)) throw new CommandError(409, "General merchandise products without batches exist. Archive them before enabling stock tracking.");
       const todayKey = locationDateKey(new Date(), await getLocationTimezone(locationId));
       const profile = enabled ? await PharmacyTaxProfile.findOne({ locationId, organizationId: current.organizationId }).session(session).lean() : null;
       if (enabled) await loadPharmacyIssuer(current.organizationId!, locationId);

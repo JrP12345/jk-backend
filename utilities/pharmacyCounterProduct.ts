@@ -2,9 +2,9 @@ import { resolveEffectiveMedicineTax, toPaise } from "./pharmacyTax.ts";
 import { isOrdinaryCounterSchedule } from "./pharmacyControlledPolicy.ts";
 import { normalizeBillingSupply } from "./pharmacyInventoryMode.ts";
 
-export const COUNTER_PRODUCT_FIELDS = "name genericName composition strength manufacturer marketer supplierName dosageFormText packSizeText rackLocation barcodes packBarcodes unitDefinition stockQuantity price scheduleType requiresScheduleC dispensingRevision dispensingReview saleControl specialtyProfile globalProductId globalProductRevision hsnCode gstRate taxClassification billingSupply";
+export const COUNTER_PRODUCT_FIELDS = "name genericName composition strength manufacturer marketer supplierName dosageFormText packSizeText rackLocation barcodes packBarcodes unitDefinition stockQuantity price scheduleType requiresScheduleC dispensingRevision dispensingReview saleControl specialtyProfile globalProductId globalProductRevision hsnCode gstRate taxClassification billingSupply retailNonLot";
 type Product = { _id: unknown; name: string; genericName: string; composition?: string | null; strength?: string | null; manufacturer?: string | null; marketer?: string | null; supplierName?: string | null; dosageFormText?: string | null; packSizeText?: string | null; rackLocation?: string | null; barcodes?: string[] | null; packBarcodes?: { baseBarcode?: string | null; packBarcode?: string | null; outerPackBarcode?: string | null } | null;
-  stockQuantity: number; price: number; scheduleType?: string | null; dispensingRevision?: number | null;
+  stockQuantity: number; price: number; scheduleType?: string | null; dispensingRevision?: number | null; retailNonLot?: boolean | null; requiresScheduleC?: boolean | null;
   saleControl?: { blocked?: boolean | null; reason?: string | null } | null;
   specialtyProfile?: Record<string, unknown> | null;
   globalProductId?: unknown; globalProductRevision?: number | null;
@@ -16,6 +16,12 @@ export function hasOrdinaryCounterReview(row: Pick<Product, "scheduleType" | "di
   const review = row.dispensingReview;
   return Boolean(isOrdinaryCounterSchedule(row.scheduleType || "") && review?.scheduleType === row.scheduleType &&
     review?.confirmedAt && review.confirmedBy && review.reviewReference && (row.dispensingRevision || 0) >= 1);
+}
+
+export function isNonLotRetailProduct(row: Pick<Product, "retailNonLot" | "scheduleType" | "requiresScheduleC" | "specialtyProfile" | "globalProductId" | "billingSupply" | "stockQuantity">) {
+  const specialty = row.specialtyProfile?.mode;
+  return row.retailNonLot === true && row.scheduleType === "general" && !row.requiresScheduleC &&
+    (specialty === undefined || specialty === "standard") && !row.globalProductId && !row.billingSupply && row.stockQuantity === 0;
 }
 
 export type CounterSetupBlocker = "sale_hold" | "units" | "restricted" | "sale_review" | "tax_review" | "billing_supply" | "price_mrp";
@@ -35,6 +41,7 @@ export function counterSetupBlockers(row: Product): CounterSetupBlocker[] {
     blockers.push("tax_review");
   }
 
+  if (isNonLotRetailProduct(row)) return blockers;
   try {
     const stored = row.billingSupply;
     const supply = normalizeBillingSupply({
@@ -62,6 +69,7 @@ export function counterProduct(row: Product) {
     ...(row.dosageFormText ? { dosageFormText: row.dosageFormText } : {}),
     ...(row.packSizeText ? { packSizeText: row.packSizeText } : {}),
     scheduleType,
+    ...(isNonLotRetailProduct(row) ? { retailNonLot: true } : {}),
     requiresScheduleC: Boolean((row as any).requiresScheduleC),
     ...(row.specialtyProfile ? { specialtyProfile: row.specialtyProfile } : {}),
     ...(row.rackLocation ? { rackLocation: row.rackLocation } : {}),

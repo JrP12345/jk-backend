@@ -18,7 +18,8 @@ import { allocatePharmacyInvoiceNumber } from "../utilities/invoiceNumber.ts";
 import { loadPharmacyIssuer, pricePharmacySupply, pharmacyDocumentSnapshot } from "../services/PharmacyDocumentService.ts";
 import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
-import { normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
+import { normalizeBillingSupply, pharmacyInventoryMode } from "../utilities/pharmacyInventoryMode.ts";
+import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { counterSetupBlockers } from "../utilities/pharmacyCounterProduct.ts";
 import { CommandError } from "../services/CommandReceiptService.ts";
 import { adjustMedicineStock, type StockAdjustmentInput } from "../services/PharmacyStockMovementService.ts";
@@ -49,10 +50,15 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
   try {
     const {
       locationId, name, genericName, stockQuantity = 0, price, costPrice,
-      expiryDate, batchNumber, scheduleType, unitDefinition, hsnCode, gstRate
+      expiryDate, batchNumber, scheduleType, unitDefinition, hsnCode, gstRate, retailNonLot
     } = req.body as any;
 
-    if (!locationId || !name || !genericName || price === undefined) {
+    const resolvedGenericName = typeof genericName === "string" && genericName.trim()
+      ? genericName
+      : retailNonLot === true
+        ? name
+        : undefined;
+    if (!locationId || !name || !resolvedGenericName || price === undefined) {
       return reply.code(400).send(errorResponse("locationId, name, genericName and price are required"));
     }
 
@@ -64,7 +70,7 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
     if (!Number.isSafeInteger(stockQuantity) || stockQuantity < 0 || !Number.isFinite(price) || price < 0 || costPrice !== undefined && (!Number.isFinite(costPrice) || costPrice < 0)) {
       return reply.code(400).send(errorResponse("Stock and prices must be non-negative numbers; stock must be a safe integer"));
     }
-    const metadata = catalogueFields(req.body as Record<string, unknown>);
+    const metadata = catalogueFields({ ...(req.body as Record<string, unknown>), genericName: resolvedGenericName });
     const billingSupply = (req.body as any).billingSupply === undefined ? undefined : normalizeBillingSupply((req.body as any).billingSupply);
     const opening = stockQuantity > 0 || expiryDate !== undefined || batchNumber !== undefined;
     const canViewCost = await pharmacyRequestAllows(req, "viewCost");
@@ -84,15 +90,25 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
     }
     await assertDpcoCeilingCompliance({
       organizationId: locationAccess.organizationId,
-      genericName: String(metadata.genericName || genericName),
+      genericName: String(metadata.genericName || resolvedGenericName),
       strength: metadata.strength ? String(metadata.strength) : undefined,
       dosageForm: (metadata.dosageFormText ? String(metadata.dosageFormText) : undefined) || (metadata.category ? String(metadata.category) : undefined),
-      unitSellingPaiseInclTax: Math.round(price * 100),
+      unitSellingPaiseInclTax: Math.max(Math.round(price * 100), billingSupply?.mrpPaise ?? 0),
       ...(typeof gstRate === "number" ? { gstRatePercent: gstRate } : {}),
     });
 
     const medicine = await withTransaction(async session => {
-      await pinActivePharmacyLocation(locationId, session, true, opening);
+      const location = await pinActivePharmacyLocation(locationId, session, true, opening);
+      if (retailNonLot === true && (location.pharmacyCapability?.inventoryMode !== "billing_only" || requestedSchedule !== "general" || opening || billingSupply)) {
+        throw new CommandError(409, "General merchandise without lot details requires billing-only mode and no stock or batch evidence");
+      }
+      if (billingSupply) {
+        const mode = (location.pharmacyCapability?.inventoryMode || "tracked") as "tracked" | "billing_only";
+        if (mode !== "billing_only") throw new CommandError(409, "Billing supply details apply only to billing-only branches");
+        if (Math.round(price * 100) > billingSupply.mrpPaise) throw new CommandError(409, "Selling price cannot exceed the current printed MRP");
+        const branch = await pharmacyInventoryMode(locationId, session);
+        if (lotExpiry(billingSupply.expiry, branch.timezone).cutoff <= new Date()) throw new CommandError(409, "Printed supply expiry must be in the future");
+      }
       if (!(metadata.barcodes as string[] | undefined)?.length) {
         const normName = normalizeMedicineSearch(String(metadata.name || name));
         const candidates = await Medicine.find({
@@ -109,6 +125,7 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
       return Medicine.create({
       locationId,
       ...metadata,
+      ...(retailNonLot === true ? { retailNonLot: true } : {}),
       ...(billingSupply ? { billingSupply } : {}),
       stockQuantity,
       price,
@@ -133,7 +150,8 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
 
 export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
   try {
-    const { locationId, search, barcode, medicineIds, stockFilter, barcodeFilter, reviewStatus, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; medicineIds?: string; stockFilter?: string; barcodeFilter?: string; reviewStatus?: string; page?: string | number; limit?: string | number };
+    const { locationId, search, barcode, barcodes, medicineIds, stockFilter, barcodeFilter, reviewStatus, page, limit } = req.query as { locationId?: string; search?: string; barcode?: string; barcodes?: string[]; medicineIds?: string; stockFilter?: string; barcodeFilter?: string; reviewStatus?: string; page?: string | number; limit?: string | number };
+    if (barcodes && (!locationId || barcode)) return reply.code(400).send(errorResponse("Use a single branch for a barcode list"));
 
     const query: any = { deletedAt: null };
     const andClauses: any[] = [];
@@ -150,6 +168,7 @@ export async function getMedicines(req: FastifyRequest, reply: FastifyReply) {
     }
 
     if (barcode) query.barcodes = barcode.trim();
+    if (barcodes) query.barcodes = { $in: barcodes };
     if (medicineIds) query._id = { $in: medicineIds.split(",") };
     if (search?.trim()) {
       const term = search.trim();
@@ -246,7 +265,7 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
       return reply.code(400).send(errorResponse("Invalid medicine ID"));
     }
 
-    const { stockQuantity, price, costPrice, expiryDate, batchNumber, scheduleType } = req.body as any;
+    const { stockQuantity, price, costPrice, expiryDate, batchNumber, scheduleType, expectedCatalogueUpdatedAt } = req.body as any;
     const metadata = catalogueFields(req.body as Record<string, unknown>);
 
     if (stockQuantity !== undefined && (!Number.isSafeInteger(stockQuantity) || stockQuantity < 0)) {
@@ -277,6 +296,9 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
       }
       const current = await Medicine.findOne({ _id: id, deletedAt: null }).session(session);
       if (!current) throw new PharmacyInventoryError("Medicine not found", 404);
+      if (expectedCatalogueUpdatedAt !== undefined && current.updatedAt?.getTime() !== Date.parse(expectedCatalogueUpdatedAt)) {
+        throw new CommandError(409, "Product changed since the spreadsheet preview. Reload and review the current details.");
+      }
       // Quantity edits use the count/revision command; an unchanged field keeps
       // existing metadata forms compatible without overwriting current stock.
       if (stockQuantity !== undefined && stockQuantity !== current.stockQuantity) {
@@ -294,16 +316,28 @@ export async function updateMedicine(req: FastifyRequest, reply: FastifyReply) {
           current.set("unitDefinition", next);
         }
       }
+      if ((req.body as any).retailNonLot !== undefined) throw new CommandError(409, "Supply classification cannot be changed through product editing");
+      if (current.retailNonLot && (expiryDate !== undefined || batchNumber !== undefined || (req.body as any).billingSupply !== undefined)) throw new CommandError(409, "This merchandise product does not accept pharmacy batch details");
       current.set(metadata);
-      if ((req.body as any).billingSupply !== undefined) current.set("billingSupply", normalizeBillingSupply((req.body as any).billingSupply));
+      const nextSupply = (req.body as any).billingSupply !== undefined ? normalizeBillingSupply((req.body as any).billingSupply) : undefined;
+      if (nextSupply) current.set("billingSupply", nextSupply);
       if (price !== undefined) current.price = price;
       const effectivePrice = current.price;
+      const activeSupply = nextSupply || current.billingSupply;
+      if (nextSupply || (activeSupply && (price !== undefined || expectedCatalogueUpdatedAt !== undefined))) {
+        const branch = await pharmacyInventoryMode(String(current.locationId), session);
+        if (nextSupply && branch.mode !== "billing_only") throw new CommandError(409, "Use Receive delivery to record new batches at a tracked branch");
+        if (activeSupply && (nextSupply || branch.mode === "billing_only")) {
+          if (Math.round(effectivePrice * 100) > activeSupply.mrpPaise) throw new CommandError(409, "Selling price cannot exceed the current printed MRP");
+          if (nextSupply && lotExpiry(nextSupply.expiry, branch.timezone).cutoff <= new Date()) throw new CommandError(409, "Printed supply expiry must be in the future");
+        }
+      }
       await assertDpcoCeilingCompliance({
         organizationId: medicineAccess.organizationId,
         genericName: String(current.genericName || current.name),
         strength: current.strength || undefined,
         dosageForm: (current as any).dosageFormText || current.category,
-        unitSellingPaiseInclTax: Math.round(effectivePrice * 100),
+        unitSellingPaiseInclTax: Math.max(Math.round(effectivePrice * 100), activeSupply?.mrpPaise ?? 0),
         gstRatePercent: current.taxClassification?.gstRate ?? current.gstRate,
       });
       if (costPrice !== undefined) current.costPrice = costPrice;

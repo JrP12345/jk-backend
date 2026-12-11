@@ -11,13 +11,15 @@ import { receivePharmacyOpeningGroup, requireReceiptIndexes } from "./PharmacySt
 import { createOpeningBalance } from "./PharmacyOpeningBalanceService.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
-import { normalizeStockReceipt } from "../utilities/pharmacyLot.ts";
+import { normalizeStockReceipt, lotExpiry } from "../utilities/pharmacyLot.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
+import { pharmacyInventoryMode } from "../utilities/pharmacyInventoryMode.ts";
 import { escapeCsv } from "./ReportExportService.ts";
 import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
 import { normalizeMedicineSearch, medicineSearchAnchor } from "../utilities/medicineSearchIndex.ts";
 import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
 import { assertFranchiseCatalogCompliance } from "./PharmacyFranchiseService.ts";
+import { isNonLotRetailProduct } from "../utilities/pharmacyCounterProduct.ts";
 
 export async function commitPharmacyImport(req: FastifyRequest, id: string) {
   const input = importCommitInput(req.body), { scope, manifest, payload } = await loadPharmacyImport(req, id, input.locationId);
@@ -42,12 +44,24 @@ export async function commitPharmacyImport(req: FastifyRequest, id: string) {
         if (payload.kind === "catalogue") {
           await pinActivePharmacyLocation(scope.locationId, session);
           const fields = rows[0].data!;
+          if (fields.billingSupply || fields.retailNonLot) {
+            const branchMode = await pharmacyInventoryMode(scope.locationId, session);
+            if (branchMode.mode !== "billing_only") {
+              throw new CommandError(409, "Billing-only product details cannot be imported onto a stock-tracked branch");
+            }
+            if (fields.retailNonLot && !isNonLotRetailProduct({ ...fields, stockQuantity: 0 })) {
+              throw new CommandError(409, "General merchandise without batch no longer matches the reviewed source");
+            }
+            if (fields.billingSupply && lotExpiry(fields.billingSupply.expiry, branchMode.timezone).cutoff <= new Date()) {
+              throw new CommandError(400, "Printed supply expiry must be in the future");
+            }
+          }
           await assertDpcoCeilingCompliance({
             organizationId: scope.organizationId,
             genericName: fields.genericName || fields.name,
             strength: fields.strength || undefined,
             dosageForm: fields.category,
-            unitSellingPaiseInclTax: Math.round(Number(fields.price || 0) * 100),
+            unitSellingPaiseInclTax: Math.max(Math.round(Number(fields.price || 0) * 100), fields.billingSupply?.mrpPaise ?? 0),
             gstRatePercent: typeof fields.gstRate === "number" ? fields.gstRate : undefined,
           });
           await assertFranchiseCatalogCompliance({

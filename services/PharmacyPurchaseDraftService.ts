@@ -135,6 +135,7 @@ export async function savePharmacyPurchaseDraft(req: FastifyRequest, id?: string
     const lines = input.lines.map(line => {
       const medicine = medicines.find(row => String(row._id) === line.medicineId), unit = medicine?.unitDefinition;
       if (!medicine || !unit || unit.version !== line.expectedUnitVersion) throw new CommandError(409, "A product or its units changed; reload the draft products");
+      if (medicine.retailNonLot) throw new CommandError(409, `${medicine.name} is general merchandise without batch details and cannot enter stock purchase receipts`);
       normalizeUnitDefinition(unit, unit.version);
       if (line.looseUnits >= unit.unitsPerPack || line.freeLooseUnits >= unit.unitsPerPack) throw new CommandError(400, "Loose quantities must be smaller than one pack");
       const billedBaseUnits = toBaseUnits(line.packs, unit.unitsPerPack) + line.looseUnits, freeBaseUnits = toBaseUnits(line.freePacks, unit.unitsPerPack) + line.freeLooseUnits;

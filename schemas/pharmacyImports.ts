@@ -2,13 +2,18 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 import { object, identifier, text } from "./pharmacyPurchases.ts";
 
 export const PHARMACY_IMPORT_FIELDS = {
-  catalogue: ["sourceId", "name", "genericName", "composition", "category", "scheduleType", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter", "sellingPrice", "barcode", "manufacturer", "marketer", "strength", "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment"],
+  catalogue: ["sourceId", "name", "genericName", "composition", "category", "scheduleType", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter", "sellingPrice", "barcode", "manufacturer", "marketer", "strength", "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment", "batchNumber", "expiryPrecision", "expiry", "mrp", "retailNonLot"],
   opening_stock: ["sourceId", "medicineId", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter", "packs", "looseUnits", "batchNumber", "expiryPrecision", "expiry", "purchaseTotal", "sellingPrice", "mrp"],
   customer_dues: ["sourceId", "partyId", "sourceDate", "amount"],
   supplier_dues: ["sourceId", "partyId", "sourceDate", "amount"],
 } as const;
 export type PharmacyImportKind = keyof typeof PHARMACY_IMPORT_FIELDS;
-const optional = new Set(["composition", "marketer", "outerPackUnit", "packsPerOuter", "barcode", "manufacturer", "strength", "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment"]);
+export const CATALOGUE_OPTIONAL_FIELDS = [
+  "composition", "marketer", "outerPackUnit", "packsPerOuter", "barcode", "manufacturer", "strength",
+  "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment",
+  "batchNumber", "expiryPrecision", "expiry", "mrp", "retailNonLot",
+] as const;
+const optional = new Set<string>(CATALOGUE_OPTIONAL_FIELDS);
 export function importKind(value: unknown): PharmacyImportKind {
   if (typeof value !== "string" || !Object.hasOwn(PHARMACY_IMPORT_FIELDS, value)) throw new CommandError(400, "Choose catalogue, opening_stock, customer_dues or supplier_dues");
   return value as PharmacyImportKind;

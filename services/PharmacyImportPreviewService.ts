@@ -9,12 +9,13 @@ import { Organization } from "../models/Organization.ts";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { OperationReceipt } from "../models/OperationReceipt.ts";
-import { importPreviewInput, importReference, importKind, type PharmacyImportKind } from "../schemas/pharmacyImports.ts";
+import { importPreviewInput, importReference, importKind, CATALOGUE_OPTIONAL_FIELDS, type PharmacyImportKind } from "../schemas/pharmacyImports.ts";
 import { PHARMACY_IMPORT_FIELDS } from "../schemas/pharmacyImports.ts";
 import { identifier, calendarDate } from "../schemas/pharmacyPurchases.ts";
 import { parsePharmacyCsv, csvWhole, csvPaise } from "../utilities/pharmacyCsv.ts";
 import { catalogueFields, normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
 import { normalizeStockReceipt, receiptQuantity, lotExpiry } from "../utilities/pharmacyLot.ts";
+import { normalizeBillingSupply, pharmacyInventoryMode } from "../utilities/pharmacyInventoryMode.ts";
 import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
 import { decryptField } from "../utilities/cryptoEnvelope.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
@@ -26,6 +27,7 @@ import { normalizeMedicineSearch, medicineSearchAnchor } from "../utilities/medi
 import { MEDICINE_SCHEDULE_TYPES } from "../utilities/pharmacyControlledPolicy.ts";
 import { PHARMACY_TAX_TREATMENTS, evaluateHsnGstAdvisory } from "../utilities/pharmacyTax.ts";
 import { checkDpcoCeiling } from "./PharmacyDpcoService.ts";
+import { isNonLotRetailProduct } from "../utilities/pharmacyCounterProduct.ts";
 
 export interface ImportRow { sourceLine: number; sourceId: string; sourceKey: string; fields: Record<string, string>; error?: string; data?: Record<string, any> }
 export interface ImportUnit { sourceKey: string; rows: number[]; invalid: boolean; factHash: string; facts: Record<string, any> | Record<string, any>[] }
@@ -48,7 +50,7 @@ export async function inspectPharmacyImport(req: FastifyRequest) {
     headers: parsed.headers,
     rowCount: parsed.records.length,
     fields: PHARMACY_IMPORT_FIELDS[kind],
-    optionalFields: ["composition", "marketer", "outerPackUnit", "packsPerOuter", "barcode", "manufacturer", "strength", "reorderLevel", "rackLocation", "hsnCode", "gstRate", "taxTreatment"],
+    optionalFields: kind === "catalogue" ? [...CATALOGUE_OPTIONAL_FIELDS] : [],
   };
 }
 
@@ -62,6 +64,7 @@ export async function previewPharmacyImport(req: FastifyRequest) {
   const organization = await Organization.findById(scope.organizationId).select("currency countryCode").lean();
   if (organization?.currency !== "INR" || organization.countryCode !== "IN") throw new CommandError(409, "Import INR amounts require an explicit India/INR organization profile");
   const timezone = await getLocationTimezone(scope.locationId), today = locationDateKey(new Date(), timezone);
+  const branchInventory = input.kind === "catalogue" ? await pharmacyInventoryMode(scope.locationId) : null;
   const rows: ImportRow[] = parsed.records.map(record => {
     const fields = Object.fromEntries(Object.entries(input.mapping).map(([field, header]) => [field, record.cells[header]]));
     let sourceId = fields.sourceId?.trim() || "";
@@ -71,9 +74,14 @@ export async function previewPharmacyImport(req: FastifyRequest) {
       sourceId = importReference(sourceId, "source row ID"); row.sourceId = sourceId;
       if (input.kind === "catalogue") {
         if (!(MEDICINE_SCHEDULE_TYPES as readonly string[]).includes(fields.scheduleType)) throw new CommandError(400, "An explicit source schedule classification is required; sale approval remains separate");
+        const retailFlag = fields.retailNonLot?.trim().toLowerCase();
+        if (retailFlag && retailFlag !== "true" && retailFlag !== "false") {
+          throw new CommandError(400, "General merchandise without batch must be true, false or blank");
+        }
+        const resolvedGenericName = fields.genericName?.trim() ? fields.genericName : (retailFlag === "true" ? fields.name : fields.genericName);
         const metadata = catalogueFields({
           name: fields.name,
-          genericName: fields.genericName,
+          genericName: resolvedGenericName,
           category: fields.category,
           ...(fields.composition ? { composition: fields.composition } : {}),
           ...(fields.barcode ? { barcodes: [fields.barcode] } : {}),
@@ -98,11 +106,37 @@ export async function previewPharmacyImport(req: FastifyRequest) {
         if (hsnCode && parsedGstRate !== undefined && treatment) {
           evaluateHsnGstAdvisory(hsnCode, parsedGstRate, treatment as any, today);
         }
+        const pricePaise = csvPaise(fields.sellingPrice, "selling price");
+        const batchText = fields.batchNumber?.trim() || "";
+        const precisionText = fields.expiryPrecision?.trim() || "";
+        const expiryText = fields.expiry?.trim() || "";
+        const mrpText = fields.mrp?.trim() || "";
+        if (retailFlag === "true" && (branchInventory?.mode !== "billing_only" || batchText || precisionText || expiryText || mrpText ||
+          !isNonLotRetailProduct({ retailNonLot: true, scheduleType: fields.scheduleType, stockQuantity: 0 }))) {
+          throw new CommandError(400, "Merchandise without batch requires a billing-only branch, general sale classification and no batch, expiry or MRP fields");
+        }
+        let billingSupply: ReturnType<typeof normalizeBillingSupply> | undefined;
+        if (batchText || precisionText || expiryText || mrpText) {
+          if (branchInventory?.mode !== "billing_only") {
+            throw new CommandError(400, "Batch, expiry and MRP columns on catalogue import apply only to billing-only branches; tracked branches receive batches through Opening physical stock");
+          }
+          const precision = precisionText || (/^\d{4}-\d{2}-\d{2}$/.test(expiryText) ? "day" : "month");
+          const mrpPaise = mrpText ? csvPaise(mrpText, "MRP") : pricePaise;
+          billingSupply = normalizeBillingSupply({ batchNumber: batchText, expiry: { precision, value: expiryText }, mrpPaise });
+          if (lotExpiry(billingSupply.expiry, timezone).cutoff <= new Date()) {
+            throw new CommandError(400, "Printed supply expiry must be in the future");
+          }
+          if (pricePaise > billingSupply.mrpPaise) {
+            throw new CommandError(400, "Selling price cannot exceed the printed MRP");
+          }
+        }
         row.data = {
           ...metadata,
           unitDefinition,
           scheduleType: fields.scheduleType,
-          price: csvPaise(fields.sellingPrice, "selling price") / 100,
+          price: pricePaise / 100,
+          ...(retailFlag === "true" ? { retailNonLot: true } : {}),
+          ...(billingSupply ? { billingSupply } : {}),
           ...(hsnCode ? { hsnCode } : {}),
           ...(parsedGstRate !== undefined ? { gstRate: parsedGstRate } : {}),
         };
@@ -154,7 +188,7 @@ export async function previewPharmacyImport(req: FastifyRequest) {
         strength: row.data!.strength || undefined,
         dosageForm: row.data!.category,
         effectiveDateKey: today,
-        unitSellingPaiseInclTax: Math.round(Number(row.data!.price || 0) * 100),
+        unitSellingPaiseInclTax: Math.max(Math.round(Number(row.data!.price || 0) * 100), row.data!.billingSupply?.mrpPaise ?? 0),
         gstRatePercent: typeof row.data!.gstRate === "number" ? row.data!.gstRate : undefined,
       });
       if (dpco.violated) {

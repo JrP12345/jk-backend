@@ -190,4 +190,69 @@ describe("Reviewed source CSV import", () => {
     const changed = await commit(f, view); expect(changed.statusCode, changed.body).toBe(200); expect(changed.json().data.counts.failed).toBe(1);
     expect((await Medicine.findById(f.empty.id))!.stockQuantity).toBe(0);
   });
+  it("imports explicitly reviewed general merchandise only on a billing-only branch", async () => {
+    const f = await fixture();
+    const { Location } = await import("../models/Location.ts");
+    const item = { ...catalogue("retail-1", "0009123"), category: "other", retailNonLot: "true" };
+    const tracked = await preview(f, "catalogue", [{ ...item, sourceId: "tracked-retail" }], { sourceReference: "Tracked merchandise" });
+    expect(tracked.view.units[0].status).toBe("invalid");
+    await Location.updateOne({ _id: f.locationId }, { "pharmacyCapability.inventoryMode": "billing_only" });
+    const restricted = await preview(f, "catalogue", [{ ...item, scheduleType: "schedule_h" }], { sourceReference: "Restricted product" });
+    expect(restricted.view.units[0].status).toBe("invalid");
+    const blankGeneric = { ...item, sourceId: "retail-blank-generic", barcode: "0009124", genericName: "" };
+    const { view } = await preview(f, "catalogue", [item, blankGeneric], { sourceReference: "Billing-only merchandise" });
+    expect(view.units.map((u: { status: string }) => u.status)).toEqual(["unprocessed", "unprocessed"]);
+    const saved = await commit(f, view);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.json().data.units[0].result).toMatchObject({ classificationReviewRequired: true, taxReviewRequired: true });
+    expect(await Medicine.findOne({ locationId: f.locationId, barcodes: "0009123" }).lean()).toMatchObject({ retailNonLot: true, stockQuantity: 0 });
+    expect(await Medicine.findOne({ locationId: f.locationId, barcodes: "0009124" }).lean()).toMatchObject({ retailNonLot: true, genericName: item.name, stockQuantity: 0 });
+  });
+  it("imports optional batch, expiry and MRP cleanly in billing_only mode and rejects them in tracked mode or when invalid", async () => {
+    const f = await fixture();
+    const { Location } = await import("../models/Location.ts");
+    const { PharmacyDpcoCeiling } = await import("../models/PharmacyDpcoCeiling.ts");
+    const trackedAttempt = await preview(f, "catalogue", [{ ...catalogue("tracked-supply", "0009001"), batchNumber: "BATCH-1", expiryPrecision: "month", expiry: "2099-12", mrp: "0.50" }]);
+    expect(trackedAttempt.view.units[0].status).toBe("invalid");
+    expect(trackedAttempt.view.rows[0].error).toMatch(/billing-only/i);
+
+    await Location.updateOne({ _id: f.locationId }, { "pharmacyCapability.inventoryMode": "billing_only" });
+    const invalidMrp = await preview(f, "catalogue", [{ ...catalogue("low-mrp", "0009002"), batchNumber: "BATCH-2", expiryPrecision: "month", expiry: "2099-12", mrp: "0.20" }], { sourceReference: "Billing-only low MRP" });
+    expect(invalidMrp.view.units[0].status).toBe("invalid");
+    expect(invalidMrp.view.rows[0].error).toMatch(/MRP/i);
+
+    const expired = await preview(f, "catalogue", [{ ...catalogue("expired-supply", "0009004"), batchNumber: "BATCH-OLD", expiryPrecision: "month", expiry: "2020-01", mrp: "0.50" }], { sourceReference: "Billing-only expired supply" });
+    expect(expired.view.units[0].status).toBe("invalid");
+    expect(expired.view.rows[0].error).toMatch(/future/i);
+
+    await PharmacyDpcoCeiling.create({
+      organizationId: f.organizationId,
+      genericName: "Dpco Controlled Salt",
+      normalizedGenericName: "dpcocontrolledsalt",
+      ceilingPricePaise: 100,
+      gstRatePercent: 5,
+      notificationRef: "NPPA-SO-TEST",
+      effectiveFrom: "2025-01-01",
+      active: true,
+    });
+    const dpcoViolated = await preview(f, "catalogue", [{ ...catalogue("dpco-mrp", "0009005"), genericName: "Dpco Controlled Salt", sellingPrice: "0.50", gstRate: "5", batchNumber: "BATCH-DPCO", expiryPrecision: "month", expiry: "2099-12", mrp: "2.00" }], { sourceReference: "Billing-only DPCO check" });
+    expect(dpcoViolated.view.units[0].status).toBe("invalid");
+    expect(dpcoViolated.view.rows[0].error).toMatch(/DPCO 2013/i);
+
+    const switchedPreview = await preview(f, "catalogue", [{ ...catalogue("switched-branch", "0009006"), batchNumber: "BATCH-SW", expiryPrecision: "month", expiry: "2099-12", mrp: "0.50" }], { sourceReference: "Billing-only branch switch" });
+    await Location.updateOne({ _id: f.locationId }, { "pharmacyCapability.inventoryMode": "tracked" });
+    const switchedCommit = await commit(f, switchedPreview.view);
+    expect(switchedCommit.statusCode).toBe(200);
+    expect(switchedCommit.json().data.counts.failed).toBe(1);
+    expect(await Medicine.findOne({ locationId: f.locationId, barcodes: "0009006" })).toBeNull();
+
+    await Location.updateOne({ _id: f.locationId }, { "pharmacyCapability.inventoryMode": "billing_only" });
+    const { view } = await preview(f, "catalogue", [{ ...catalogue("valid-supply", "0009003"), batchNumber: "BATCH-99", expiryPrecision: "month", expiry: "2099-12", mrp: "0.50" }], { sourceReference: "Billing-only valid batch" });
+    expect(view.units[0].status).toBe("unprocessed");
+    const saved = await commit(f, view);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.json().data.counts.posted).toBe(1);
+    const created = await Medicine.findById(saved.json().data.units[0].result.medicineId).lean();
+    expect(created!.billingSupply).toEqual({ batchNumber: "BATCH-99", expiry: { precision: "month", value: "2099-12" }, mrpPaise: 50 });
+  });
 });

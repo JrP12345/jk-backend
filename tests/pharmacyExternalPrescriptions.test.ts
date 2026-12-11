@@ -213,3 +213,25 @@ it("lets an authorized administrator configure and revoke actual pharmacist evid
   const ordinaryPharmacist = await fixture("general", false);
   expect((await app.inject({ method: "PUT", url: `/api/pharmacy/locations/${ordinaryPharmacist.locationId}/professionals/${ordinaryPharmacist.user.id}/pharmacist`, headers: ordinaryPharmacist.headers, payload: declaration })).statusCode).toBe(403);
 });
+
+it("excludes retailNonLot general merchandise from external prescription lookup and recording", async () => {
+  const f = await fixture("general");
+  await Location.updateOne({ _id: f.locationId }, { $set: { pharmacyCapability: { enabled: true, inventoryMode: "billing_only", revision: 1 } } });
+  const merch = await Medicine.create({
+    locationId: f.locationId,
+    name: "Merchandise Comb",
+    genericName: "Merchandise Comb",
+    price: 20,
+    stockQuantity: 0,
+    scheduleType: "general",
+    retailNonLot: true,
+    unitDefinition: { version: 1, baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 },
+    dispensingRevision: 1,
+    dispensingReview: { scheduleType: "general", confirmedAt: new Date(), confirmedBy: f.user.id, reviewReference: "Synthetic merch review" },
+  });
+  const list = await app.inject({ method: "GET", url: `/api/pharmacy/external-prescriptions/products?locationId=${f.locationId}&search=Merchandise`, headers: f.headers });
+  expect(list.statusCode, list.body).toBe(200);
+  expect(list.json().data.items.some((item: { id: string }) => item.id === merch.id)).toBe(false);
+  const blocked = await record(f, { ...f.rxInput, lines: [{ medicineId: merch.id, quantity: 1, expectedDispensingRevision: 1, expectedUnitVersion: 1, instructions: "Use as directed" }] });
+  expect(blocked.statusCode).toBe(409);
+});

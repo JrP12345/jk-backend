@@ -50,6 +50,7 @@ const MedicineSchema = new Schema({
   },
   expiryDate: { type: Date },
   batchNumber: { type: String },
+  retailNonLot: { type: Boolean },
   billingSupply: { type: new Schema({ batchNumber: { type: String, required: true, maxlength: 100 },
     expiry: { precision: { type: String, enum: ["day", "month"], required: true }, value: { type: String, required: true } },
     mrpPaise: { type: Number, required: true, min: 0, max: 100_000_000_000, validate: Number.isSafeInteger },

@@ -71,6 +71,9 @@ export async function reviewMedicineDispensing(req: FastifyRequest, reply: Fasti
     const revision = revisionFilter(expectedRevision);
     if (!genuineDetail(reviewReference)) throw new CommandError(409, "A genuine classification review reference is required");
     const nextScheduleC = typeof requiresScheduleC === "boolean" ? requiresScheduleC : Boolean(medicine.requiresScheduleC);
+    if (medicine.retailNonLot && (scheduleType !== "general" || nextScheduleC)) {
+      throw new CommandError(409, "General merchandise without lot details cannot use restricted or regulated drug schedules");
+    }
     const saved = await withTransaction(async session => {
       const updated = await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null,
         ...(revision ? { dispensingRevision: revision } : { $or: [{ dispensingRevision: 0 }, { dispensingRevision: { $exists: false } }] }) },

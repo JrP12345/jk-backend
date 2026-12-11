@@ -14,7 +14,7 @@ export const objectIdParamSchema = {
 export const createMedicineSchema = {
   body: {
     type: "object",
-    required: ["locationId", "name", "genericName", "price"],
+    required: ["locationId", "name", "price"],
     properties: {
       locationId: { type: "string", pattern: objectIdPattern },
       organizationId: { type: "string", pattern: objectIdPattern },
@@ -47,6 +47,7 @@ export const createMedicineSchema = {
       } },
       expiryDate: { type: "string", minLength: 1 },
       batchNumber: { type: "string", minLength: 1 },
+      retailNonLot: { type: "boolean" },
       billingSupply: { type: "object", additionalProperties: false, required: ["batchNumber", "expiry", "mrpPaise"], properties: {
         batchNumber: { type: "string", minLength: 1, maxLength: 100 }, mrpPaise: { type: "integer", minimum: 0, maximum: 100_000_000_000 },
         expiry: { type: "object", additionalProperties: false, required: ["precision", "value"], properties: { precision: { type: "string", enum: ["day", "month"] }, value: { type: "string", minLength: 7, maxLength: 10 } } },
@@ -79,10 +80,12 @@ export const createMedicineSchema = {
 };
 export const updateMedicineSchema = { body: { ...createMedicineSchema.body, required: [], properties: {
   ...createMedicineSchema.body.properties, expectedUnitVersion: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
+  expectedCatalogueUpdatedAt: { type: "string", format: "date-time" },
 } } };
 export const medicineListSchema = { querystring: { type: "object", additionalProperties: false, properties: {
   locationId: { type: "string", pattern: objectIdPattern }, organizationId: { type: "string", pattern: objectIdPattern }, organization_id: { type: "string", pattern: objectIdPattern },
   search: { type: "string", maxLength: 100 }, barcode: { type: "string", minLength: 1, maxLength: 64 },
+  barcodes: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 64 } },
   medicineIds: { type: "string", pattern: "^[a-fA-F0-9]{24}(,[a-fA-F0-9]{24}){0,99}$", maxLength: 2499 },
   page: { type: "integer", minimum: 1, maximum: 100000 }, limit: { type: "integer", minimum: 1, maximum: 100 },
   stockFilter: { type: "string", enum: ["all", "low", "out", "expired"] },

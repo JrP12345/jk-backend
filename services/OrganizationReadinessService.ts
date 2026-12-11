@@ -79,9 +79,11 @@ export async function readOrganizationReadiness(req: FastifyRequest, locationId:
   const availability = await pharmacyCounterAvailability(req, locationId);
   if (availability.mode !== "cloud") return { ...base, step: "counter_offline" };
   const products = await Medicine.find({ locationId, deletedAt: null, scheduleType: { $in: ["general", "otc", "schedule_g"] },
-    "saleControl.blocked": { $ne: true }, "unitDefinition.version": { $gte: 1 }, "dispensingRevision": { $gte: 1 },
-    ...(capability.inventoryMode === "tracked" ? { stockQuantity: { $gt: 0 } } : { "billingSupply.batchNumber": { $exists: true } }),
-  }).select("unitDefinition").limit(6).lean();
+    "saleControl.blocked": { $ne: true }, "unitDefinition.version": { $gte: 1 }, "dispensingRevision": { $gte: 1 }, "taxRevision": { $gte: 1 },
+    ...(capability.inventoryMode === "tracked" ? { stockQuantity: { $gt: 0 } } : {
+      $or: [{ "billingSupply.batchNumber": { $exists: true } }, { retailNonLot: true }],
+    }),
+  }).select("unitDefinition").limit(50).lean();
   for (const product of products) {
     try {
       const intent = pharmacyQuoteInput({ locationId, expectedInventoryMode: capability.inventoryMode,

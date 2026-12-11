@@ -84,6 +84,7 @@ export async function receivePharmacyStockInTransaction(authority: StockReceiptA
   if (organization?.currency !== "INR" || organization.countryCode !== "IN") throw new CommandError(409, "Stock receipt paise amounts require an explicitly configured India/INR organization");
   const medicine = await Medicine.findOne({ _id: input.medicineId, locationId: input.locationId, deletedAt: null }).session(session);
   if (!medicine) throw new CommandError(404, "Medicine not found");
+  if (medicine.retailNonLot) throw new CommandError(409, `${medicine.name} is general merchandise without batch tracking and cannot receive lot stock`);
   const unit = medicine.unitDefinition;
   if (!unit) throw new CommandError(409, "Review and configure units on an empty product before using explicit stock receipts");
   if (source && (["version", "baseUnit", "packUnit", "unitsPerPack", "outerPackUnit", "packsPerOuter"] as const).some(field => unit[field] !== source.unitSnapshot[field])) throw new CommandError(409, "Received product units differ from the posted purchase snapshot");

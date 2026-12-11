@@ -17,7 +17,7 @@ import { pinActivePharmacyLocation, pinPharmacyContinuityLocation } from "../uti
 import { COUNTER_PRODUCT_FIELDS, counterProduct } from "../utilities/pharmacyCounterProduct.ts";
 import { genuineDetail } from "../utilities/pharmacyEvidence.ts";
 import { normalizeBillingSupply, pharmacyInventoryMode } from "../utilities/pharmacyInventoryMode.ts";
-import { normalizeStockReceipt } from "../utilities/pharmacyLot.ts";
+import { lotExpiry, normalizeStockReceipt } from "../utilities/pharmacyLot.ts";
 import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { inclusiveTax, toPaise } from "../utilities/pharmacyTax.ts";
 import { checkLocationAccess, checkOperationalRecordAccess } from "../utilities/tenant.ts";
@@ -185,7 +185,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       : raw.barcode ? normalizeBarcodes([raw.barcode]) : undefined;
     const metadata = catalogueFields({
       name: raw.name,
-      genericName: raw.genericName,
+      genericName: raw.genericName ?? (raw.retailNonLot === true ? raw.name : undefined),
       ...(raw.composition !== undefined ? { composition: raw.composition } : {}),
       ...(raw.manufacturer !== undefined ? { manufacturer: raw.manufacturer } : {}),
       ...(raw.marketer !== undefined ? { marketer: raw.marketer } : {}),
@@ -202,14 +202,6 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     const gstRate = raw.gstRate === undefined ? 5 : Number(raw.gstRate);
     if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) throw new CommandError(400, "GST rate must be between 0 and 100");
     inclusiveTax(0, gstRate);
-    await assertDpcoCeilingCompliance({
-      organizationId: access.organizationId,
-      genericName: String(metadata.genericName || raw.genericName),
-      strength: metadata.strength ? String(metadata.strength) : undefined,
-      dosageForm: metadata.category ? String(metadata.category) : undefined,
-      unitSellingPaiseInclTax: pricePaise,
-      gstRatePercent: gstRate,
-    });
     const taxTreatment = raw.taxTreatment ? String(raw.taxTreatment) : gstRate === 0 ? "nil_rated" : "taxable";
     if (!["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(taxTreatment) || (taxTreatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
       throw new CommandError(400, "Tax treatment and GST rate must match");
@@ -232,7 +224,24 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       if (!genuineDetail(reviewReference)) throw new CommandError(409, "Enter a genuine classification review reference (3+ characters) to approve for counter sale");
     }
     const billingSupply = raw.billingSupply !== undefined ? normalizeBillingSupply(raw.billingSupply) : undefined;
-    if (approveForSale && branch.mode === "billing_only" && !billingSupply) {
+    if (billingSupply) {
+      if (branch.mode !== "billing_only") throw new CommandError(409, "Billing supply details apply only to billing-only branches");
+      if (pricePaise > billingSupply.mrpPaise) throw new CommandError(409, "Selling price cannot exceed printed MRP");
+      if (lotExpiry(billingSupply.expiry, branch.timezone).cutoff <= new Date()) throw new CommandError(409, "Printed supply expiry must be in the future");
+    }
+    await assertDpcoCeilingCompliance({
+      organizationId: access.organizationId,
+      genericName: String(metadata.genericName || raw.genericName || raw.name),
+      strength: metadata.strength ? String(metadata.strength) : undefined,
+      dosageForm: metadata.category ? String(metadata.category) : undefined,
+      unitSellingPaiseInclTax: Math.max(pricePaise, billingSupply?.mrpPaise ?? 0),
+      gstRatePercent: gstRate,
+    });
+    const retailNonLot = raw.retailNonLot === true;
+    if (raw.retailNonLot !== undefined && typeof raw.retailNonLot !== "boolean") throw new CommandError(400, "Invalid merchandise classification");
+    if (retailNonLot && (branch.mode !== "billing_only" || billingSupply || hasInitialBatch)) throw new CommandError(409, "General merchandise without lot details requires billing-only mode and no stock or batch evidence");
+    if (retailNonLot && (typeof raw.hsnCode !== "string" || raw.hsnCode.trim() !== hsnCode || typeof raw.gstRate !== "number" || !raw.taxTreatment)) throw new CommandError(400, "Enter explicit tax details for this merchandise");
+    if (approveForSale && branch.mode === "billing_only" && !billingSupply && !retailNonLot) {
       throw new CommandError(400, "Record billing-only supply batch, expiry and MRP to sell immediately");
     }
 
@@ -286,6 +295,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       const created = await createWithSession<InstanceType<typeof Medicine>>(Medicine, {
         locationId,
         ...metadata,
+        ...(retailNonLot ? { retailNonLot: true } : {}),
         ...(billingSupply ? { billingSupply } : {}),
         stockQuantity: 0,
         price: raw.price,
@@ -318,7 +328,8 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
         await pinPharmacyContinuityLocation(locationId, session);
       }
 
-      await pinActivePharmacyLocation(locationId, session, true, Boolean(batchSpec));
+      const location = await pinActivePharmacyLocation(locationId, session, true, Boolean(batchSpec));
+      if (retailNonLot && location.pharmacyCapability?.inventoryMode !== "billing_only") throw new CommandError(409, "Branch inventory mode changed; reload before creating merchandise");
       const latestDoc = await Medicine.findById(created._id).session(session);
       const latestCounter = await Medicine.findById(created._id).select(COUNTER_PRODUCT_FIELDS).session(session).lean();
       return {

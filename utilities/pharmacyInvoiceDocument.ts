@@ -22,7 +22,8 @@ export function counterInvoiceDocument(invoice: any, source: { lines: any[] }) {
       ...(line.billedRateNumeratorPaise !== undefined ? { billedRateNumeratorPaise: line.billedRateNumeratorPaise } : {}),
       ...(line.billedRateDenominatorUnits !== undefined ? { billedRateDenominatorUnits: line.billedRateDenominatorUnits } : {}),
       ...(line.scheme || item.scheme ? { scheme: line.scheme || item.scheme } : {}),
-      batches: line.pricingAllocations.map((lot: any) => ({
+      ...(line.pricingAllocations[0]?.nonLot ? { nonLotUnitPricePaise: Math.round(line.pricingAllocations[0].unitPrice * 100) } : {}),
+      batches: line.pricingAllocations.filter((lot: any) => !lot.nonLot).map((lot: any) => ({
         batchId: lot.batchId,
         batchNumber: lot.batchNumber,
         expiryValue: lot.expiryValue,

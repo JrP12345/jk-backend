@@ -18,7 +18,7 @@ const schema = new Schema({
     quarantineBatchId: { type: Schema.Types.ObjectId },
     restockBatchId: { type: Schema.Types.ObjectId },
     disposition: { type: String, enum: ["quarantined", "restock"] },
-    description: { type: String, required: true }, batchNumber: { type: String, required: true },
+    description: { type: String, required: true }, batchNumber: { type: String }, nonLot: Boolean,
     expiryValue: { type: String },
     quantity: { ...whole, min: 1 },
     billedQuantity: { type: Number, min: 0, validate: Number.isSafeInteger },
@@ -32,8 +32,9 @@ schema.index({ organizationId: 1, locationId: 1, invoiceId: 1, revision: 1 }, { 
 schema.pre("validate", function () {
   const isUnlinked = this.returnKind === "unlinked_expiry";
   if (!this.lines.length || this.lines.length > 100) throw new Error("Return lines do not reconcile");
+  if (this.lines.some(line => line.nonLot ? isUnlinked || this.inventoryMode !== "billing_only" || Boolean(line.batchNumber || line.expiryValue) : !line.batchNumber)) throw new Error("Return stock evidence is incomplete");
   if (isUnlinked) {
-    const keys = this.lines.map(line => `${line.medicineId}:${line.batchNumber.trim().toUpperCase()}`);
+    const keys = this.lines.map(line => `${line.medicineId}:${line.batchNumber!.trim().toUpperCase()}`);
     if (new Set(keys).size !== keys.length || this.lines.some(line => line.condition !== "expired" || line.disposition !== "quarantined")) {
       throw new Error("Unlinked expiry returns require distinct medicine/batch expired lines with quarantine disposition");
     }

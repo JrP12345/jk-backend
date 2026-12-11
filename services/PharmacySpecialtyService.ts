@@ -58,7 +58,7 @@ export async function configureMedicineSpecialtyProfile(req: FastifyRequest, rep
   const updated = await withTransaction(async session => {
     requireStockTransaction(session);
     const saved = await Medicine.findOneAndUpdate(
-      { _id: medicineId, locationId: scope.locationId, deletedAt: null },
+      { _id: medicineId, locationId: scope.locationId, deletedAt: null, ...(mode !== "standard" ? { retailNonLot: { $ne: true } } : {}) },
       {
         $set: {
           specialtyProfile: {
@@ -80,7 +80,12 @@ export async function configureMedicineSpecialtyProfile(req: FastifyRequest, rep
       },
       { session, returnDocument: "after", runValidators: true },
     );
-    if (!saved) throw new CommandError(404, "Medicine not found at this branch");
+    if (!saved) {
+      if (mode !== "standard" && await Medicine.exists({ _id: medicineId, locationId: scope.locationId, deletedAt: null, retailNonLot: true }).session(session)) {
+        throw new CommandError(409, "General merchandise without lot details cannot use specialty dispensing workflows");
+      }
+      throw new CommandError(404, "Medicine not found at this branch");
+    }
     await pinActivePharmacyLocation(scope.locationId, session);
     await createWithSession(
       AuditLog,

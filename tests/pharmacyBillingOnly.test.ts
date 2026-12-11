@@ -29,6 +29,38 @@ async function fixture() {
 }
 
 describe("Whole-branch billing without stock accounting", () => {
+  it("issues and returns a mixed bill without inventing a merchandise lot", async () => {
+    const f = await fixture();
+    expect((await settings(f, "billing_only")).statusCode).toBe(200);
+    const payload = { name: "Synthetic toothbrush", genericName: "Toothbrush", category: "other", locationId: f.locationId, price: 10, stockQuantity: 0, retailNonLot: true, unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 } };
+    const create = (product: object) => app.inject({ method: "POST", url: "/api/medicines", headers: f.headers, payload: product });
+    expect((await create({ ...payload, scheduleType: "schedule_h" })).statusCode).toBe(409);
+    const created = await create(payload);
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().data.id;
+    const extra = { ...f.input.lines[0], lineId: key(), medicineId: id, quantity: 1, expectedLineTotalPaise: 1000 };
+    const input = { ...f.input, lines: [...f.input.lines, extra], expectedTotalPaise: 3000 };
+    expect((await save(f, input)).statusCode).toBe(409);
+    await Medicine.updateOne({ _id: id }, { $set: { dispensingRevision: 1, dispensingReview: { scheduleType: "general", confirmedAt: new Date(), confirmedBy: f.user.id, reviewReference: "Synthetic merchandise review" } } });
+    await pharmacyTaxFixture(f.locationId, [id], f.user.id);
+    const before = await StockMovement.countDocuments({ locationId: f.locationId });
+    const response = await save(f, input);
+    expect(response.statusCode, response.body).toBe(201);
+    expect(response.json().data.document.items).toMatchObject([{ batches: [{ batchNumber: "PRINTED-LOT" }] }, { batches: [], nonLotUnitPricePaise: 1000 }]);
+    const path = `/api/pharmacy/invoices/${response.json().data.invoiceId}`;
+    const source = await app.inject({ method: "GET", url: `${path}/return-source?locationId=${f.locationId}`, headers: f.headers });
+    expect(source.statusCode, source.body).toBe(200);
+    const row = source.json().data.lines.find((line: { nonLot?: boolean }) => line.nonLot);
+    expect(row).toMatchObject({ description: "Synthetic toothbrush", eligibleForRestock: false, nonLot: true });
+    expect(row).not.toHaveProperty("batchNumber");
+    const request = { locationId: f.locationId, reason: "Merchandise returned", reviewReference: "Synthetic approval", confirmedQuarantine: true, lines: [{ sourceLineId: row.sourceLineId, sourceBatchId: row.sourceBatchId, quantity: 1, condition: "unopened" }] };
+    const quote = await app.inject({ method: "POST", url: `${path}/returns/quote`, headers: f.headers, payload: request });
+    expect(quote.statusCode, quote.body).toBe(200);
+    const returned = await app.inject({ method: "POST", url: `${path}/returns`, headers: { ...f.headers, "idempotency-key": key() }, payload: quote.json().data.issueInput });
+    expect(returned.statusCode, returned.body).toBe(201);
+    expect(returned.json().data.creditedPaise).toBe(1000);
+    expect(await StockMovement.countDocuments({ locationId: f.locationId })).toBe(before);
+  });
   it("reports missing counter details together on a branch-scoped product lookup", async () => {
     const f = await fixture();
     await settings(f, "billing_only");
@@ -85,6 +117,30 @@ describe("Whole-branch billing without stock accounting", () => {
     const updated = await update({ ...payload.billingSupply, batchNumber: "PRINTED-2" }); expect(updated.statusCode, updated.body).toBe(200);
     expect(updated.json().data.billingSupply.batchNumber).toBe("PRINTED-2");
     expect(await StockMovement.countDocuments({ medicineId: product.id })).toBe(0);
+  });
+
+  it("pins distinct billing-only products in one write while keeping printed quantities", async () => {
+    const f = await fixture();
+    expect((await settings(f, "billing_only")).statusCode).toBe(200);
+    const original = (await Medicine.findById(f.product.id).lean())!;
+    const second = await Medicine.create({ ...original, _id: new mongoose.Types.ObjectId(), name: "Second billing-only item" });
+    const movements = await StockMovement.countDocuments({ locationId: f.locationId });
+    const pin = vi.spyOn(Medicine.collection, "updateMany");
+    try {
+      const lines = [
+        { ...f.input.lines[0], quantity: 20, expectedLineTotalPaise: 20000 },
+        { ...f.input.lines[0], lineId: key(), medicineId: second.id },
+      ];
+      const result = await save(f, { ...f.input, lines, expectedTotalPaise: 22000 });
+      expect(result.statusCode, result.body).toBe(201);
+      expect(result.json().data).toMatchObject({ totalPaise: 22000,
+        document: { items: [{ batches: [{ quantity: 20 }] }, { batches: [{ quantity: 2 }] }] } });
+      expect(pin).toHaveBeenCalledOnce();
+      expect(pin.mock.calls[0][0]).toMatchObject({ _id: { $in: expect.arrayContaining([f.product._id, second._id]) }, deletedAt: null });
+      expect(await StockMovement.countDocuments({ locationId: f.locationId })).toBe(movements);
+    } finally {
+      pin.mockRestore();
+    }
   });
 
   it("rejects stale mode, missing/expired supply evidence, MRP excess, restricted products, foreign products and changed prices without issuing a bill", async () => {
@@ -167,9 +223,9 @@ describe("Whole-branch billing without stock accounting", () => {
   it("rechecks a catalogue price changed between its snapshot read and technical lock", async () => {
     const f = await fixture(); await settings(f, "billing_only");
     let reached = false, release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; }), write = Medicine.collection.updateOne.bind(Medicine.collection);
-    const spy = vi.spyOn(Medicine.collection, "updateOne").mockImplementation(((filter: any, update: any, options: any) => {
-      if (!reached && String(filter._id) === f.product.id && update.$inc?.__v === 1) { reached = true; return gate.then(() => (write as any)(filter, update, options)); }
+    const gate = new Promise<void>(resolve => { release = resolve; }), write = Medicine.collection.updateMany.bind(Medicine.collection);
+    const spy = vi.spyOn(Medicine.collection, "updateMany").mockImplementation(((filter: any, update: any, options: any) => {
+      if (!reached && filter._id?.$in?.some((id: unknown) => String(id) === f.product.id) && update.$inc?.__v === 1) { reached = true; return gate.then(() => (write as any)(filter, update, options)); }
       return (write as any)(filter, update, options);
     }) as any);
     const pending = Promise.resolve(save(f, f.input));
@@ -190,5 +246,86 @@ describe("Whole-branch billing without stock accounting", () => {
     expect(await Invoice.countDocuments({ locationId: f.locationId })).toBe(0);
     expect(await PharmacyDispense.countDocuments({ locationId: f.locationId })).toBe(0);
     expect((await Medicine.collection.findOne({ _id: f.product._id }))!.__v).toBe(original!.__v);
+  });
+
+  it("enforces billing-supply MRP, expiry, retailNonLot classification, DPCO ceilings and return guards", async () => {
+    const f = await fixture();
+    await settings(f, "billing_only");
+    const { PharmacyDpcoCeiling } = await import("../models/PharmacyDpcoCeiling.ts");
+    await PharmacyDpcoCeiling.create({
+      organizationId: f.organizationId,
+      genericName: "Ceiling Salt",
+      normalizedGenericName: "ceilingsalt",
+      ceilingPricePaise: 500,
+      gstRatePercent: 5,
+      notificationRef: "NPPA-SO-BILL",
+      effectiveFrom: "2025-01-01",
+      active: true,
+    });
+    const supply = { batchNumber: "LOT-01", expiry: { precision: "month", value: "2099-12" }, mrpPaise: 600 };
+    const overDpco = await app.inject({
+      method: "POST",
+      url: "/api/medicines",
+      headers: f.headers,
+      payload: { locationId: f.locationId, name: "ControlledMRP", genericName: "Ceiling Salt", gstRate: 5, price: 4, stockQuantity: 0, billingSupply: supply },
+    });
+    expect(overDpco.statusCode).toBe(409);
+
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/medicines",
+      headers: f.headers,
+      payload: { locationId: f.locationId, name: "Standard Item", genericName: "Synthetic", price: 10, stockQuantity: 0, unitDefinition: { baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 }, billingSupply: { batchNumber: "LOT-OK", expiry: { precision: "month", value: "2099-12" }, mrpPaise: 1200 } },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().data.id;
+    expect((await app.inject({ method: "PUT", url: `/api/medicines/${id}`, headers: f.headers, payload: { price: 15 } })).statusCode).toBe(409);
+    expect((await app.inject({ method: "PUT", url: `/api/medicines/${id}`, headers: f.headers, payload: { billingSupply: { batchNumber: "LOT-EXPIRED", expiry: { precision: "month", value: "2020-01" }, mrpPaise: 1200 } } })).statusCode).toBe(409);
+
+    const quick = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/sales/quick-product",
+      headers: f.headers,
+      payload: {
+        locationId: f.locationId,
+        name: "Quick Non-Lot Comb",
+        retailNonLot: true,
+        price: 25,
+        hsnCode: " 9615 ",
+        gstRate: 12,
+        taxTreatment: "taxable",
+        unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 },
+        approveForSale: true,
+        reviewReference: "Synthetic retail merchandise",
+      },
+    });
+    expect(quick.statusCode, quick.body).toBe(201);
+    const nonLotId = quick.json().data.medicine.id;
+    expect((await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${nonLotId}/dispensing-classification`, headers: f.headers, payload: { expectedRevision: 1, scheduleType: "schedule_h", reviewReference: "Invalid reclass" } })).statusCode).toBe(409);
+    const unlinked = await app.inject({
+      method: "POST",
+      url: "/api/pharmacy/returns/unlinked-expiry",
+      headers: { ...f.headers, "idempotency-key": key() },
+      payload: { locationId: f.locationId, confirmedQuarantine: true, reason: "Invalid batchless return", reviewReference: "Synthetic check", lines: [{ medicineId: nonLotId, batchNumber: "FAKE", expiry: { precision: "month", value: "2020-01" }, quantity: 1, creditPaise: 100, expectedStockRevision: 0 }] },
+    });
+    expect(unlinked.statusCode).toBe(409);
+
+    const missingGenericMed = await app.inject({
+      method: "POST",
+      url: "/api/medicines",
+      headers: f.headers,
+      payload: { locationId: f.locationId, name: "Standard Without Generic", price: 15 },
+    });
+    expect(missingGenericMed.statusCode).toBe(400);
+
+    const apiNonLot = await app.inject({
+      method: "POST",
+      url: "/api/medicines",
+      headers: f.headers,
+      payload: { locationId: f.locationId, name: "API Non-Lot Item", price: 15, retailNonLot: true, unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 } },
+    });
+    expect(apiNonLot.statusCode, apiNonLot.body).toBe(201);
+    expect(apiNonLot.json().data.genericName).toBe("API Non-Lot Item");
+    expect((await settings(f, "tracked", 1)).statusCode).toBe(409);
   });
 });

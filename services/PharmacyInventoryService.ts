@@ -236,6 +236,10 @@ export async function addBatchToMedicine(input: BatchAddInput): Promise<any> {
     if (medicine.locationId.toString() !== input.locationId) {
       throw new PharmacyInventoryError("Medicine is not assigned to the selected location", 404);
     }
+    await requireTrackedInventory(input.locationId, session);
+    if (medicine.retailNonLot) {
+      throw new PharmacyInventoryError("General merchandise without batch details cannot receive physical stock batches", 409);
+    }
     if (!Number.isSafeInteger(medicine.stockQuantity) || medicine.stockQuantity < 0 ||
         !Number.isSafeInteger(medicine.stockQuantity + input.quantity)) {
       throw new PharmacyInventoryError("Resulting stock must be a non-negative safe integer; review inventory");

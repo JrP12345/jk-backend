@@ -13,7 +13,7 @@ import { createCapturedLotValidator } from "../utilities/pharmacyLot.ts";
 import { resolveRetailTaxContext, toPaise } from "../utilities/pharmacyTax.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { authorizeExternalSale, reviewedControlledExternalMedicine, reviewedExternalMedicine } from "./PharmacyExternalPrescriptionService.ts";
-import { pharmacyInventoryMode, normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
+import { normalizeBillingSupply } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry } from "../utilities/pharmacyLot.ts";
 import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { pickupForCounter } from "./PharmacyPickupService.ts";
@@ -22,29 +22,34 @@ import { Organization } from "../models/Organization.ts";
 import { Location } from "../models/Location.ts";
 import { validateSellerLicences } from "../utilities/pharmacyLicences.ts";
 import { assertControlledWorkflowAllowed, isControlledSchedule } from "../utilities/pharmacyControlledPolicy.ts";
-import { hasOrdinaryCounterReview } from "../utilities/pharmacyCounterProduct.ts";
-import { getLocationTimezone, locationDateKey } from "../utilities/locationTime.ts";
+import { hasOrdinaryCounterReview, isNonLotRetailProduct } from "../utilities/pharmacyCounterProduct.ts";
+import { locationDateKey } from "../utilities/locationTime.ts";
 import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
 
 type SaleInput = ReturnType<typeof pharmacySaleInput>;
 type Scope = { organizationId: string; locationId: string; actorId: string };
-type SupplyAllocation = { batchId?: string; batchNumber: string; expiryDate: Date; quantity: number; unitPrice: number; hsnCode: string; gstRate?: number; mrpPaise: number; expiryPrecision: string; expiryValue: string };
+type SupplyPrice = { quantity: number; unitPrice: number; hsnCode: string; gstRate?: number };
+type SupplyAllocation =
+  | (SupplyPrice & { nonLot: true; batchId?: never; batchNumber?: never; expiryDate?: never; mrpPaise?: never; expiryPrecision?: never; expiryValue?: never })
+  | (SupplyPrice & { nonLot?: never; batchId?: string; batchNumber: string; expiryDate: Date; mrpPaise: number; expiryPrecision: string; expiryValue: string });
 /** Read-only preparation used by both the provisional quote and committed issue. */
 export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer: any, session: mongoose.ClientSession | null, enforceVersions: boolean, external?: Awaited<ReturnType<typeof authorizeExternalSale>>, retainStock = false) {
-  const branch = await pharmacyInventoryMode(scope.locationId, session), billingOnly = branch.mode === "billing_only";
-  if ((input.expectedInventoryMode || "tracked") !== branch.mode) throw new CommandError(409, "Branch inventory mode changed; reload the counter before saving");
+  const location = await Location.findOne({ _id: scope.locationId, organizationId: scope.organizationId, isActive: { $ne: false } })
+    .select("pharmacyCapability timezone").session(session).lean();
+  if (!location) throw new CommandError(404, "Pharmacy branch not found");
+  const inventoryMode = location.pharmacyCapability?.inventoryMode || "tracked";
+  const billingOnly = inventoryMode === "billing_only";
+  if ((input.expectedInventoryMode || "tracked") !== inventoryMode) throw new CommandError(409, "Branch inventory mode changed; reload the counter before saving");
+  const organization = await Organization.findById(scope.organizationId).select("workspaceProfile timezone").session(session).lean();
+  const timezone = location.timezone || organization?.timezone || "Asia/Kolkata";
   const captured: any[] = [], versions: Array<{ lineId: string; medicineId: string; expectedUnitVersion: number; expectedStockRevision: number; quantity: number; discountPaise: number }> = [];
   const stockPreparations = new Map<string, CounterStockPreparation>();
   const validateLot = createCapturedLotValidator();
-  const [medicines, organization, location, timezone] = await Promise.all([
-    Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session),
-    Organization.findById(scope.organizationId).select("workspaceProfile").session(session).lean(),
-    Location.findById(scope.locationId).select("pharmacyCapability").session(session).lean(),
-    getLocationTimezone(scope.locationId),
-  ]);
+  const medicines = await Medicine.find({ _id: { $in: input.lines.map(line => line.medicineId) }, locationId: scope.locationId, deletedAt: null }).session(session);
   const todayKey = locationDateKey(new Date(), timezone);
   const byId = new Map(medicines.map(medicine => [String(medicine._id), medicine]));
   const prepareStock = billingOnly ? null : await createCounterStockPreparer(medicines, scope, session, retainStock, validateLot, retainStock, retainStock ? { actorId: scope.actorId, organizationId: scope.organizationId } : undefined);
+  const checkedCeilings = new Set<string>();
   for (const line of input.lines) {
     const medicine = byId.get(line.medicineId);
     if (!medicine) throw new CommandError(409, "An item in this cart is no longer available in this branch's catalogue.");
@@ -97,19 +102,15 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
         : `${medicine.name} cannot be sold in this counter workflow. Review its dispensing classification or use its authorized prescription workflow.`);
     }
     let allocations: SupplyAllocation[];
-    if (billingOnly) {
+    if (billingOnly && isNonLotRetailProduct(medicine)) {
+      if (external || input.externalPrescription || input.pickup) throw new CommandError(409, "General merchandise without batch details is available in ordinary counter sales only");
+      allocations = [{ nonLot: true, quantity: line.quantity, unitPrice: medicine.price, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate }];
+    } else if (billingOnly) {
       if (!medicine.billingSupply) throw new CommandError(409, `Record billing supply batch, expiry and MRP for ${medicine.name} in the catalogue`);
       const stored = medicine.billingSupply;
-      const supply = normalizeBillingSupply({ batchNumber: stored.batchNumber, expiry: { precision: stored.expiry?.precision, value: stored.expiry?.value }, mrpPaise: stored.mrpPaise }), expiry = lotExpiry(supply.expiry, branch.timezone), pricePaise = toPaise(medicine.price);
+      const supply = normalizeBillingSupply({ batchNumber: stored.batchNumber, expiry: { precision: stored.expiry?.precision, value: stored.expiry?.value }, mrpPaise: stored.mrpPaise }), expiry = lotExpiry(supply.expiry, timezone), pricePaise = toPaise(medicine.price);
       if (expiry.cutoff.getTime() <= Date.now()) throw new CommandError(409, `The billing batch for ${medicine.name} has expired. Review the batch and expiry in the catalogue.`);
       if (pricePaise > supply.mrpPaise) throw new CommandError(409, `The selling price for ${medicine.name} exceeds its recorded MRP. Correct the price in the catalogue.`);
-      if (retainStock) {
-        requireStockTransaction(session);
-        // A write conflict retries all fresh evidence. This technical lock changes no business
-        // fields and bypasses document UPDATE auditing; the issued supply has its required audit.
-        const pinned = await Medicine.collection.updateOne({ _id: medicine._id, locationId: new mongoose.Types.ObjectId(scope.locationId) }, { $inc: { __v: 1 } }, { session: session! });
-        if (pinned.matchedCount !== 1) throw new CommandError(409, "Catalogue product changed; reload the sale");
-      }
       allocations = [{ batchNumber: supply.batchNumber, expiryDate: expiry.cutoff, quantity: line.quantity, unitPrice: medicine.price, hsnCode: medicine.hsnCode, gstRate: medicine.gstRate,
         mrpPaise: supply.mrpPaise, expiryPrecision: expiry.precision, expiryValue: expiry.value }];
     } else {
@@ -124,15 +125,20 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     }
     const priced = pricePharmacySupply(medicine, allocations, issuer, todayKey), unit = medicine.unitDefinition;
     for (const lot of allocations) {
-      await assertDpcoCeilingCompliance({
+      const ceilingInput = {
         organizationId: scope.organizationId,
         genericName: medicine.genericName || medicine.name,
         strength: medicine.strength || undefined,
         dosageForm: medicine.dosageFormText || medicine.category,
         effectiveDateKey: todayKey,
-        unitSellingPaiseInclTax: Math.max(toPaise(lot.unitPrice), lot.mrpPaise),
+        unitSellingPaiseInclTax: Math.max(toPaise(lot.unitPrice), lot.mrpPaise ?? 0),
         gstRatePercent: priced.gstRate,
-      });
+      };
+      const ceilingKey = JSON.stringify(ceilingInput);
+      if (!checkedCeilings.has(ceilingKey)) {
+        await assertDpcoCeilingCompliance(ceilingInput);
+        checkedCeilings.add(ceilingKey);
+      }
     }
     captured.push({ calculationLineId: line.lineId, medicineId: medicine._id, description: medicine.name, quantity: line.quantity,
       unitSnapshot: normalizeUnitDefinition(unit, unit.version),
@@ -141,12 +147,23 @@ export async function prepareCounterSale(input: SaleInput, scope: Scope, issuer:
     });
     versions.push({ ...line, medicineId: String(medicine._id), expectedUnitVersion: unit.version, expectedStockRevision: billingOnly ? 0 : medicine.stockRevision });
   }
+  if (billingOnly && retainStock) {
+    requireStockTransaction(session);
+    // Pin the validated products together. A concurrent catalogue edit still conflicts
+    // with the transaction and requires fresh validation on retry.
+    const pinned = await Medicine.collection.updateMany({
+      _id: { $in: medicines.map(medicine => medicine._id) },
+      locationId: new mongoose.Types.ObjectId(scope.locationId),
+      deletedAt: null,
+    }, { $inc: { __v: 1 } }, { session: session! });
+    if (pinned.matchedCount !== medicines.length) throw new CommandError(409, "Catalogue product changed; reload the sale");
+  }
   const retailContext = resolveRetailTaxContext(issuer);
   const calculation = calculatePharmacyDocument({ policy: PHARMACY_CALCULATION_POLICY, currency: "INR", priceMode: "inclusive", taxMode: retailContext.taxMode, invoiceDiscountPaise: input.invoiceDiscountPaise, roundOffPaise: input.roundOffPaise,
     lines: captured.map(line => ({ lineId: line.calculationLineId, quantity: line.quantity, unitPrice: { numeratorPaise: line.grossAmountPaise, denominatorUnits: line.quantity }, lineDiscountPaise: line.discountPaise, gstRateBps: Math.round(line.gstRate * 100) })) });
-  const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode: branch.mode, pickup: input.pickup || null, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
-    lines: captured.map(line => ({ ...line, medicineId: String(line.medicineId), pricingAllocations: line.pricingAllocations.map((lot: any) => ({ ...lot, expiryDate: lot.expiryDate.toISOString() })) })), calculation });
-  return { captured, calculation, versions, quoteHash, stockPreparations, commitStockBatches: prepareStock?.commitBatches, inventoryMode: branch.mode };
+  const quoteHash = commandHash({ locationId: scope.locationId, inventoryMode, pickup: input.pickup || null, externalPrescription: input.externalPrescription || null, issuerRevision: issuer.revision, customerId: input.customerId || null, customerRevision: input.expectedCustomerRevision ?? null, versions,
+    lines: captured.map(line => ({ ...line, medicineId: String(line.medicineId), pricingAllocations: line.pricingAllocations.map((lot: SupplyAllocation) => lot.nonLot ? lot : ({ ...lot, expiryDate: lot.expiryDate.toISOString() })) })), calculation });
+  return { captured, calculation, versions, quoteHash, stockPreparations, commitStockBatches: prepareStock?.commitBatches, inventoryMode };
 }
 export async function quoteCounterSale(req: FastifyRequest) {
   const input = pharmacyQuoteInput(req.body), scope = await purchaseScope(req, input.locationId);
@@ -165,7 +182,8 @@ export async function quoteCounterSale(req: FastifyRequest) {
     if (prepared.calculation.totals.payablePaise >= 5_000_000 && !customer) throw new CommandError(409, "Select a recorded customer with actual name/address for this high-value invoice");
     return { locationId: scope.locationId, currency: "INR", quoteHash: prepared.quoteHash, customer, calculation: prepared.calculation,
       lines: prepared.captured.map(line => ({ lineId: line.calculationLineId, medicineId: String(line.medicineId), description: line.description, quantity: line.quantity, unitSnapshot: line.unitSnapshot,
-        batches: line.pricingAllocations.map((lot: any) => ({ batchId: lot.batchId, batchNumber: lot.batchNumber, quantity: lot.quantity, expiryValue: lot.expiryValue, expiryPrecision: lot.expiryPrecision, sellingPricePaise: toPaise(lot.unitPrice), mrpPaise: lot.mrpPaise })) })),
+        ...(line.pricingAllocations[0]?.nonLot ? { nonLotUnitPricePaise: toPaise(line.pricingAllocations[0].unitPrice) } : {}),
+        batches: line.pricingAllocations.filter((lot: SupplyAllocation) => !lot.nonLot).map((lot: SupplyAllocation) => ({ batchId: lot.batchId, batchNumber: lot.batchNumber, quantity: lot.quantity, expiryValue: lot.expiryValue, expiryPrecision: lot.expiryPrecision, sellingPricePaise: toPaise(lot.unitPrice), mrpPaise: lot.mrpPaise })) })),
       issueInput: { locationId: scope.locationId, ...(input.pickup ? { pickup: input.pickup } : {}), expectedInventoryMode: prepared.inventoryMode, expectedProfileRevision: issuer.revision, expectedTotalPaise: prepared.calculation.totals.payablePaise, expectedQuoteHash: prepared.quoteHash,
         ...(input.externalPrescription ? { externalPrescription: input.externalPrescription } : {}),
         ...(input.scheduleXControl ? { scheduleXControl: input.scheduleXControl } : {}),

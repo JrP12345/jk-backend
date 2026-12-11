@@ -1,5 +1,6 @@
 import { PharmacyInvoiceNumbering, PharmacyInvoicePrefix } from "../models/PharmacyInvoiceNumbering.ts";
 import { Counter } from "../models/Counter.ts";
+import { advanceBoundedCounter } from "../utilities/boundedCounter.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { Location } from "../models/Location.ts";
 import { Organization } from "../models/Organization.ts";
@@ -87,8 +88,7 @@ export async function allocateConfiguredPharmacyNumber(locationId: string, at: D
   const reservation = await PharmacyInvoicePrefix.findOne({ prefix, locationId, organizationId: config.organizationId }).lean();
   if (!reservation) throw new CommandError(409, "Invoice prefix ownership needs review before issuing");
   const orgId = String(config.organizationId);
-  await Counter.updateOne({ id: counterId(orgId, prefix) }, { $setOnInsert: { seq: 0 } }, { upsert: true });
-  const counter = await Counter.findOneAndUpdate({ id: counterId(orgId, prefix), seq: { $gte: 0, $lte: 10 ** config.digits - 1 - count } }, { $inc: { seq: count } }, { returnDocument: "after" });
+  const counter = await advanceBoundedCounter(counterId(orgId, prefix), 10 ** config.digits - 1, count);
   if (!counter || !Number.isSafeInteger(counter.seq)) throw new CommandError(409, "Invoice series is exhausted. Review the branch numbering before another bill.");
   const snapshot: PharmacyNumberSnapshot = { version: 1, prefixTemplate: config.prefixTemplate, digits: config.digits, resetPolicy: config.resetPolicy, prefix,
     sequence: counter.seq, configurationRevision: config.revision };

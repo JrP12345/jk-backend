@@ -188,7 +188,8 @@ async function enroll(cookie: string) {
   expect(response.statusCode, response.body).toBe(200); return { cookie: cookies(response), secret };
 }
 describe("Independent verified pharmacy business setup", () => {
-  it("reaches a first ordinary sale through owner routes without a platform-created customer or clinical profile", async () => {
+  it.each(["tracked", "billing_only"] as const)("reaches a first ordinary sale in %s through owner routes without a clinical profile", async inventoryMode => {
+    const billingOnly = inventoryMode === "billing_only";
     const f = await fixture(), proof = await verified(f), completed = await post(f, "complete", proof);
     expect(completed.statusCode, completed.body).toBe(200);
     const { organization, locationId } = completed.json().data.onboarding, active = await enroll(cookies(completed));
@@ -210,24 +211,31 @@ describe("Independent verified pharmacy business setup", () => {
       reviewReference: "Synthetic first-sale review, no professional approval", pricesIncludeTax: true, minimumHsnDigits: 4, electronicReportingRequired: false });
     expect(issuer.statusCode, issuer.body).toBe(200);
     await readiness("enable_retail");
-    const enabled = await request("PATCH", `/pharmacy/locations/${locationId}/settings`, { enabled: true, expectedRevision: 0, reviewReference: "Synthetic activation review" }); expect(enabled.statusCode, enabled.body).toBe(200);
+    const enabled = await request("PATCH", `/pharmacy/locations/${locationId}/settings`, { enabled: true, inventoryMode, expectedRevision: 0, reviewReference: "Synthetic activation review" }); expect(enabled.statusCode, enabled.body).toBe(200);
     const capabilities = await request("GET", `/pharmacy/locations/${locationId}/capabilities`); expect(capabilities.statusCode, capabilities.body).toBe(200);
     await readiness("product");
     expect(capabilities.json().data.actions).toMatchObject({ viewRxQueue: false, dispense: false, recoverDispense: false });
-    const product = await request("POST", "/medicines", { locationId, name: "Synthetic ordinary product", genericName: "Synthetic generic", category: "tablet", price: 10, stockQuantity: 0, scheduleType: "general", hsnCode: "300490", gstRate: 0,
-      unitDefinition: { baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 } }); expect(product.statusCode, product.body).toBe(201);
+    const product = await request("POST", "/medicines", { locationId, name: "Synthetic ordinary product", genericName: "Synthetic generic", price: 10, stockQuantity: 0, scheduleType: "general", hsnCode: "300490", gstRate: 0,
+      ...(billingOnly
+        ? { category: "other", retailNonLot: true, unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 } }
+        : { category: "tablet", unitDefinition: { baseUnit: "tablet", packUnit: "strip", unitsPerPack: 10 } }),
+    }); expect(product.statusCode, product.body).toBe(201);
     const medicineId = product.json().data.id || product.json().data._id;
+    if (billingOnly) expect(await Medicine.findById(medicineId).lean()).toMatchObject({ retailNonLot: true, stockQuantity: 0 });
     const tax = await request("PUT", `/pharmacy/medicines/${medicineId}/tax-classification`, { expectedRevision: 0, hsnCode: "300490", unitCode: "NOS", gstRate: 0, treatment: "nil_rated", reviewReference: "Synthetic product tax review" }); expect(tax.statusCode, tax.body).toBe(200);
     const classification = await request("PUT", `/pharmacy/medicines/${medicineId}/dispensing-classification`, { expectedRevision: 0, scheduleType: "general", reviewReference: "Synthetic ordinary classification review" }); expect(classification.statusCode, classification.body).toBe(200);
-    const receipt = await request("POST", "/pharmacy/stock-receipts", { locationId, medicineId, kind: "opening", receiptLineId: crypto.randomUUID(), expectedUnitVersion: 1, packs: 1, looseUnits: 0,
-      batchNumber: "SYNTHETIC-INITIAL-LOT", expiry: { precision: "month", value: "2099-12" }, purchaseTotalPaise: 101, sellingPricePaise: 1000, mrpPaise: 1200, openingSourceReference: "Synthetic actual opening count" }); expect(receipt.statusCode, receipt.body).toBe(201);
-    await readiness("first_bill");
+    if (!billingOnly) {
+      const receipt = await request("POST", "/pharmacy/stock-receipts", { locationId, medicineId, kind: "opening", receiptLineId: crypto.randomUUID(), expectedUnitVersion: 1, packs: 1, looseUnits: 0,
+        batchNumber: "SYNTHETIC-INITIAL-LOT", expiry: { precision: "month", value: "2099-12" }, purchaseTotalPaise: 101, sellingPricePaise: 1000, mrpPaise: 1200, openingSourceReference: "Synthetic actual opening count" });
+      expect(receipt.statusCode, receipt.body).toBe(201);
+    }
     const input = { locationId, expectedProfileRevision: 1, expectedTotalPaise: 2000, lines: [{ lineId: crypto.randomUUID(), medicineId, quantity: 2, expectedUnitVersion: 1, expectedStockRevision: 1, discountPaise: 0 }] };
-    const quote = await request("POST", "/pharmacy/sales/quote", { locationId, lines: input.lines.map(({ expectedStockRevision: _revision, ...line }) => { void _revision; return line; }) }); expect(quote.statusCode, quote.body).toBe(200);
+    const quote = await request("POST", "/pharmacy/sales/quote", { locationId, expectedInventoryMode: inventoryMode, lines: input.lines.map(({ expectedStockRevision: _revision, ...line }) => { void _revision; return line; }) }); expect(quote.statusCode, quote.body).toBe(200);
+    await readiness("first_bill");
     const sale = await request("POST", "/pharmacy/sales", quote.json().data.issueInput); expect(sale.statusCode, sale.body).toBe(201);
     await readiness("complete");
     expect(await Invoice.findById(sale.json().data.invoiceId)).toMatchObject({ kind: "pharmacy", status: "unpaid", totalAmount: 20 });
-    expect((await Medicine.findById(medicineId))!.stockQuantity).toBe(8);
+    expect((await Medicine.findById(medicineId))!.stockQuantity).toBe(billingOnly ? 0 : 8);
     expect(await Patient.countDocuments({ organizationId: organization.id })).toBe(0); expect(await Doctor.countDocuments({ organizationId: organization.id })).toBe(0); expect(await Encounter.countDocuments({ organizationId: organization.id })).toBe(0);
     expect(await SubscriptionPayment.countDocuments({ organizationId: organization.id })).toBe(0);
   });

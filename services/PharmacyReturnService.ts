@@ -118,6 +118,7 @@ async function returnSource(scope: Scope, invoiceId: string, session: mongoose.C
       medicineId: String(line.medicineId),
       description: line.description,
       batchNumber: allocation.batchNumber,
+      ...(allocation.nonLot ? { nonLot: true as const } : {}),
       unitSnapshot: (line.unitSnapshot as any).toObject?.() || line.unitSnapshot,
       ...(line.scheme ? { scheme: (line.scheme as any).toObject?.() || line.scheme } : {}),
       soldQuantity: part.quantity,
@@ -171,7 +172,8 @@ type PreparedReturnLine = {
   sourceBatchId: string;
   medicineId: any;
   description: string;
-  batchNumber: string;
+  batchNumber?: string;
+  nonLot?: true;
   quantity: number;
   billedQuantity?: number;
   freeQuantity?: number;
@@ -246,7 +248,7 @@ async function preparedReturn(scope: Scope, invoiceId: string, input: ReturnInpu
       }
       const rawRetail = cumulativeSourceCredit(sold, sold.returnedQuantity, requested.quantity);
       const credit = commercialCreditAmounts(rawRetail, commercialZeroTax);
-      return { sourceLineId: requested.sourceLineId, sourceBatchId: requested.sourceBatchId, medicineId: sold.medicineId, description: sold.description, batchNumber: sold.batchNumber, quantity: requested.quantity, ...credit, condition: requested.condition, disposition };
+      return { sourceLineId: requested.sourceLineId, sourceBatchId: requested.sourceBatchId, medicineId: sold.medicineId, description: sold.description, batchNumber: sold.batchNumber, ...(sold.nonLot ? { nonLot: true } : {}), quantity: requested.quantity, ...credit, condition: requested.condition, disposition };
     }
     let billedQuantity: number;
     let freeQuantity: number;
@@ -583,6 +585,9 @@ export async function commitUnlinkedExpiryReturn(req: FastifyRequest) {
           }).session(session);
           if (!medicine?.unitDefinition) {
             throw new CommandError(409, "Product unit configuration is required to record returned expired batches");
+          }
+          if (medicine.retailNonLot) {
+            throw new CommandError(409, `${medicine.name} is billed as general merchandise without batch or expiry tracking`);
           }
           if ((medicine.stockRevision ?? 0) !== reqLine.expectedStockRevision) {
             throw new CommandError(409, `Stock changed for ${medicine.name}; refresh product list before returning`);
