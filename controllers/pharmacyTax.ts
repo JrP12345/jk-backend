@@ -144,11 +144,15 @@ export async function reviewMedicineTax(req: FastifyRequest, reply: FastifyReply
     if (!medicine) throw new CommandError(404, "Medicine not found");
     const access = await checkOperationalRecordAccess(req, medicine);
     if (!access.allowed) return reply.code(access.statusCode).send(errorResponse(access.message));
-    const { expectedRevision: revision, hsnCode, unitCode, gstRate, treatment, effectiveFrom, reviewReference } = req.body as any;
+    const { expectedRevision: revision, hsnCode, unitCode, gstRate, treatment, effectiveFrom, reviewReference: requestedReviewReference } = req.body as any;
+    const routine = ["general", "otc"].includes(medicine.scheduleType || "general") && !medicine.requiresScheduleC && (!medicine.specialtyProfile?.mode || medicine.specialtyProfile.mode === "standard");
+    const enteredReference = typeof requestedReviewReference === "string" ? requestedReviewReference.trim() : "";
+    if (!routine && enteredReference.length < 3) throw new CommandError(409, "A supporting tax review reference is required for this product");
+    const reviewReference = enteredReference || "Product tax classification reviewed";
     expectedRevision(revision);
     inclusiveTax(0, gstRate);
     if (!/^\d{4}(\d{2})?(\d{2})?$/.test(hsnCode) || !/^[A-Z]{3}$/.test(unitCode) || !["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(treatment) ||
-        (treatment === "taxable" ? gstRate <= 0 : gstRate !== 0) || typeof reviewReference !== "string" || reviewReference.trim().length < 3) {
+        (treatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
       throw new CommandError(409, "Review the medicine HSN, tax treatment, rate and supporting reference");
     }
     const todayKey = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
@@ -206,6 +210,7 @@ export async function reviewMedicineTax(req: FastifyRequest, reply: FastifyReply
     }
     const saved = await withTransaction(async session => {
       const updated = await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null,
+        scheduleType: medicine.scheduleType, requiresScheduleC: medicine.requiresScheduleC ?? null, "specialtyProfile.mode": medicine.specialtyProfile?.mode ?? null,
         ...(revision === 0 ? { $or: [{ taxRevision: 0 }, { taxRevision: { $exists: false } }] } : { taxRevision: revision }) },
       { $set: { hsnCode: activeNow.hsnCode, gstRate: activeNow.gstRate, taxClassification: { hsnCode: activeNow.hsnCode, unitCode: activeNow.unitCode, gstRate: activeNow.gstRate, treatment: activeNow.treatment, effectiveFrom: activeNow.effectiveFrom, taxRateHistory, reviewReference: activeNow.reviewReference,
         confirmedBy: activeNow.confirmedBy || req.user!.id, confirmedAt: activeNow.confirmedAt || now } }, $inc: { taxRevision: 1 } }, { returnDocument: "after", runValidators: true });

@@ -1,5 +1,5 @@
 export const pharmacySettingsSchema = { body: {
-  type: "object", additionalProperties: false, required: ["enabled", "expectedRevision", "reviewReference"],
+  type: "object", additionalProperties: false, required: ["enabled", "expectedRevision"],
   properties: {
     enabled: { type: "boolean" },
     retailEnabled: { type: "boolean" },
@@ -8,7 +8,8 @@ export const pharmacySettingsSchema = { body: {
     ndpsEnabled: { type: "boolean" },
     stockOnly: { type: "boolean" },
     inventoryMode: { type: "string", enum: ["tracked", "billing_only"] },
+    generalMerchandiseWithoutBatch: { type: "boolean" },
     expectedRevision: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
-    reviewReference: { type: "string", minLength: 3, maxLength: 500 },
+    reviewReference: { type: "string", maxLength: 500 },
   },
 } };

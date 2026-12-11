@@ -5,6 +5,7 @@ import { Medicine } from "../models/Medicine.ts";
 import { OrgMember } from "../models/OrgMember.ts";
 import { User } from "../models/User.ts";
 import { Doctor } from "../models/Doctor.ts";
+import { DoctorAssignment } from "../models/DoctorAssignment.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { checkLocationAccess, checkOperationalRecordAccess } from "../utilities/tenant.ts";
 import { withTransaction } from "../utilities/transaction.ts";
@@ -20,6 +21,56 @@ function revisionFilter(revision: number) {
 }
 function failure(reply: FastifyReply, error: unknown) {
   return reply.code(error instanceof CommandError || error instanceof PharmacyInventoryError ? error.statusCode : 500).send(errorResponse(error instanceof CommandError || error instanceof PharmacyInventoryError ? error.message : "Unable to record dispensing review"));
+}
+export async function getPharmacyLocationMembers(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("Cache-Control", "no-store");
+  const { locationId } = req.params as { locationId: string };
+  if (!mongoose.isValidObjectId(locationId)) return reply.code(400).send(errorResponse("Invalid location"));
+  const access = await checkLocationAccess(req, locationId);
+  if (!access.allowed) return reply.code(access.statusCode).send(errorResponse(access.message));
+  if (!access.organizationId) return reply.code(404).send(errorResponse("Organization not found"));
+
+  const [orgMembers, assignments] = await Promise.all([
+    OrgMember.find({
+      organizationId: access.organizationId,
+      role: { $nin: ["patient", "family_member", "guest", "root"] },
+      status: { $ne: "inactive" },
+    })
+      .populate("userId", "name role isActive")
+      .lean(),
+    DoctorAssignment.find({ organizationId: access.organizationId, locationId, isActive: true }).select("doctorId").lean(),
+  ]);
+
+  const userMap = new Map<string, { id: string; name: string; role: string; isActive: boolean; source: "org_member" | "doctor" }>();
+  for (const m of orgMembers) {
+    const u = m.userId as { _id?: unknown; name?: string; role?: string; isActive?: boolean } | null;
+    if (!u?._id || u.isActive === false) continue;
+    const mode = m.locationAccess?.mode;
+    const ids = (m.locationAccess?.locationIds || []).map(String);
+    const hasBranchAccess = mode === "all" || (!m.locationAccess && m.role === "admin") || ids.includes(locationId);
+    if (!hasBranchAccess) continue;
+    const id = String(u._id);
+    if (!userMap.has(id)) {
+      userMap.set(id, { id, name: u.name || "Staff", role: m.role || u.role || "staff", isActive: true, source: "org_member" });
+    }
+  }
+
+  const assignedDoctorIds = [...new Set(assignments.map(a => String(a.doctorId)))];
+  if (assignedDoctorIds.length) {
+    const doctors = await Doctor.find({ organizationId: access.organizationId, userId: { $in: assignedDoctorIds }, isActive: true })
+      .populate("userId", "name isActive")
+      .lean();
+    for (const d of doctors) {
+      const u = d.userId as { _id?: unknown; name?: string; isActive?: boolean } | null;
+      if (!u?._id || u.isActive === false) continue;
+      const id = String(u._id);
+      if (!userMap.has(id)) {
+        userMap.set(id, { id, name: u.name || "Doctor", role: "doctor", isActive: true, source: "doctor" });
+      }
+    }
+  }
+
+  return reply.send(successResponse({ members: Array.from(userMap.values()) }));
 }
 export async function getPharmacyProfessionalReview(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "no-store");
@@ -67,15 +118,19 @@ export async function reviewMedicineDispensing(req: FastifyRequest, reply: Fasti
     if (!medicine) throw new CommandError(404, "Medicine not found");
     const access = await checkOperationalRecordAccess(req, medicine);
     if (!access.allowed) return reply.code(access.statusCode).send(errorResponse(access.message));
-    const { expectedRevision, scheduleType, requiresScheduleC, reviewReference } = req.body as any;
+    const { expectedRevision, scheduleType, requiresScheduleC, reviewReference: requestedReviewReference } = req.body as any;
     const revision = revisionFilter(expectedRevision);
-    if (!genuineDetail(reviewReference)) throw new CommandError(409, "A genuine classification review reference is required");
     const nextScheduleC = typeof requiresScheduleC === "boolean" ? requiresScheduleC : Boolean(medicine.requiresScheduleC);
+    const routine = ["general", "otc"].includes(medicine.scheduleType || "general") && ["general", "otc"].includes(scheduleType) && !medicine.requiresScheduleC && !nextScheduleC && (!medicine.specialtyProfile?.mode || medicine.specialtyProfile.mode === "standard");
+    const enteredReference = typeof requestedReviewReference === "string" ? requestedReviewReference.trim() : "";
+    if (!routine && (enteredReference.length < 3 || !genuineDetail(enteredReference))) throw new CommandError(409, "A genuine classification review reference is required");
+    const reviewReference = enteredReference || "Product classification reviewed";
     if (medicine.retailNonLot && (scheduleType !== "general" || nextScheduleC)) {
       throw new CommandError(409, "General merchandise without lot details cannot use restricted or regulated drug schedules");
     }
     const saved = await withTransaction(async session => {
       const updated = await Medicine.findOneAndUpdate({ _id: id, locationId: medicine.locationId, deletedAt: null,
+        scheduleType: medicine.scheduleType, requiresScheduleC: medicine.requiresScheduleC ?? null, "specialtyProfile.mode": medicine.specialtyProfile?.mode ?? null,
         ...(revision ? { dispensingRevision: revision } : { $or: [{ dispensingRevision: 0 }, { dispensingRevision: { $exists: false } }] }) },
       { $set: { scheduleType, requiresScheduleC: nextScheduleC, dispensingReview: { scheduleType, requiresScheduleC: nextScheduleC, reviewReference, confirmedBy: req.user!.id, confirmedAt: new Date() } }, $inc: { dispensingRevision: 1 } }, { returnDocument: "after", runValidators: true });
       if (!updated) throw new CommandError(409, "Dispensing classification changed; reload before saving");

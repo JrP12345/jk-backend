@@ -53,12 +53,7 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
       expiryDate, batchNumber, scheduleType, unitDefinition, hsnCode, gstRate, retailNonLot
     } = req.body as any;
 
-    const resolvedGenericName = typeof genericName === "string" && genericName.trim()
-      ? genericName
-      : retailNonLot === true
-        ? name
-        : undefined;
-    if (!locationId || !name || !resolvedGenericName || price === undefined) {
+    if (!locationId || !name || price === undefined) {
       return reply.code(400).send(errorResponse("locationId, name, genericName and price are required"));
     }
 
@@ -67,6 +62,10 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
     }
     const locationAccess = await checkLocationAccess(req, locationId);
     if (!locationAccess.allowed) return sendTenantError(reply, locationAccess);
+    const branch = await pharmacyInventoryMode(locationId);
+    const resolvedGenericName = typeof genericName === "string" && genericName.trim() ? genericName :
+      (retailNonLot === true || retailNonLot === undefined && branch.generalMerchandiseWithoutBatch && (!scheduleType || scheduleType === "general") ? name : undefined);
+    if (!resolvedGenericName) return reply.code(400).send(errorResponse("locationId, name, genericName and price are required"));
     if (!Number.isSafeInteger(stockQuantity) || stockQuantity < 0 || !Number.isFinite(price) || price < 0 || costPrice !== undefined && (!Number.isFinite(costPrice) || costPrice < 0)) {
       return reply.code(400).send(errorResponse("Stock and prices must be non-negative numbers; stock must be a safe integer"));
     }
@@ -99,7 +98,8 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
 
     const medicine = await withTransaction(async session => {
       const location = await pinActivePharmacyLocation(locationId, session, true, opening);
-      if (retailNonLot === true && (location.pharmacyCapability?.inventoryMode !== "billing_only" || requestedSchedule !== "general" || opening || billingSupply)) {
+      const withoutBatch = retailNonLot ?? (location.pharmacyCapability?.generalMerchandiseWithoutBatch === true && requestedSchedule === "general" && !opening && !billingSupply);
+      if (withoutBatch === true && (location.pharmacyCapability?.inventoryMode !== "billing_only" || requestedSchedule !== "general" || opening || billingSupply)) {
         throw new CommandError(409, "General merchandise without lot details requires billing-only mode and no stock or batch evidence");
       }
       if (billingSupply) {
@@ -125,7 +125,7 @@ export async function createMedicine(req: FastifyRequest, reply: FastifyReply) {
       return Medicine.create({
       locationId,
       ...metadata,
-      ...(retailNonLot === true ? { retailNonLot: true } : {}),
+      ...(withoutBatch === true || retailNonLot === false ? { retailNonLot: withoutBatch === true } : {}),
       ...(billingSupply ? { billingSupply } : {}),
       stockQuantity,
       price,

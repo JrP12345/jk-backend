@@ -62,7 +62,7 @@ import {
   getGatewayThrottleSnapshot,
   recordGatewayThrottleOutcome,
 } from "../utilities/pharmacyGatewayThrottle.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import { resilientHttpClient } from "../utilities/resilientHttpClient.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { CommandError, executeRecordedCommand } from "./CommandReceiptService.ts";
@@ -93,12 +93,8 @@ function parseAckDtMs(ackDt?: string | null, fallback?: Date | null): number | u
 }
 
 async function requireOwner(req: FastifyRequest) {
-  if (
-    !req.user ||
-    (req.user.role !== "root" &&
-      !(await getEffectivePermissions(req.user.role, req.user.organization_id, req.user.authVersion, true)).has("MANAGE_ORGANIZATION"))
-  ) {
-    throw new CommandError(403, "Only an organization administrator can configure GSP / IRP compliance credentials");
+  if (!await pharmacyRequestAllows(req, "manageSettings")) {
+    throw new CommandError(403, "Only a pharmacy owner or organization administrator can configure GSP / IRP compliance credentials");
   }
 }
 

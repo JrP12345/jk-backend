@@ -8,6 +8,7 @@ import { verifyAccessToken } from "../utilities/helpers.ts";
 import { Location } from "../models/Location.ts";
 import { resolveSession } from '../utilities/sessionResolver.ts';
 import { getEffectivePermissions } from '../utilities/permissions.ts';
+import { resolveStaffLocationGrant } from '../services/LocationAccessService.ts';
 import { isOriginAllowed } from '../middleware/csrf.ts';
 
 export interface RealtimeMessage {
@@ -757,20 +758,10 @@ export async function handleQueueWebSocket(socket: WebSocket, req: FastifyReques
   });
 }
 
-const CLINICAL_STAFF_ROLES = new Set([
-  "doctor",
-  "nurse",
-  "receptionist",
-  "pharmacist",
-  "lab_tech",
-  "lab_technician",
-  "admin",
-  "org_admin",
-  "root",
-]);
+const NON_STAFF_ROLES = new Set(["patient", "family_member", "guest"]);
 
 /**
- * Fastify WebSocket handler for Authenticated Clinical Staff Displays (/api/clinical/ws)
+ * Fastify WebSocket handler for Authenticated Clinical & Dispensing Displays (/api/clinical/ws)
  */
 export async function handleClinicalWebSocket(socket: WebSocket, req: FastifyRequest) {
   const user = await resolveWebSocketAuth(req);
@@ -780,7 +771,7 @@ export async function handleClinicalWebSocket(socket: WebSocket, req: FastifyReq
     return;
   }
 
-  if (!user.role || !CLINICAL_STAFF_ROLES.has(user.role)) {
+  if (!user.role || NON_STAFF_ROLES.has(user.role)) {
     safeSocketSend(socket, JSON.stringify({ type: "ERROR", message: "Forbidden: Clinical staff role required for clinical channel" }));
     socket.close(4003, "Forbidden");
     return;
@@ -806,10 +797,23 @@ export async function handleClinicalWebSocket(socket: WebSocket, req: FastifyReq
     socket.close(4003, "Forbidden");
     return;
   }
+  if (user.role !== "root") {
+    const grant = await resolveStaffLocationGrant(user.id, location.organizationId.toString(), user.role, true);
+    if (grant && !grant.includes(locationId)) {
+      safeSocketSend(socket, JSON.stringify({ type: "ERROR", message: "Forbidden: branch access denied" }));
+      socket.close(4003, "Forbidden");
+      return;
+    }
+  }
 
   const permitted = async () => {
-    try { return user.role === 'root' || (await getEffectivePermissions(user.role!, user.organization_id, user.authVersion)).has('VIEW_EHR'); }
-    catch { return false; }
+    try {
+      if (user.role === "root") return true;
+      const permissions = await getEffectivePermissions(user.role!, user.organization_id, user.authVersion);
+      return permissions.has("VIEW_EHR") || permissions.has("PHARMACY_VIEW_RX_QUEUE") || permissions.has("MANAGE_MEDICINES");
+    } catch {
+      return false;
+    }
   };
   if (!await permitted()) { socket.close(4003, 'Clinical permission required'); return; }
   bindPrivateConnection(user, socket, () => socket.close(4001, 'Clinical authority expired or revoked'), permitted);

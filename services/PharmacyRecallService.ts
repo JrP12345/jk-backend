@@ -19,7 +19,6 @@ import { Role } from "../models/Role.ts";
 import { broadcastRealtimeNotification } from "../notifications/websocket.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { requireStockTransaction, stockRevisionFilter } from "../utilities/pharmacyInventory.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { CommandError } from "./CommandReceiptService.ts";
 import { enqueueTransactionalEmail } from "./CommunicationOutbox.ts";
@@ -36,11 +35,9 @@ function maskPhone(phone?: string | null) {
   return `${"*".repeat(Math.max(2, digits.length - 4))}${digits.slice(-4)}`;
 }
 
-async function assertOrgOwner(req: FastifyRequest, scope: { actorId: string; organizationId: string }) {
-  if (req.user?.role === "root") return;
-  const perms = await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true);
-  if (!perms.has("MANAGE_ORGANIZATION")) {
-    throw new CommandError(403, "Closed-loop recall orchestration requires organization-owner authority");
+async function assertOrgOwner(req: FastifyRequest, _scope: { actorId: string; organizationId: string }) {
+  if (!(await pharmacyRequestAllows(req, "manageSettings"))) {
+    throw new CommandError(403, "Closed-loop recall orchestration requires pharmacy owner or organization administrator authority");
   }
 }
 
@@ -78,13 +75,29 @@ function presentRecall(doc: any) {
   };
 }
 
+function recallVisibleToGrant(recall: any, grant?: string[]): boolean {
+  if (grant === undefined) return true;
+  if (grant.includes(String(recall.initiatedLocationId))) return true;
+  return (recall.branchScopes || []).some((b: any) => grant.includes(String(b.locationId)));
+}
+
+function recallCoveredByGrant(recall: any, grant?: string[]): boolean {
+  if (grant === undefined) return true;
+  if (!grant.includes(String(recall.initiatedLocationId))) return false;
+  return (recall.branchScopes || []).every((b: any) => grant.includes(String(b.locationId)));
+}
+
 export async function listPharmacyRecalls(req: FastifyRequest) {
   const query = object(req.query, ["locationId", "status", "cursor", "organizationId", "organization_id"]);
   const scope = await purchaseScope(req, query.locationId);
   if (!(await pharmacyRequestAllows(req, "viewStock"))) {
     throw new CommandError(403, "Stock visibility is required to view recalls");
   }
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   const filter: Record<string, unknown> = { organizationId: scope.organizationId };
+  if (grant !== undefined) {
+    filter.$or = [{ initiatedLocationId: { $in: grant } }, { "branchScopes.locationId": { $in: grant } }];
+  }
   if (query.status !== undefined && ["holds_applied", "notified", "recovering", "closed"].includes(String(query.status))) {
     filter.status = String(query.status);
   }
@@ -105,8 +118,9 @@ export async function readPharmacyRecall(req: FastifyRequest, id: string) {
   if (!(await pharmacyRequestAllows(req, "viewStock"))) {
     throw new CommandError(403, "Stock visibility is required to view recalls");
   }
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   const recall = await PharmacyRecall.findOne({ _id: identifier(id), organizationId: scope.organizationId }).lean();
-  if (!recall) throw new CommandError(404, "Recall record not found");
+  if (!recall || !recallVisibleToGrant(recall, grant)) throw new CommandError(404, "Recall record not found");
   return presentRecall(recall);
 }
 
@@ -521,6 +535,7 @@ export async function initiateClosedLoopRecall(req: FastifyRequest) {
       permissions: {
         $in: [
           "MANAGE_ORGANIZATION",
+          "PHARMACY_MANAGE_SETTINGS",
           "PHARMACY_SELL",
           "PHARMACY_VIEW_STOCK",
           "PHARMACY_PURCHASE",
@@ -533,17 +548,25 @@ export async function initiateClosedLoopRecall(req: FastifyRequest) {
       .session(session)
       .lean();
     const eligibleRoleNames = Array.from(
-      new Set(["admin", "owner", "pharmacist", "staff", "manager", ...pharmacyRoles.map(r => r.name)]),
+      new Set(["admin", "owner", "pharmacy_owner", "pharmacist", "pharmacy_pharmacist", "location_manager", "staff", "manager", ...pharmacyRoles.map(r => r.name)]),
     );
-    const branchMembers = await OrgMember.find({
+    const affectedBranchIds = new Set(branchScopes.map(b => String(b.locationId)));
+    const candidateMembers = await OrgMember.find({
       organizationId: scope.organizationId,
       role: { $in: eligibleRoleNames },
       status: { $ne: "inactive" },
     })
-      .select("userId")
-      .limit(50)
+      .select("userId role locationAccess")
+      .limit(200)
       .session(session)
       .lean();
+    const branchMembers = candidateMembers
+      .filter(m => {
+        const mode = m.locationAccess?.mode;
+        if (mode === "all" || (!m.locationAccess && m.role === "admin")) return true;
+        return (m.locationAccess?.locationIds || []).some(id => affectedBranchIds.has(String(id)));
+      })
+      .slice(0, 50);
     for (const member of branchMembers) {
       await createWithSession(
         Notification,
@@ -613,8 +636,10 @@ export async function dispatchRecallNotifications(req: FastifyRequest, id: strin
   const messageNote =
     body.messageNote !== undefined && String(body.messageNote).trim() ? text(body.messageNote, "notification note", 3, 400) : "";
 
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   const recall = await PharmacyRecall.findOne({ _id: identifier(id), organizationId: scope.organizationId });
-  if (!recall) throw new CommandError(404, "Recall record not found");
+  if (!recall || !recallVisibleToGrant(recall, grant)) throw new CommandError(404, "Recall record not found");
+  if (!recallCoveredByGrant(recall, grant)) throw new CommandError(403, "Access to every affected recall branch is required");
   if (recall.status === "closed") throw new CommandError(409, "Recall is already closed");
   if (recall.revision !== expectedRevision) throw new CommandError(409, "Recall changed; reload before sending alerts");
 
@@ -723,10 +748,12 @@ export async function recordRecallDisposition(req: FastifyRequest, id: string) {
   const expectedRevision = whole(body.expectedRevision, "recall revision", Number.MAX_SAFE_INTEGER - 1);
   const note = text(body.referenceNote, "disposition evidence reference", 3, 300);
 
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   return withTransaction(async session => {
     requireStockTransaction(session);
     const recall = await PharmacyRecall.findOne({ _id: identifier(id), organizationId: scope.organizationId }).session(session);
-    if (!recall) throw new CommandError(404, "Recall record not found");
+    if (!recall || !recallVisibleToGrant(recall, grant)) throw new CommandError(404, "Recall record not found");
+    if (!recallCoveredByGrant(recall, grant)) throw new CommandError(403, "Access to every affected recall branch is required");
     if (recall.status === "closed") throw new CommandError(409, "Recall is already closed");
     if (recall.revision !== expectedRevision) throw new CommandError(409, "Recall changed; reload before recording disposition");
 
@@ -861,10 +888,12 @@ export async function closePharmacyRecall(req: FastifyRequest, id: string) {
     throw new CommandError(400, "Confirm zero remaining saleable recalled stock across branches before closing");
   }
 
+  const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   return withTransaction(async session => {
     requireStockTransaction(session);
     const recall = await PharmacyRecall.findOne({ _id: identifier(id), organizationId: scope.organizationId }).session(session);
-    if (!recall) throw new CommandError(404, "Recall record not found");
+    if (!recall || !recallVisibleToGrant(recall, grant)) throw new CommandError(404, "Recall record not found");
+    if (!recallCoveredByGrant(recall, grant)) throw new CommandError(403, "Access to every affected recall branch is required");
     if (recall.status === "closed") throw new CommandError(409, "Recall is already closed");
     if (recall.revision !== expectedRevision) throw new CommandError(409, "Recall changed; reload before closing");
 

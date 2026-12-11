@@ -28,10 +28,11 @@ import { MEDICINE_SCHEDULE_TYPES } from "../utilities/pharmacyControlledPolicy.t
 import { PHARMACY_TAX_TREATMENTS, evaluateHsnGstAdvisory } from "../utilities/pharmacyTax.ts";
 import { checkDpcoCeiling } from "./PharmacyDpcoService.ts";
 import { isNonLotRetailProduct } from "../utilities/pharmacyCounterProduct.ts";
+import { catalogueBillingEnablement, importBillingContext } from "./PharmacyImportBillingService.ts";
 
 export interface ImportRow { sourceLine: number; sourceId: string; sourceKey: string; fields: Record<string, string>; error?: string; data?: Record<string, any> }
 export interface ImportUnit { sourceKey: string; rows: number[]; invalid: boolean; factHash: string; facts: Record<string, any> | Record<string, any>[] }
-export interface ImportPayload { version: 1; kind: PharmacyImportKind; sourceReference: string; reviewReference: string; mapping: Record<string, string>; rows: ImportRow[]; units: ImportUnit[] }
+export interface ImportPayload { version: 1; kind: PharmacyImportKind; sourceReference: string; reviewReference: string; enableForBilling?: boolean; mapping: Record<string, string>; rows: ImportRow[]; units: ImportUnit[] }
 export type ImportScope = Awaited<ReturnType<typeof purchaseScope>>;
 export const importOperationScope = (scope: ImportScope, kind: PharmacyImportKind) => `pharmacy-import-source:${scope.organizationId}:${scope.locationId}:${kind}`;
 
@@ -57,8 +58,9 @@ export async function inspectPharmacyImport(req: FastifyRequest) {
 export async function previewPharmacyImport(req: FastifyRequest) {
   const input = importPreviewInput(req.body), scope = await requireImportScope(req, input.locationId, input.kind), parsed = parsePharmacyCsv(input.csv);
   if (Object.values(input.mapping).some(header => !parsed.headers.includes(header))) throw new CommandError(400, "A mapped CSV column is missing");
+  const billingContext = input.enableForBilling ? await importBillingContext(req, scope) : null;
   const fileHash = commandHash(input.csv), digest = commandHash({ version: 1, organizationId: scope.organizationId, locationId: scope.locationId, actorId: scope.actorId,
-    kind: input.kind, fileHash, mapping: input.mapping, sourceReference: input.sourceReference, reviewReference: input.reviewReference });
+    kind: input.kind, fileHash, mapping: input.mapping, sourceReference: input.sourceReference, reviewReference: input.reviewReference, ...(input.enableForBilling ? { enableForBilling: true } : {}) });
   const existing = await PharmacyImport.findOne({ ...scope, digest });
   if (existing) return readPharmacyImport(req, existing.id, scope.locationId);
   const organization = await Organization.findById(scope.organizationId).select("currency countryCode").lean();
@@ -78,7 +80,8 @@ export async function previewPharmacyImport(req: FastifyRequest) {
         if (retailFlag && retailFlag !== "true" && retailFlag !== "false") {
           throw new CommandError(400, "General merchandise without batch must be true, false or blank");
         }
-        const resolvedGenericName = fields.genericName?.trim() ? fields.genericName : (retailFlag === "true" ? fields.name : fields.genericName);
+        const withoutBatch = retailFlag === "true" || !retailFlag && branchInventory?.generalMerchandiseWithoutBatch === true && fields.scheduleType === "general" && ![fields.batchNumber, fields.expiryPrecision, fields.expiry, fields.mrp].some(value => value?.trim());
+        const resolvedGenericName = fields.genericName?.trim() ? fields.genericName : (withoutBatch ? fields.name : fields.genericName);
         const metadata = catalogueFields({
           name: fields.name,
           genericName: resolvedGenericName,
@@ -111,7 +114,7 @@ export async function previewPharmacyImport(req: FastifyRequest) {
         const precisionText = fields.expiryPrecision?.trim() || "";
         const expiryText = fields.expiry?.trim() || "";
         const mrpText = fields.mrp?.trim() || "";
-        if (retailFlag === "true" && (branchInventory?.mode !== "billing_only" || batchText || precisionText || expiryText || mrpText ||
+        if (withoutBatch && (branchInventory?.mode !== "billing_only" || batchText || precisionText || expiryText || mrpText ||
           !isNonLotRetailProduct({ retailNonLot: true, scheduleType: fields.scheduleType, stockQuantity: 0 }))) {
           throw new CommandError(400, "Merchandise without batch requires a billing-only branch, general sale classification and no batch, expiry or MRP fields");
         }
@@ -130,16 +133,17 @@ export async function previewPharmacyImport(req: FastifyRequest) {
             throw new CommandError(400, "Selling price cannot exceed the printed MRP");
           }
         }
-        row.data = {
+        const data = {
           ...metadata,
           unitDefinition,
           scheduleType: fields.scheduleType,
           price: pricePaise / 100,
-          ...(retailFlag === "true" ? { retailNonLot: true } : {}),
+          ...(withoutBatch || retailFlag === "false" ? { retailNonLot: withoutBatch } : {}),
           ...(billingSupply ? { billingSupply } : {}),
           ...(hsnCode ? { hsnCode } : {}),
           ...(parsedGstRate !== undefined ? { gstRate: parsedGstRate } : {}),
         };
+        row.data = { ...data, ...(billingContext ? { billingEnablement: catalogueBillingEnablement({ ...data, taxTreatment: treatment }, billingContext.minimumHsnDigits) } : {}) };
       } else if (input.kind === "opening_stock") {
         const medicineId = identifier(fields.medicineId), unit = normalizeUnitDefinition({ baseUnit: fields.baseUnit, packUnit: fields.packUnit, unitsPerPack: csvWhole(fields.unitsPerPack, "units per pack", 1_000_000), ...(fields.outerPackUnit || fields.packsPerOuter ? { outerPackUnit: fields.outerPackUnit, packsPerOuter: csvWhole(fields.packsPerOuter, "packs per outer", 1_000_000) } : {}) }, 1);
         const receipt = normalizeStockReceipt({ locationId: scope.locationId, medicineId, receiptLineId: commandHash({ sourceReference: input.sourceReference, sourceId }), kind: "opening", expectedUnitVersion: 1,
@@ -229,9 +233,9 @@ export async function previewPharmacyImport(req: FastifyRequest) {
     });
     const facts = input.kind === "opening_stock" ? normalized : normalized[0] || {};
     return { sourceKey, rows: groupedRows.map(row => row.sourceLine), invalid: groupedRows.some(row => Boolean(row.error)), facts,
-      factHash: commandHash({ version: 1, kind: input.kind, sourceReference: input.sourceReference, facts }) };
+      factHash: commandHash({ version: 1, kind: input.kind, sourceReference: input.sourceReference, facts, ...(input.enableForBilling ? { enableForBilling: true } : {}) }) };
   });
-  const payload: ImportPayload = { version: 1, kind: input.kind, sourceReference: input.sourceReference, reviewReference: input.reviewReference, mapping: input.mapping, rows, units };
+  const payload: ImportPayload = { version: 1, kind: input.kind, sourceReference: input.sourceReference, reviewReference: input.reviewReference, ...(input.enableForBilling ? { enableForBilling: true } : {}), mapping: input.mapping, rows, units };
   try {
     await withTransaction(async session => {
       // Serialize the source-file binding with another preview in this branch.
@@ -243,6 +247,7 @@ export async function previewPharmacyImport(req: FastifyRequest) {
       if (sameFile) {
         const prior = JSON.parse(decryptField(sameFile.payloadCiphertext)) as ImportPayload;
         if (prior.sourceReference !== input.sourceReference) throw new CommandError(409, "These exact file bytes already identify a reviewed source. Recover the saved import and retain its original source reference");
+        if (Boolean(prior.enableForBilling) !== input.enableForBilling) throw new CommandError(409, "This source file already has a saved billing confirmation. Recover its original import before changing the billing intent");
       }
       const manifest = await createWithSession<InstanceType<typeof PharmacyImport>>(PharmacyImport, { ...scope, kind: input.kind, digest, fileHash, payloadCiphertext: JSON.stringify(payload) }, session);
       await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_IMPORT_REVIEWED", category: "ADMIN", targetModel: "PharmacyImport", targetId: manifest._id,
@@ -261,7 +266,7 @@ export async function loadPharmacyImport(req: FastifyRequest, id: string, locati
   await requireImportScope(req, scope.locationId, importKind(manifest.kind));
   let payload: ImportPayload;
   try { payload = JSON.parse(decryptField(manifest.payloadCiphertext)); } catch { throw new CommandError(409, "Import source evidence needs review"); }
-  if (payload.version !== 1 || payload.kind !== manifest.kind || !Array.isArray(payload.rows) || !Array.isArray(payload.units)) throw new CommandError(409, "Import source evidence needs review");
+  if (payload.version !== 1 || payload.kind !== manifest.kind || payload.enableForBilling !== undefined && (typeof payload.enableForBilling !== "boolean" || payload.kind !== "catalogue") || !Array.isArray(payload.rows) || !Array.isArray(payload.units)) throw new CommandError(409, "Import source evidence needs review");
   return { scope, manifest, payload };
 }
 export async function readPharmacyImport(req: FastifyRequest, id: string, locationId: unknown) {
@@ -293,7 +298,7 @@ export async function readPharmacyImport(req: FastifyRequest, id: string, locati
       quantities.set(unit, total); acquisitionPaise += row.data!.purchaseTotalPaise;
     } else if (payload.kind.endsWith("dues")) duesPaise += row.data!.amountPaise;
   }
-  return { id: manifest.id, locationId: scope.locationId, kind: payload.kind, digest: manifest.digest, fileHash: manifest.fileHash, sourceReference: payload.sourceReference, reviewReference: payload.reviewReference,
+  return { id: manifest.id, locationId: scope.locationId, kind: payload.kind, digest: manifest.digest, fileHash: manifest.fileHash, sourceReference: payload.sourceReference, reviewReference: payload.reviewReference, enableForBilling: Boolean(payload.enableForBilling),
     rows: payload.rows.map(row => ({ sourceLine: row.sourceLine, sourceId: row.sourceId, sourceKey: row.sourceKey, fields: row.fields, error: units.find(unit => unit.sourceKey === row.sourceKey)?.status === "posted" ? null : row.error || null })), units,
     counts: { posted: units.filter(unit => unit.status === "posted").length, invalid: units.filter(unit => unit.status === "invalid").length, failed: units.filter(unit => ["failed", "conflict", "unknown"].includes(unit.status)).length, unprocessed: units.filter(unit => unit.status === "unprocessed").length },
     totals: { basis: "valid_preview_rows", validRows: validRows.length, invalidRows: payload.rows.length - validRows.length, acquisitionPaise, duesPaise,

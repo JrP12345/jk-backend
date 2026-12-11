@@ -8,7 +8,7 @@ import { SaaSPlan } from "../models/SaaSPlan.ts";
 import { COUNTRY_SETTINGS, type CountryCode } from "../utilities/countrySettings.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { seedModulesForOrg } from "./OrganizationModuleDefaults.ts";
-import { seedDefaultRoles } from "./OrganizationRoleDefaults.ts";
+import { seedDefaultRoles, seedPharmacyPresetRoles } from "./OrganizationRoleDefaults.ts";
 import { subscriptionService } from "./billing/SubscriptionService.ts";
 import { attachBranding } from "./OrganizationBranding.ts";
 import { WorkspaceError } from "./WorkspaceService.ts";
@@ -126,6 +126,9 @@ export async function provisionOrganization(input: OrganizationProvisionInput, o
 
       // Upsert all system role documents so that permission checks work for every role type.
       await seedDefaultRoles(session);
+      if (workspaceProfile === "pharmacy") {
+        await seedPharmacyPresetRoles(org._id, session);
+      }
 
       const orgIdStr = org._id.toString();
       await attachBranding(org, session);

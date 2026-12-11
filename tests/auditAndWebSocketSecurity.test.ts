@@ -6,6 +6,7 @@ import { AuditLog } from "../models/AuditLog.ts";
 import { Organization } from "../models/Organization.ts";
 import { User } from "../models/User.ts";
 import { Location } from "../models/Location.ts";
+import { OrgMember } from "../models/OrgMember.ts";
 import { EventEmitter } from "node:events";
 import { ModuleRegistry } from "../models/ModuleRegistry.ts";
 import { GENESIS_HASH, computeAuditHash } from "../utilities/auditCrypto.ts";
@@ -49,6 +50,7 @@ describe("Cryptographic Audit Trail & WebSocket Channel Segregation Suite", () =
       password: "Password123!",
       role: "admin",
     });
+    await OrgMember.create({ organizationId: orgId, userId: adminUser._id, role: "admin", locationAccess: { mode: "all" } });
 
     const adminToken = (await fixtureAccessToken({
       id: adminUser._id.toString(),

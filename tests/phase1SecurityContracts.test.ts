@@ -243,6 +243,7 @@ describe('Phase 1 file and clinical authority', () => {
     const org = await Organization.create({ name: 'Socket fixture', city: 'Pune' });
     const location = await Location.create({ name: 'Socket clinic', organizationId: org._id, city: 'Pune' });
     const user = await User.create({ name: 'Socket doctor', role: 'doctor', email: 'socket-fixture@example.test' });
+    await OrgMember.create({ organizationId: org._id, userId: user._id, role: 'doctor', locationAccess: { mode: 'all', locationIds: [] } });
     const auth = await createAuthSession({ id: user.id, role: 'doctor', email: user.email!, organization_id: org.id });
     const req = { cookies: { access_token: auth.accessToken }, headers: {}, query: { locationId: location.id } } as any;
     expect(await resolveWebSocketAuth({ ...req, headers: { origin: 'https://foreign.example.test' } })).toBeNull();

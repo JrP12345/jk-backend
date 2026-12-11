@@ -76,11 +76,11 @@ export const pharmacyTaxProfileSchema = { body: {
     complianceConfig: complianceConfigSchema },
 } };
 export const medicineTaxReviewSchema = { body: {
-  type: "object", additionalProperties: false, required: ["expectedRevision", "hsnCode", "unitCode", "gstRate", "treatment", "reviewReference"],
+  type: "object", additionalProperties: false, required: ["expectedRevision", "hsnCode", "unitCode", "gstRate", "treatment"],
   properties: { expectedRevision: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
     hsnCode: { type: "string", pattern: "^[0-9]{4}([0-9]{2})?([0-9]{2})?$" }, gstRate: { type: "number", minimum: 0, maximum: 100 },
     unitCode: { type: "string", pattern: "^[A-Z]{3}$" },
     treatment: { type: "string", enum: ["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"] },
     effectiveFrom: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
-    reviewReference: text },
+    reviewReference: { type: "string", maxLength: 500 } },
 } };

@@ -6,6 +6,7 @@ import { purchaseScope } from "./PharmacyPurchaseDraftService.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
+import { hasAllOrganizationBranchAccess } from "./LocationAccessService.ts";
 
 const normGeneric = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 const normOpt = (value?: string | null) => (typeof value === "string" ? value.trim().toLowerCase().replace(/[^a-z0-9]/g, "") : "");
@@ -122,6 +123,9 @@ export async function assertDpcoCeilingCompliance(params: {
 export async function listDpcoCeilings(req: FastifyRequest, reply: FastifyReply) {
   const query = object(req.query, ["locationId", "search", "cursor", "limit", "organizationId", "organization_id"]);
   const scope = await purchaseScope(req, query.locationId);
+  if (!(await hasAllOrganizationBranchAccess(scope.actorId, scope.organizationId, req.user!.role))) {
+    throw new CommandError(403, "Organization-wide branch access is required to manage organization DPCO ceilings");
+  }
   const limit = query.limit === undefined ? 50 : Math.min(200, Math.max(1, Number(query.limit) || 50));
   const search = typeof query.search === "string" ? query.search.trim().toLowerCase().replace(/[^a-z0-9]/g, "") : "";
   const rows = await PharmacyDpcoCeiling.find({
@@ -168,6 +172,9 @@ export async function upsertDpcoCeiling(req: FastifyRequest, reply: FastifyReply
     "organization_id",
   ]);
   const scope = await purchaseScope(req, input.locationId);
+  if (!(await hasAllOrganizationBranchAccess(scope.actorId, scope.organizationId, req.user!.role))) {
+    throw new CommandError(403, "Organization-wide branch access is required to manage organization DPCO ceilings");
+  }
   const genericName = text(input.genericName, "generic name", 2, 200);
   const ceilingPricePaise = whole(input.ceilingPricePaise, "DPCO ceiling price (paise)");
   if (ceilingPricePaise < 1) throw new CommandError(400, "DPCO ceiling price must be positive");
@@ -251,6 +258,9 @@ export async function deactivateDpcoCeiling(req: FastifyRequest, reply: FastifyR
   const { id } = req.params as { id: string };
   const query = object(req.query, ["locationId", "organizationId", "organization_id"]);
   const scope = await purchaseScope(req, query.locationId);
+  if (!(await hasAllOrganizationBranchAccess(scope.actorId, scope.organizationId, req.user!.role))) {
+    throw new CommandError(403, "Organization-wide branch access is required to manage organization DPCO ceilings");
+  }
   const ceilingId = identifier(id);
 
   const deactivated = await withTransaction(async session => {

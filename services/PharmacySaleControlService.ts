@@ -1,7 +1,6 @@
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
 import { Invoice } from "../models/Invoice.ts";
 import { resolveStaffLocationGrant } from "./LocationAccessService.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import type { FastifyRequest } from "fastify";
 import { Medicine } from "../models/Medicine.ts";
@@ -80,7 +79,7 @@ export async function readOfflineSaleControlStatus(req: FastifyRequest, location
 /** Read-only recall trace. Candidate matching never applies a hold or rewrites stock. */
 export async function readRecallImpact(req: FastifyRequest, id: string) {
   const query = object(req.query, ["locationId", "cursor", "supplyCursor", "batchId", "organizationId", "organization_id"]), scope = await purchaseScope(req, query.locationId);
-  if (req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Recall impact requires organization-owner authority");
+  if (!(await pharmacyRequestAllows(req, "manageSettings"))) throw new CommandError(403, "Recall impact requires pharmacy owner or organization administrator authority");
   const grant = req.user?.role === "root" ? undefined : await resolveStaffLocationGrant(scope.actorId, scope.organizationId, req.user!.role, true);
   return withTransaction(async session => {
     requireStockTransaction(session);

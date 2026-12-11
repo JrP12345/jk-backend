@@ -1,4 +1,3 @@
-import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 import type { FastifyRequest } from "fastify";
 import { PharmacyParty } from "../models/PharmacyParty.ts";
@@ -58,7 +57,7 @@ export async function savePharmacyParty(req: FastifyRequest, id?: string, retail
   if (!canManageSuppliers && fields.kinds.includes("supplier")) {
     throw new CommandError(403, "Pharmacy purchase permission is required to create or assign the supplier role");
   }
-  if ((fields.creditPolicy !== undefined || fields.memberDiscountBps !== undefined) && req.user?.role !== "root" && !(await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may change customer credit policy or member pricing");
+  if ((fields.creditPolicy !== undefined || fields.memberDiscountBps !== undefined) && !(await pharmacyRequestAllows(req, "manageSettings"))) throw new CommandError(403, "Only the pharmacy owner or organization administrator may change customer credit policy or member pricing");
   const save = () => withTransaction(async session => {
     requireStockTransaction(session);
     const current = id ? (await scopedParty(req, id, locationId)).party : null;

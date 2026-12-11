@@ -106,7 +106,7 @@ import { offlineDeviceController } from "../controllers/pharmacyOfflineDevice.ts
 import { getPharmacyCounterAvailability } from "../controllers/pharmacyCounterAvailability.ts";
 import { getPharmacyDailyOverview } from "../controllers/pharmacyDailyOverview.ts";
 import { getOfflineAuthority, getOfflineLanSeed, getOfflineSnapshotPage, offlineCheckoutController } from "../controllers/pharmacyOfflineAuthority.ts";
-import { getPharmacyProfessionalReview, savePharmacyProfessionalReview, reviewMedicineDispensing } from "../controllers/pharmacyDispensing.ts";
+import { getPharmacyLocationMembers, getPharmacyProfessionalReview, savePharmacyProfessionalReview, reviewMedicineDispensing } from "../controllers/pharmacyDispensing.ts";
 import { pharmacyProfessionalReviewSchema, pharmacyDispensingReviewSchema } from "../schemas/pharmacyDispensing.ts";
 import {
   createMedicine,
@@ -195,12 +195,12 @@ export default async function pharmacyRoutes(app: FastifyInstance) {
   app.post("/api/pharmacy/imports/:id/commit", imports, postPharmacyImport("commit"));
   const settings = { preHandler: [authenticate, requirePharmacyStaff, requirePharmacyAction("manageSettings")] };
   const countPath = "/api/pharmacy/locations/:locationId/stock-reconciliation";
-  app.get(countPath, settings, stockReconciliationController("snapshot"));
-  app.post(`${countPath}/preview`, { ...settings, bodyLimit: 8 * 1024 * 1024 }, stockReconciliationController("preview"));
-  app.post(`${countPath}/commit`, { ...settings, bodyLimit: 8 * 1024 * 1024 }, stockReconciliationController("commit"));
-  app.get(`${countPath}/operations/:key`, settings, stockReconciliationController("recover"));
-  app.get("/api/pharmacy/locations/:locationId/storefront", settings, getStorefront);
-  app.put("/api/pharmacy/locations/:locationId/storefront", settings, updateStorefront);
+  app.get(countPath, action("manageSettings"), stockReconciliationController("snapshot"));
+  app.post(`${countPath}/preview`, { ...action("manageSettings"), bodyLimit: 8 * 1024 * 1024 }, stockReconciliationController("preview"));
+  app.post(`${countPath}/commit`, { ...action("manageSettings"), bodyLimit: 8 * 1024 * 1024 }, stockReconciliationController("commit"));
+  app.get(`${countPath}/operations/:key`, action("manageSettings"), stockReconciliationController("recover"));
+  app.get("/api/pharmacy/locations/:locationId/storefront", action("manageSettings"), getStorefront);
+  app.put("/api/pharmacy/locations/:locationId/storefront", action("manageSettings"), updateStorefront);
   app.get("/api/pharmacy/pickups", action("viewSales"), getPickupQueue);
   app.post("/api/pharmacy/pickups/scan", action("viewSales"), resolvePickupTicket);
   app.get("/api/pharmacy/pickups/:id/attachments/:attachmentId", action("viewSales"), getStaffPickupAttachment);
@@ -371,7 +371,7 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
   app.get("/api/pharmacy/locations/:locationId/settings", settings, getPharmacySettings);
   app.patch("/api/pharmacy/locations/:locationId/settings", { ...settings, schema: pharmacySettingsSchema }, savePharmacySettings);
   app.get("/api/pharmacy/role-presets", { preHandler: [authenticate, requirePharmacyStaff, checkPermission("ADMINISTRATIVE_GOVERNANCE")] }, getPharmacyRolePresets);
-  const configurePharmacyTax = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), checkPermission("MANAGE_ORGANIZATION")] };
+  const configurePharmacyTax = { preHandler: [authenticate, requirePharmacyStaff, requireModule("pharmacy"), requirePharmacyAction("manageSettings")] };
   app.get("/api/pharmacy/medicines/:id/recall-impact", configurePharmacyTax, pharmacySaleControlController("impact"));
   app.put("/api/pharmacy/medicines/:id/sale-control", configurePharmacyTax, pharmacySaleControlController("product"));
   app.put("/api/pharmacy/batches/:id/sale-control", configurePharmacyTax, pharmacySaleControlController("batch"));
@@ -514,6 +514,7 @@ app.post("/api/pharmacy/settlements/:kind", settlementWriteAccess, postPharmacyS
   app.post("/api/pharmacy/compliance-gateway/test", configurePharmacyTax, postPharmacyComplianceGatewayTest);
   app.post("/api/pharmacy/compliance-gateway/reset-session", configurePharmacyTax, postPharmacyComplianceGatewayResetSession);
   app.put("/api/pharmacy/medicines/:id/tax-classification", { ...configurePharmacyTax, schema: medicineTaxReviewSchema }, reviewMedicineTax);
+  app.get("/api/pharmacy/locations/:locationId/members", configurePharmacyTax, getPharmacyLocationMembers);
   app.put("/api/pharmacy/locations/:locationId/professionals/:userId/:profession", { ...configurePharmacyTax, schema: pharmacyProfessionalReviewSchema }, savePharmacyProfessionalReview);
   app.get("/api/pharmacy/locations/:locationId/professionals/:userId/:profession", configurePharmacyTax, getPharmacyProfessionalReview);
   app.put("/api/pharmacy/medicines/:id/dispensing-classification", { ...configurePharmacyTax, schema: pharmacyDispensingReviewSchema }, reviewMedicineDispensing);

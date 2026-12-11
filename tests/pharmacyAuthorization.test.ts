@@ -99,7 +99,7 @@ describe("Pharmacy operational API authorization", () => {
     sibling = await branch(organizationId, "Unassigned branch");
     foreign = await branch(otherOrganizationId, "Other tenant");
     pharmacist = await principal("pharmacist", organizationId, [allowed.location.id]);
-    await Role.create({ name: "pharmacy_reader", organizationId, permissions: ["VIEW_EHR"] });
+    await Role.create({ name: "pharmacy_reader", organizationId, permissions: ["PHARMACY_VIEW_STOCK", "PHARMACY_VIEW_RX_QUEUE"] });
     reader = await principal("pharmacy_reader", organizationId, [allowed.location.id]);
     admin = await principal("admin", organizationId);
     root = await principal("root");
@@ -201,14 +201,14 @@ describe("Pharmacy operational API authorization", () => {
     expect((await app.inject({ method: "GET", url: readUrls(allowed)[5], headers: unassigned.headers })).statusCode).toBe(404);
   });
 
-  it("keeps legacy clinical staff branch assignments for catalogue and register reads", async () => {
+  it("denies clinical VIEW_EHR doctors access to pharmacy catalogue, Rx queue, and regulatory registers", async () => {
     const doctor = await principal("doctor", organizationId);
     await DoctorAssignment.create({ organizationId, doctorId: doctor.user._id, locationId: allowed.location._id,
       workingHours: "[]", isActive: true });
-    expect((await app.inject({ method: "GET", url: readUrls(allowed)[0], headers: doctor.headers })).statusCode).toBe(200);
+    expect((await app.inject({ method: "GET", url: readUrls(allowed)[0], headers: doctor.headers })).statusCode).toBe(403);
+    expect((await app.inject({ method: "GET", url: readUrls(allowed)[3], headers: doctor.headers })).statusCode).toBe(403);
     const response = await app.inject({ method: "GET", url: "/api/pharmacy/schedule-h1-register", headers: doctor.headers });
-    expect(response.statusCode).toBe(200);
-    expect(response.json().data.map((entry: { _id: string }) => entry._id)).toEqual([allowed.entry.id]);
+    expect(response.statusCode).toBe(403);
   });
 
   it("does not accept a query or body organization as staff authority", async () => {
@@ -249,7 +249,7 @@ describe("Pharmacy operational API authorization", () => {
     expect((await app.inject({ method: "GET", url: readUrls(allowed)[5], headers: staff.headers })).statusCode).toBe(404);
     const scoped = await app.inject({ method: "GET", url: "/api/pharmacy/schedule-h1-register", headers: staff.headers });
     expect(scoped.json().data).toEqual([]);
-    const role = await Role.create({ name: "pharmacy_revocable", organizationId, permissions: ["VIEW_EHR"] });
+    const role = await Role.create({ name: "pharmacy_revocable", organizationId, permissions: ["PHARMACY_EXPORT_REGISTER"] });
     const revocable = await principal("pharmacy_revocable", organizationId, [allowed.location.id]);
     expect((await app.inject({ method: "GET", url: readUrls(allowed)[5], headers: revocable.headers })).statusCode).toBe(200);
     await Role.updateOne({ _id: role._id }, { $set: { permissions: [] } });

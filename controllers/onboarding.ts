@@ -642,7 +642,7 @@ export async function addStaff(req: FastifyRequest, reply: FastifyReply) {
       name: string; email: string; password: string; phone?: string; role: string;
     };
 
-    const BUILT_IN_ROLES = new Set(["doctor", "receptionist", "nurse", "lab_tech", "pharmacist", "cashier", "admin"]);
+    const BUILT_IN_ROLES = new Set(["doctor", "receptionist", "nurse", "lab_tech", "pharmacist", "cashier", "location_manager", "admin"]);
     const isBuiltIn = BUILT_IN_ROLES.has(role);
     const customRoleDoc = isBuiltIn ? null : await Role.findOne({ name: role, $or: [{ organizationId: orgId }, { organizationId: null }] }).select("_id").lean();
 

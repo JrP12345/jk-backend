@@ -1,4 +1,5 @@
 import type { FastifyRequest, FastifyReply } from "fastify";
+import type { QueryFilter } from "mongoose";
 import { Location } from "../models/Location.ts";
 import { offlineOwnerFilter } from "../utilities/pharmacyOfflineOwnership.ts";
 import { AuditLog } from "../models/AuditLog.ts";
@@ -16,8 +17,10 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 import { withTransaction } from "../utilities/transaction.ts";
 import { successResponse, errorResponse } from "../utilities/helpers.ts";
 import { PHARMACY_ROLE_PRESETS } from "../utilities/pharmacyPermissions.ts";
+import { seedPharmacyPresetRoles } from "../services/OrganizationRoleDefaults.ts";
 import { PharmacyDispense } from "../models/PharmacyDispense.ts";
 import { Medicine } from "../models/Medicine.ts";
+import { MedicineBatch } from "../models/MedicineBatch.ts";
 import { createWithSession } from "../utilities/transaction.ts";
 
 function failure(reply: FastifyReply, error: unknown) {
@@ -49,8 +52,9 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
       ndpsEnabled: requestedNdps,
       stockOnly,
       expectedRevision,
-      reviewReference,
+      reviewReference: requestedReviewReference,
       inventoryMode: requestedMode,
+      generalMerchandiseWithoutBatch: requestedWithoutBatch,
     } = req.body as {
       enabled: boolean;
       retailEnabled?: boolean;
@@ -59,16 +63,20 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
       ndpsEnabled?: boolean;
       stockOnly?: boolean;
       expectedRevision: number;
-      reviewReference: string;
+      reviewReference?: string;
       inventoryMode?: "tracked" | "billing_only";
+      generalMerchandiseWithoutBatch?: boolean;
     };
-    if (reviewReference.trim().length < 3) throw new CommandError(400, "An operating-licence review reference is required");
+    const enteredReviewReference = requestedReviewReference?.trim() || "";
+    const reviewReference = enteredReviewReference || "Branch pharmacy settings updated";
     await withTransaction(async session => {
       if (!session?.inTransaction()) throw new CommandError(409, "Pharmacy capability changes require a transaction-capable database");
       const current = await pharmacyCapabilities(req, locationId);
       if (!await pharmacyRequestAllows(req, "manageSettings")) throw new CommandError(403, "Pharmacy settings permission is required");
       if (current.revision !== expectedRevision) throw new CommandError(409, "Pharmacy settings changed; reload before saving");
       const inventoryMode = requestedMode || current.inventoryMode;
+      const generalMerchandiseWithoutBatch = requestedWithoutBatch ?? (inventoryMode === "billing_only" && current.generalMerchandiseWithoutBatch);
+      if (generalMerchandiseWithoutBatch && inventoryMode !== "billing_only") throw new CommandError(409, "Simple catalogue and billing requires billing-only inventory mode");
       const retailEnabled = stockOnly ? false : requestedRetail ?? current.retailEnabled;
       const wholesaleEnabled = stockOnly ? false : requestedWholesale ?? current.wholesaleEnabled;
       const disableControlled = !enabled || Boolean(stockOnly) || inventoryMode !== "tracked";
@@ -98,7 +106,7 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
         if (inventoryMode !== "tracked") {
           throw new CommandError(409, "Controlled medicine workflows require tracked inventory mode");
         }
-        if (!genuineDetail(reviewReference)) {
+        if (enteredReviewReference.length < 3 || !genuineDetail(enteredReviewReference)) {
           throw new CommandError(409, "Controlled medicine activation requires a genuine statutory qualification reference");
         }
         const [hasPharmacist, org] = await Promise.all([
@@ -144,8 +152,30 @@ export async function savePharmacySettings(req: FastifyRequest, reply: FastifyRe
       }
       const saved = await Location.findOneAndUpdate({ _id: locationId, ...offlineOwnerFilter(locationId), organizationId: current.organizationId, isActive: true,
         ...(expectedRevision === 0 ? { $or: [{ "pharmacyCapability.revision": 0 }, { pharmacyCapability: { $exists: false } }] } : { "pharmacyCapability.revision": expectedRevision }) },
-      { $set: { pharmacyCapability: { enabled, retailEnabled, wholesaleEnabled, scheduleXEnabled, ndpsEnabled, ...(controlledQualification ? { controlledQualification } : {}), inventoryMode, revision: expectedRevision + 1, reviewReference: reviewReference.trim(), confirmedBy: req.user!.id, confirmedAt: new Date() } } }, { session, returnDocument: "after", runValidators: true });
+      { $set: { pharmacyCapability: { enabled, retailEnabled, wholesaleEnabled, scheduleXEnabled, ndpsEnabled, ...(controlledQualification ? { controlledQualification } : {}), inventoryMode, generalMerchandiseWithoutBatch, revision: expectedRevision + 1, reviewReference: reviewReference.trim(), confirmedBy: req.user!.id, confirmedAt: new Date() } } }, { session, returnDocument: "after", runValidators: true });
       if (!saved) throw new CommandError(409, "Pharmacy settings changed; reload before saving");
+      if (enabled) {
+        await seedPharmacyPresetRoles(current.organizationId!, session);
+      }
+      let convertedProducts = 0;
+      if (generalMerchandiseWithoutBatch) {
+        const eligible: QueryFilter<InstanceType<typeof Medicine>> = { locationId: saved._id, deletedAt: null, scheduleType: "general", requiresScheduleC: { $in: [false, null] }, globalProductId: null, stockQuantity: 0, billingSupply: null, batchNumber: null, expiryDate: null, retailNonLot: { $exists: false }, $or: [{ "specialtyProfile.mode": "standard" }, { "specialtyProfile.mode": { $exists: false } }] };
+        // Zero remaining stock does not erase lot history. Keep those products in
+        // their existing workflow, including depleted/expired/zero-quantity lots.
+        while (true) {
+          const candidates = await Medicine.aggregate<{ _id: typeof saved._id }>([
+            { $match: eligible },
+            { $lookup: { from: MedicineBatch.collection.name, let: { medicineId: "$_id", branchId: "$locationId" }, pipeline: [{ $match: { $expr: { $and: [{ $eq: ["$medicineId", "$$medicineId"] }, { $eq: ["$locationId", "$$branchId"] }] } } }, { $limit: 1 }, { $project: { _id: 1 } }], as: "existingLots" } },
+            { $match: { "existingLots.0": { $exists: false } } },
+            { $sort: { _id: 1 } }, { $limit: 200 }, { $project: { _id: 1 } },
+          ]).session(session);
+          if (!candidates.length) break;
+          const converted = await Medicine.updateMany({ ...eligible, _id: { $in: candidates.map(row => row._id) } }, { $set: { retailNonLot: true }, $inc: { stockRevision: 1 } }, { session, runValidators: true });
+          if (converted.modifiedCount !== candidates.length) throw new CommandError(409, "Product setup changed; reload before enabling simple billing");
+          convertedProducts += converted.modifiedCount;
+        }
+      }
+      await createWithSession(AuditLog, { organizationId: current.organizationId, userId: req.user!.id, action: "PHARMACY_SIMPLE_BILLING_CONFIGURED", targetId: saved._id, targetModel: "Location", category: "ADMIN", details: { locationId, generalMerchandiseWithoutBatch, convertedProducts } }, session);
       await createWithSession(AuditLog, { organizationId: current.organizationId, userId: req.user!.id, action: "PHARMACY_CAPABILITY_REVIEWED", targetId: saved._id, targetModel: "Location", category: "ADMIN", details: { locationId, revision: expectedRevision + 1, enabled, retailEnabled, wholesaleEnabled, scheduleXEnabled, ndpsEnabled, inventoryMode, previousInventoryMode: current.inventoryMode } }, session);
     });
     return reply.send(successResponse(await pharmacyCapabilities(req, locationId)));

@@ -14,6 +14,9 @@ import { PharmacyParty } from "../models/PharmacyParty.ts";
 import { AuditLog } from "../models/AuditLog.ts";
 import { Role } from "../models/Role.ts";
 import { Organization } from "../models/Organization.ts";
+import { Location } from "../models/Location.ts";
+import { PharmacyTaxProfile } from "../models/PharmacyTaxProfile.ts";
+import { counterSetupBlockers } from "../utilities/pharmacyCounterProduct.ts";
 import { PHARMACY_IMPORT_FIELDS, type PharmacyImportKind } from "../schemas/pharmacyImports.ts";
 
 const key = () => crypto.randomUUID();
@@ -33,6 +36,12 @@ function request(f: Fixture, kind: PharmacyImportKind, rows: Record<string, unkn
     mapping: Object.fromEntries(fields.map(field => [field, field])), sourceReference: "Actual opening export 2026-10-01", reviewReference: "Synthetic reviewed operator export", ...extra };
 }
 const catalogue = (sourceId = "001", barcode = "0000123") => ({ sourceId, name: 'Sample, "quoted" product', genericName: "Recorded formulation", category: "tablet", scheduleType: "general", baseUnit: "tablet", packUnit: "strip", unitsPerPack: "10", sellingPrice: "0.29", barcode });
+const readyCatalogue = () => ({ ...catalogue("billing-1", "00009991"), category: "other", baseUnit: "piece", packUnit: "pack", unitsPerPack: "1", hsnCode: "9615", gstRate: "5", taxTreatment: "taxable" });
+async function simpleFixture() {
+  const f = await fixture();
+  await Location.updateOne({ _id: f.locationId }, { $set: { "pharmacyCapability.enabled": true, "pharmacyCapability.retailEnabled": true, "pharmacyCapability.inventoryMode": "billing_only", "pharmacyCapability.generalMerchandiseWithoutBatch": true, "pharmacyCapability.revision": 1 } });
+  return f;
+}
 const stock = (f: Fixture, sourceId = "lot-1", batchNumber = "PRINTED-1", looseUnits = "0") => ({ sourceId, medicineId: f.empty.id, baseUnit: "tablet", packUnit: "strip", unitsPerPack: "10", packs: "1", looseUnits, batchNumber, expiryPrecision: "month", expiry: "2099-12", purchaseTotal: "5.01", sellingPrice: "1.00", mrp: "1.20" });
 async function preview(f: Fixture, kind: PharmacyImportKind, rows: Record<string, unknown>[], extra = {}) {
   const body = request(f, kind, rows, extra), response = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: body });
@@ -42,6 +51,114 @@ const commit = (f: Fixture, view: any, sourceKeys = view.units.filter((unit: any
   payload: { locationId: f.locationId, expectedDigest: view.digest, confirmedSource: true, sourceKeys } });
 
 describe("Reviewed source CSV import", () => {
+  it("rechecks the issuer HSN requirement and never creates an unapproved billing import", async () => {
+    const f = await simpleFixture();
+    await PharmacyTaxProfile.updateOne({ locationId: f.locationId }, { $set: { minimumHsnDigits: 6 } });
+    const invalid = await preview(f, "catalogue", [readyCatalogue()], { enableForBilling: true });
+    expect(invalid.view.rows[0].error).toContain("at least 6 digits");
+    await PharmacyTaxProfile.updateOne({ locationId: f.locationId }, { $set: { minimumHsnDigits: 4 } });
+    const { view } = await preview(f, "catalogue", [{ ...readyCatalogue(), sourceId: "changed-hsn", barcode: "00009997" }], { enableForBilling: true });
+    await PharmacyTaxProfile.updateOne({ locationId: f.locationId }, { $set: { minimumHsnDigits: 6 } });
+    const attempted = await commit(f, view);
+    expect(attempted.statusCode, attempted.body).toBe(200);
+    expect(attempted.json().data.counts.failed).toBe(1);
+    expect(attempted.json().data.units[0].error).toContain("at least 6 digits");
+    expect(await Medicine.countDocuments({ locationId: f.locationId, barcodes: "00009997" })).toBe(0);
+  });
+
+  it("previews billing enablement with exact missing tax and restricted product errors", async () => {
+    const f = await simpleFixture();
+    const { view } = await preview(f, "catalogue", [readyCatalogue(), { ...readyCatalogue(), sourceId: "missing-hsn", barcode: "00009992", hsnCode: "" }, { ...readyCatalogue(), sourceId: "missing-rate", barcode: "00009993", gstRate: "" }, { ...readyCatalogue(), sourceId: "restricted", barcode: "00009994", scheduleType: "schedule_h" }, { ...readyCatalogue(), sourceId: "missing-treatment", barcode: "00009995", taxTreatment: "" }, { ...readyCatalogue(), sourceId: "tax-mismatch", barcode: "00009996", gstRate: "0" }], { enableForBilling: true });
+    expect(view.enableForBilling).toBe(true);
+    expect(view.counts).toMatchObject({ invalid: 5, unprocessed: 1 });
+    expect(view.rows[1].error).toContain("HSN");
+    expect(view.rows[2].error).toContain("GST rate");
+    expect(view.rows[3].error).toContain("general merchandise");
+    expect(view.rows[4].error).toContain("tax treatment");
+    expect(view.rows[5].error).toContain("Tax treatment and GST rate must match");
+  });
+
+  it("imports and enables billing in one atomic source, retries once and freezes intent", async () => {
+    const f = await simpleFixture();
+    const { body, view } = await preview(f, "catalogue", [readyCatalogue()], { enableForBilling: true });
+    const [posted, concurrent] = await Promise.all([commit(f, view), commit(f, view)]);
+    expect(posted.statusCode, posted.body).toBe(200);
+    expect(concurrent.statusCode, concurrent.body).toBe(200);
+    expect(posted.json().data.counts.posted).toBe(1);
+    expect(posted.json().data.enableForBilling).toBe(true);
+    const product = await Medicine.findOne({ locationId: f.locationId, barcodes: "00009991" }).lean();
+    expect(product).toMatchObject({ retailNonLot: true, stockQuantity: 0, dispensingRevision: 1, taxRevision: 1, dispensingReview: { scheduleType: "general" }, taxClassification: { hsnCode: "9615", gstRate: 5, unitCode: "PCS", treatment: "taxable" } });
+    expect(counterSetupBlockers(product!)).toEqual([]);
+    expect(await MedicineBatch.countDocuments({ medicineId: product!._id })).toBe(0);
+    expect((await commit(f, view)).json().data.counts.posted).toBe(1);
+    expect(await Medicine.countDocuments({ locationId: f.locationId, barcodes: "00009991" })).toBe(1);
+    const changed = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: { ...body, enableForBilling: false } });
+    expect(changed.statusCode, changed.body).toBe(409);
+    const changedBytes = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: { ...body, csv: `${body.csv}\r\n`, enableForBilling: false } });
+    expect(changedBytes.statusCode, changedBytes.body).toBe(200);
+    expect(changedBytes.json().data.units[0].status).toBe("conflict");
+  });
+
+  it("rolls back product creation and approvals together when billing import audit fails", async () => {
+    const f = await simpleFixture();
+    const { view } = await preview(f, "catalogue", [readyCatalogue()], { enableForBilling: true });
+    const create = AuditLog.create.bind(AuditLog);
+    const spy = vi.spyOn(AuditLog, "create").mockImplementation(((...args: any[]) => {
+      const docs = Array.isArray(args[0]) ? args[0] : [args[0]];
+      if (docs.some(doc => doc?.action === "PHARMACY_MEDICINE_TAX_REVIEWED")) throw new Error("Synthetic audit failure");
+      return (create as any)(...args);
+    }) as any);
+    try { await commit(f, view); } finally { spy.mockRestore(); }
+    expect(await Medicine.countDocuments({ locationId: f.locationId, barcodes: "00009991" })).toBe(0);
+    expect(await OperationReceipt.countDocuments({ scope: `pharmacy-import-source:${f.organizationId}:${f.locationId}:catalogue` })).toBe(0);
+    const retried = await commit(f, view);
+    expect(retried.statusCode, retried.body).toBe(200);
+    expect(retried.json().data.counts.posted).toBe(1);
+  });
+
+  it("rechecks branch defaults and actual review permission before enabling imported products", async () => {
+    const f = await simpleFixture();
+    const { view } = await preview(f, "catalogue", [readyCatalogue()], { enableForBilling: true });
+    await Location.updateOne({ _id: f.locationId }, { $set: { "pharmacyCapability.generalMerchandiseWithoutBatch": false } });
+    expect((await commit(f, view)).statusCode).toBe(409);
+    expect(await Medicine.countDocuments({ locationId: f.locationId, barcodes: "00009991" })).toBe(0);
+    await Location.updateOne({ _id: f.locationId }, { $set: { "pharmacyCapability.generalMerchandiseWithoutBatch": true } });
+    await Role.updateOne({ organizationId: f.organizationId, name: f.role }, { $pull: { permissions: "MANAGE_ORGANIZATION" } });
+    expect((await commit(f, view)).statusCode).toBe(403);
+    const denied = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: request(f, "catalogue", [readyCatalogue()], { enableForBilling: true }) });
+    expect(denied.statusCode).toBe(403);
+    expect(await Medicine.countDocuments({ locationId: f.locationId, barcodes: "00009991" })).toBe(0);
+  });
+
+  it.each([undefined, "   ", "ok"])("accepts a catalogue import without an operator review note (%s)", async reference => {
+    const f = await fixture();
+    const body = request(f, "catalogue", [catalogue()], { reviewReference: reference });
+    const result = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: body });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json().data.reviewReference).toBe(reference?.trim() || `Catalogue import: ${body.sourceReference}`);
+  });
+
+  it.each(["opening_stock", "customer_dues", "supplier_dues"] as const)("retains review evidence for %s", async kind => {
+    const f = await fixture();
+    const rows = kind === "opening_stock" ? [stock(f)] : [{ sourceId: "due-1", partyId: f.user.id, sourceDate: "2026-10-01", amount: "10" }];
+    const result = await app.inject({ method: "POST", url: "/api/pharmacy/imports/preview", headers: f.headers, payload: request(f, kind, rows, { reviewReference: "" }) });
+    expect(result.statusCode, result.body).toBe(400);
+  });
+
+  it("inherits the location batch-free default on catalogue import while preserving explicit false and Rx", async () => {
+    const f = await fixture();
+    const { Location } = await import("../models/Location.ts");
+    await Location.updateOne({ _id: f.locationId }, { $set: { "pharmacyCapability.enabled": true, "pharmacyCapability.revision": 1, "pharmacyCapability.inventoryMode": "billing_only", "pharmacyCapability.generalMerchandiseWithoutBatch": true } });
+    const items = [{ ...catalogue("default-1", "001111"), retailNonLot: "" }, { ...catalogue("explicit-false", "001112"), retailNonLot: "false" }, { ...catalogue("rx-1", "001113"), scheduleType: "schedule_h", retailNonLot: "" }];
+    const { view } = await preview(f, "catalogue", items);
+    expect(view.counts.invalid).toBe(0);
+    const posted = await commit(f, view);
+    expect(posted.statusCode, posted.body).toBe(200);
+    expect((await Medicine.findOne({ locationId: f.locationId, barcodes: "001111" }).lean())?.retailNonLot).toBe(true);
+    expect((await Medicine.findOne({ locationId: f.locationId, barcodes: "001112" }).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findOne({ locationId: f.locationId, barcodes: "001113" }).lean())?.retailNonLot).not.toBe(true);
+  });
+
   it("previews owned literal catalogue data without creating stock, products or liabilities, and encrypts its manifest", async () => {
     const f = await fixture(), before = await Medicine.countDocuments({ locationId: f.locationId }), { view } = await preview(f, "catalogue", [catalogue()]);
     expect(view.counts).toEqual({ posted: 0, invalid: 0, failed: 0, unprocessed: 1 });

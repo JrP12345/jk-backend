@@ -7,6 +7,6 @@ export const pharmacyProfessionalReviewSchema = { body: {
     validUntil: { type: "string", format: "date-time" }, active: { type: "boolean" } },
 } };
 export const pharmacyDispensingReviewSchema = { body: {
-  type: "object", additionalProperties: false, required: ["expectedRevision", "scheduleType", "reviewReference"],
-  properties: { expectedRevision, scheduleType: { type: "string", enum: ["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] }, requiresScheduleC: { type: "boolean" }, reviewReference: text },
+  type: "object", additionalProperties: false, required: ["expectedRevision", "scheduleType"],
+  properties: { expectedRevision, scheduleType: { type: "string", enum: ["general", "otc", "schedule_g", "schedule_h", "schedule_h1", "schedule_x", "narcotic"] }, requiresScheduleC: { type: "boolean" }, reviewReference: { type: "string", maxLength: 500 } },
 } };

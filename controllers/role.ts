@@ -92,13 +92,13 @@ const DEFAULT_SYSTEM_ROLES = [
   },
   {
     name: "pharmacist",
-    description: "Pharmacy dispenser managing prescriptions and medicine inventory",
+    description: "Pharmacy staff managing prescriptions, medicine inventory, retail POS, purchases, and registers",
     permissions: ["VIEW_PATIENTS", "ADMINISTER_MEDICATIONS", "ADMINISTER_MEDICATION"],
     isSystemRole: true,
   },
   {
     name: "cashier",
-    description: "Billing desk cashier processing payments and issuing receipts",
+    description: "Billing and pharmacy counter cashier managing invoices, POS payments, and till drawers",
     permissions: ["VIEW_PATIENTS", "MANAGE_BILLING"],
     isSystemRole: true,
   },
@@ -289,7 +289,7 @@ export async function updateRolePermissions(req: FastifyRequest, reply: FastifyR
         const counts = await handoffCrmPermissionLoss(orgId!, String(member.userId), new Set(finalPermissions));
         crmHandoff.inquiries += counts.inquiries; crmHandoff.tasks += counts.tasks; crmHandoff.relationships += counts.relationships;
       }
-      await AuditLog.create({ userId: req.user!.id, organizationId: orgId || null, action: 'ROLE_PERMISSIONS_CHANGED', targetId: role!._id, targetModel: 'Role', category: 'ADMIN', details: { roleName: name, crmHandoff } });
+      await AuditLog.create({ userId: req.user!.id, organizationId: orgId || null, action: 'ROLE_PERMISSIONS_CHANGED', targetId: role!._id, targetModel: 'Role', category: 'ADMIN', details: { role: name, roleName: name, crmHandoff } });
       return role;
     });
 
@@ -336,7 +336,7 @@ export async function deleteRole(req: FastifyRequest, reply: FastifyReply) {
       }
       await Role.deleteOne({ _id: current._id });
       await AuditLog.create({ userId: req.user!.id, organizationId: organizationId || null,
-        action: 'ROLE_DELETED', targetId: current._id, targetModel: 'Role', category: 'ADMIN', details: { roleName: name } });
+        action: 'ROLE_DELETED', targetId: current._id, targetModel: 'Role', category: 'ADMIN', details: { role: name, roleName: name } });
     });
     await invalidateRoleCache(name, scope.organizationId);
     return reply.code(200).send(successResponse(null, `Role '${name}' deleted successfully`));

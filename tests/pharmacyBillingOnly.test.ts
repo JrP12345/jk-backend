@@ -29,6 +29,111 @@ async function fixture() {
 }
 
 describe("Whole-branch billing without stock accounting", () => {
+  it.each(["tax", "dispensing"] as const)("rejects an optional %s note when specialty changes before the atomic save", async kind => {
+    const f = await fixture();
+    const original = Medicine.collection.findOneAndUpdate.bind(Medicine.collection);
+    let changed = false;
+    const spy = vi.spyOn(Medicine.collection, "findOneAndUpdate").mockImplementation(((filter: any, update: any, options: any) => {
+      if (!changed && String(filter._id) === f.product.id) {
+        changed = true;
+        return Medicine.collection.updateOne({ _id: f.product._id }, { $set: { "specialtyProfile.mode": "compounding" } }).then(() => original(filter, update, options));
+      }
+      return original(filter, update, options);
+    }) as any);
+    try {
+      const payload = kind === "tax" ? { expectedRevision: 1, hsnCode: "3004", unitCode: "NOS", gstRate: 5, treatment: "taxable" } : { expectedRevision: 1, scheduleType: "general" };
+      const result = await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${f.product.id}/${kind === "tax" ? "tax-classification" : "dispensing-classification"}`, headers: f.headers, payload });
+      expect(changed).toBe(true);
+      expect(result.statusCode, result.body).toBe(409);
+      const saved = await Medicine.findById(f.product.id).lean();
+      expect(saved?.specialtyProfile?.mode).toBe("compounding");
+      expect(kind === "tax" ? saved?.taxRevision : saved?.dispensingRevision).toBe(1);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("still requires an entered statutory reference when enabling controlled workflows", async () => {
+    const f = await fixture();
+    const previous = process.env.PHARMACY_CONTROLLED_WORKFLOWS_ENABLED;
+    process.env.PHARMACY_CONTROLLED_WORKFLOWS_ENABLED = "true";
+    try {
+      const result = await app.inject({ method: "PATCH", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.headers, payload: { enabled: true, inventoryMode: "tracked", scheduleXEnabled: true, expectedRevision: 0 } });
+      expect(result.statusCode, result.body).toBe(409);
+      expect(result.json().message).toContain("genuine statutory qualification reference");
+    } finally {
+      if (previous === undefined) delete process.env.PHARMACY_CONTROLLED_WORKFLOWS_ENABLED;
+      else process.env.PHARMACY_CONTROLLED_WORKFLOWS_ENABLED = previous;
+    }
+  });
+
+  it.each([undefined, "   ", "ok"])("records ordinary product confirmations with an optional note (%s)", async reference => {
+    const f = await fixture();
+    const note = reference === undefined ? {} : { reviewReference: reference };
+    const dispensing = await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${f.product.id}/dispensing-classification`, headers: f.headers, payload: { expectedRevision: 1, scheduleType: "general", ...note } });
+    expect(dispensing.statusCode, dispensing.body).toBe(200);
+    expect(dispensing.json().data.dispensingReview.reviewReference).toBe(reference?.trim() || "Product classification reviewed");
+    const tax = await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${f.product.id}/tax-classification`, headers: f.headers, payload: { expectedRevision: f.product.taxRevision || 1, hsnCode: "3004", unitCode: "NOS", gstRate: 5, treatment: "taxable", ...note } });
+    expect(tax.statusCode, tax.body).toBe(200);
+    expect(tax.json().data.taxClassification.reviewReference).toBe(reference?.trim() || "Product tax classification reviewed");
+    const restricted = await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${f.product.id}/dispensing-classification`, headers: f.headers, payload: { expectedRevision: 2, scheduleType: "schedule_h", ...note } });
+    expect(restricted.statusCode, restricted.body).toBe(409);
+    await Medicine.updateOne({ _id: f.product._id }, { $set: { scheduleType: "schedule_h" } });
+    const restrictedTax = await app.inject({ method: "PUT", url: `/api/pharmacy/medicines/${f.product.id}/tax-classification`, headers: f.headers, payload: { expectedRevision: 2, hsnCode: "3004", unitCode: "NOS", gstRate: 5, treatment: "taxable", ...note } });
+    expect(restrictedTax.statusCode, restrictedTax.body).toBe(409);
+    await settings(f, "billing_only");
+    const quick = await app.inject({ method: "POST", url: "/api/pharmacy/sales/quick-product", headers: f.headers, payload: { locationId: f.locationId, name: "Optional note merchandise", price: 20, retailNonLot: true, hsnCode: "9615", gstRate: 5, taxTreatment: "taxable", unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 }, approveForSale: true, ...note } });
+    expect(quick.statusCode, quick.body).toBe(201);
+    expect(quick.json().data.medicine.dispensingReview.reviewReference).toBe(reference?.trim() || "Product setup recorded");
+  });
+
+  it.each([undefined, "   ", "ok"])("saves routine settings with an optional review note (%s)", async reference => {
+    const f = await fixture();
+    const result = await app.inject({ method: "PATCH", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.headers, payload: { enabled: true, inventoryMode: "billing_only", expectedRevision: 0, ...(reference !== undefined ? { reviewReference: reference } : {}) } });
+    expect(result.statusCode, result.body).toBe(200);
+    expect((await Location.findById(f.locationId).lean())?.pharmacyCapability?.reviewReference).toBe(reference?.trim() || "Branch pharmacy settings updated");
+  });
+
+  it("applies a location batch-free default to eligible catalogue products without approving reviews", async () => {
+    const f = await fixture();
+    const item = await Medicine.create({ locationId: f.locationId, name: "Location merchandise", genericName: "Merchandise", scheduleType: "general", price: 20, stockQuantity: 0 });
+    const restricted = await Medicine.create({ locationId: f.locationId, name: "Rx item", genericName: "Rx", scheduleType: "schedule_h", price: 20, stockQuantity: 0 });
+    const exception = await Medicine.create({ locationId: f.locationId, name: "Explicit batch product", genericName: "Product", scheduleType: "general", price: 20, stockQuantity: 0, retailNonLot: false });
+    const historical = await Medicine.create({ locationId: f.locationId, name: "Depleted historical product", genericName: "Product", scheduleType: "general", price: 20, stockQuantity: 0 });
+    await MedicineBatch.create({ locationId: f.locationId, medicineId: historical._id, batchNumber: "HISTORICAL-ZERO", expiryDate: new Date("2020-01-01"), quantity: 0, purchaseCost: 1, sellingPrice: 20, status: "depleted" });
+    const retainedBatch = await Medicine.create({ locationId: f.locationId, name: "Retained batch details", genericName: "Product", scheduleType: "general", price: 20, stockQuantity: 0, batchNumber: "OLD-PRINTED", expiryDate: new Date("2020-01-01") });
+    const scheduleC = await Medicine.create({ locationId: f.locationId, name: "Schedule C standard product", genericName: "Product", scheduleType: "general", price: 20, stockQuantity: 0, requiresScheduleC: true });
+    const other = await fixture();
+    const unrelated = await Medicine.create({ locationId: other.locationId, name: "Other merchandise", genericName: "Merchandise", scheduleType: "general", price: 20, stockQuantity: 0 });
+    const result = await app.inject({ method: "PATCH", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.headers, payload: { enabled: true, inventoryMode: "billing_only", generalMerchandiseWithoutBatch: true, expectedRevision: 0, reviewReference: "Synthetic simple billing setup" } });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json().data.generalMerchandiseWithoutBatch).toBe(true);
+    const saved = await Medicine.findById(item.id).lean();
+    expect(saved?.retailNonLot).toBe(true);
+    expect(saved?.dispensingRevision || 0).toBe(0);
+    expect(saved?.taxClassification?.confirmedAt).toBeUndefined();
+    expect((await Medicine.findById(restricted.id).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findById(exception.id).lean())?.retailNonLot).toBe(false);
+    expect((await Medicine.findById(historical.id).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findById(retainedBatch.id).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findById(scheduleC.id).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findById(unrelated.id).lean())?.retailNonLot).not.toBe(true);
+    expect((await Medicine.findById(f.product.id).lean())?.retailNonLot).not.toBe(true);
+    const create = await app.inject({ method: "POST", url: "/api/medicines", headers: f.headers, payload: { locationId: f.locationId, name: "New default product", genericName: "Product", stockQuantity: 0, price: 12 } });
+    expect(create.statusCode, create.body).toBe(201);
+    expect(create.json().data.retailNonLot).toBe(true);
+    const quick = await app.inject({ method: "POST", url: "/api/pharmacy/sales/quick-product", headers: f.headers, payload: { locationId: f.locationId, name: "Default quick merchandise", price: 25, hsnCode: "9615", gstRate: 5, taxTreatment: "taxable", unitDefinition: { baseUnit: "piece", packUnit: "piece", unitsPerPack: 1 }, approveForSale: true, reviewReference: "Synthetic operator classification" } });
+    expect(quick.statusCode, quick.body).toBe(201);
+    expect(quick.json().data.medicine.retailNonLot).toBe(true);
+    const disabled = await app.inject({ method: "PATCH", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.headers, payload: { enabled: true, inventoryMode: "billing_only", generalMerchandiseWithoutBatch: false, expectedRevision: 1, reviewReference: "Synthetic default disabled" } });
+    expect(disabled.statusCode, disabled.body).toBe(200);
+    expect((await Medicine.findById(item.id).lean())?.retailNonLot).toBe(true);
+  });
+
+  it("rejects a batch-free default for tracked inventory", async () => {
+    const f = await fixture();
+    const result = await app.inject({ method: "PATCH", url: `/api/pharmacy/locations/${f.locationId}/settings`, headers: f.headers, payload: { enabled: true, inventoryMode: "tracked", generalMerchandiseWithoutBatch: true, expectedRevision: 0, reviewReference: "Synthetic invalid configuration" } });
+    expect(result.statusCode).toBe(409);
+  });
+
   it("issues and returns a mixed bill without inventing a merchandise lot", async () => {
     const f = await fixture();
     expect((await settings(f, "billing_only")).statusCode).toBe(200);

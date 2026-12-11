@@ -1,5 +1,43 @@
+import type mongoose from "mongoose";
+import { AuditLog } from "../models/AuditLog.ts";
 import { Role } from "../models/Role.ts";
 import { ADMIN_PERMISSIONS, BUILTIN_ROLE_PERMISSIONS, DOCTOR_PERMISSIONS, RECEPTIONIST_PERMISSIONS, NURSE_PERMISSIONS, LAB_TECH_PERMISSIONS, PHARMACIST_PERMISSIONS, CASHIER_PERMISSIONS, LOCATION_MANAGER_PERMISSIONS, PATIENT_PERMISSIONS, FAMILY_MEMBER_PERMISSIONS } from "../utilities/permissions.ts";
+import { PHARMACY_ROLE_PRESETS } from "../utilities/pharmacyPermissions.ts";
+
+/** Seed missing organization-scoped pharmacy role presets using $setOnInsert so custom or deleted roles stay intact. */
+export async function seedPharmacyPresetRoles(organizationId: string | mongoose.Types.ObjectId, session?: any) {
+  const opts: any = { upsert: true, returnDocument: "after" };
+  if (session) opts.session = session;
+
+  let auditQuery = AuditLog.find({ organizationId, action: "ROLE_DELETED" }).select("details");
+  if (session) auditQuery = auditQuery.session(session);
+  const deletedAudits = await auditQuery.lean();
+  const deletedNames = new Set(
+    deletedAudits
+      .map(audit => {
+        const details = audit.details as { role?: string; roleName?: string } | undefined;
+        return details?.role || details?.roleName;
+      })
+      .filter((name): name is string => typeof name === "string" && name.length > 0 && name !== "[REDACTED]"),
+  );
+
+  for (const preset of PHARMACY_ROLE_PRESETS) {
+    if (deletedNames.has(preset.name)) continue;
+    await Role.findOneAndUpdate(
+      { name: preset.name, organizationId },
+      {
+        $setOnInsert: {
+          name: preset.name,
+          organizationId,
+          description: preset.description,
+          isSystemRole: false,
+          permissions: preset.permissions,
+        },
+      },
+      opts,
+    );
+  }
+}
 
 export async function seedDefaultRoles(session?: any) {
   const defaultRoles = [

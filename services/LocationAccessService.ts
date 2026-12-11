@@ -29,3 +29,16 @@ export async function resolveStaffLocationGrant(userId: string, organizationId: 
   }
   return [];
 }
+
+/** True when a staff member may manage org-wide records covering every active branch. */
+export async function hasAllOrganizationBranchAccess(
+  userId: string,
+  organizationId: string,
+  role: string,
+): Promise<boolean> {
+  if (role === "root") return true;
+  const grant = await resolveStaffLocationGrant(userId, organizationId, role, true);
+  if (grant === undefined) return true;
+  if (grant.length === 0) return false;
+  return !(await Location.exists({ organizationId, isActive: { $ne: false }, _id: { $nin: grant } }));
+}

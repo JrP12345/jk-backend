@@ -10,7 +10,7 @@ export async function pharmacyInventoryMode(locationId: string, session: ClientS
   if (!branch) throw new CommandError(404, "Pharmacy branch not found");
   const mode = (branch.pharmacyCapability?.inventoryMode || "tracked") as PharmacyInventoryMode;
   const organization = mode === "billing_only" && !branch.timezone ? await Organization.findById(branch.organizationId).select("timezone").session(session).lean() : null;
-  return { mode, timezone: branch.timezone || organization?.timezone || "Asia/Kolkata" };
+  return { mode, generalMerchandiseWithoutBatch: mode === "billing_only" && Boolean(branch.pharmacyCapability?.generalMerchandiseWithoutBatch), timezone: branch.timezone || organization?.timezone || "Asia/Kolkata" };
 }
 
 /** Printed supply evidence, deliberately independent of stock receipts and balances. */

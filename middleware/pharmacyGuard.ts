@@ -5,8 +5,8 @@ import { resolveAuthorizedOrganizationScope, checkLocationAccess } from "../util
 import { Medicine } from "../models/Medicine.ts";
 import { Location } from "../models/Location.ts";
 import { Organization } from "../models/Organization.ts";
-import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts";
-import { PHARMACY_NEW_ACTIVITY, PHARMACY_RETAIL_ACTIONS, PHARMACY_TRACKED_ACTIONS, type PharmacyAction } from "../utilities/pharmacyPermissions.ts";
+import { getPharmacyRequestPermissions } from "../services/PharmacyCapabilityService.ts";
+import { pharmacyAllows, PHARMACY_NEW_ACTIVITY, PHARMACY_RETAIL_ACTIONS, PHARMACY_TRACKED_ACTIONS, type PharmacyAction } from "../utilities/pharmacyPermissions.ts";
 import { getOrganizationProductEntitlements } from "../services/billing/ProductEntitlementService.ts";
 
 const denyConsumers = denyRoles("patient", "family_member", "guest");
@@ -39,10 +39,12 @@ export async function requireWholesaleChannel(req: FastifyRequest, reply: Fastif
 
 export function requireAnyPharmacyAction(actions: PharmacyAction[]) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
-    let matched: PharmacyAction | undefined;
-    for (const action of actions) {
-      if (await pharmacyRequestAllows(req, action)) { matched = action; break; }
+    if (!req.user || ["patient", "family_member", "guest"].includes(req.user.role)) {
+      return reply.code(403).send(errorResponse("Pharmacy action permission is required"));
     }
+    const permissions = await getPharmacyRequestPermissions(req);
+    const root = req.user.role === "root";
+    const matched = actions.find(action => pharmacyAllows(permissions, action, root));
     if (!matched) return reply.code(403).send(errorResponse("Pharmacy action permission is required"));
     const requiresActiveLocation = actions.every(action => PHARMACY_NEW_ACTIVITY.has(action));
     if (!requiresActiveLocation || matched === "adjustStock") return;

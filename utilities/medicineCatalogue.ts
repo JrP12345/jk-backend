@@ -2,6 +2,7 @@ import { CommandError } from "../services/CommandReceiptService.ts";
 
 export const MEDICINE_FORMS = ["tablet", "capsule", "syrup", "injection", "ointment", "drops", "inhaler", "other"] as const;
 export const MEDICINE_BASE_UNITS = ["tablet", "capsule", "ml", "g", "piece", "dose"] as const;
+export const PHARMACY_DOCUMENT_UNIT_CODES: Record<typeof MEDICINE_BASE_UNITS[number], string> = { tablet: "TAB", capsule: "CAP", ml: "MLT", g: "GRM", piece: "PCS", dose: "DOU" };
 export const MEDICINE_PACK_UNITS = ["strip", "box", "bottle", "vial", "tube", "ampoule", "sachet", "pack", "piece"] as const;
 export interface WholesaleSchemeDefinition {
   label: string;

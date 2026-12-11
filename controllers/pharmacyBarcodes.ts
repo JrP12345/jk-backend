@@ -7,15 +7,13 @@ import { CommandError, executeRecordedCommand } from "../services/CommandReceipt
 import { pharmacyRequestAllows } from "../services/PharmacyCapabilityService.ts";
 import { receivePharmacyStockInTransaction, requireReceiptIndexes } from "../services/PharmacyStockReceiptService.ts";
 import { errorResponse, successResponse } from "../utilities/helpers.ts";
-import { catalogueFields, normalizeBarcodes, normalizeUnitDefinition } from "../utilities/medicineCatalogue.ts";
+import { catalogueFields, normalizeBarcodes, normalizeUnitDefinition, PHARMACY_DOCUMENT_UNIT_CODES } from "../utilities/medicineCatalogue.ts";
 import { medicineSearchAnchor, normalizeMedicineSearch } from "../utilities/medicineSearchIndex.ts";
 import { catalogueIdentity } from "../utilities/pharmacyGlobalCatalogue.ts";
 import { assertDpcoCeilingCompliance } from "../services/PharmacyDpcoService.ts";
 import { Location } from "../models/Location.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
 import { pinActivePharmacyLocation, pinPharmacyContinuityLocation } from "../utilities/pharmacyCapability.ts";
 import { COUNTER_PRODUCT_FIELDS, counterProduct } from "../utilities/pharmacyCounterProduct.ts";
-import { genuineDetail } from "../utilities/pharmacyEvidence.ts";
 import { normalizeBillingSupply, pharmacyInventoryMode } from "../utilities/pharmacyInventoryMode.ts";
 import { lotExpiry, normalizeStockReceipt } from "../utilities/pharmacyLot.ts";
 import { PharmacyInventoryError, requireStockTransaction } from "../utilities/pharmacyInventory.ts";
@@ -23,14 +21,6 @@ import { inclusiveTax, toPaise } from "../utilities/pharmacyTax.ts";
 import { checkLocationAccess, checkOperationalRecordAccess } from "../utilities/tenant.ts";
 import { createWithSession, withTransaction } from "../utilities/transaction.ts";
 
-const UNIT_CODES: Record<string, string> = {
-  tablet: "TAB",
-  capsule: "CAP",
-  ml: "MLT",
-  g: "GRM",
-  piece: "PCS",
-  dose: "DOU",
-};
 
 function respondError(reply: FastifyReply, error: unknown, fallback: string) {
   if (error instanceof CommandError || error instanceof PharmacyInventoryError) {
@@ -183,9 +173,11 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     const barcodeList = raw.barcodes !== undefined
       ? normalizeBarcodes(raw.barcodes)
       : raw.barcode ? normalizeBarcodes([raw.barcode]) : undefined;
+    const branch = await pharmacyInventoryMode(locationId);
+    const withoutBatch = raw.retailNonLot ?? (branch.generalMerchandiseWithoutBatch && !raw.billingSupply && !raw.initialBatch);
     const metadata = catalogueFields({
       name: raw.name,
-      genericName: raw.genericName ?? (raw.retailNonLot === true ? raw.name : undefined),
+      genericName: raw.genericName ?? (withoutBatch === true ? raw.name : undefined),
       ...(raw.composition !== undefined ? { composition: raw.composition } : {}),
       ...(raw.manufacturer !== undefined ? { manufacturer: raw.manufacturer } : {}),
       ...(raw.marketer !== undefined ? { marketer: raw.marketer } : {}),
@@ -206,10 +198,9 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
     if (!["taxable", "exempt", "nil_rated", "zero_rated", "non_gst"].includes(taxTreatment) || (taxTreatment === "taxable" ? gstRate <= 0 : gstRate !== 0)) {
       throw new CommandError(400, "Tax treatment and GST rate must match");
     }
-    const unitCode = typeof raw.unitCode === "string" && raw.unitCode.trim() ? raw.unitCode.trim().toUpperCase() : (UNIT_CODES[unitDefinition.baseUnit] || "PCS");
+    const unitCode = typeof raw.unitCode === "string" && raw.unitCode.trim() ? raw.unitCode.trim().toUpperCase() : PHARMACY_DOCUMENT_UNIT_CODES[unitDefinition.baseUnit];
     if (!/^[A-Z]{3}$/.test(unitCode)) throw new CommandError(400, "Document unit code must be 3 uppercase letters");
 
-    const branch = await pharmacyInventoryMode(locationId);
     const hasInitialBatch = raw.initialBatch !== undefined && raw.initialBatch !== null;
     if (hasInitialBatch && branch.mode === "tracked") {
       if (!await pharmacyRequestAllows(req, "receiveStock") || !await pharmacyRequestAllows(req, "viewCost")) {
@@ -217,11 +208,11 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       }
     }
     const approveForSale = Boolean(raw.approveForSale);
-    const reviewReference = typeof raw.reviewReference === "string" ? raw.reviewReference.trim() : "";
+    if (raw.reviewReference !== undefined && (typeof raw.reviewReference !== "string" || raw.reviewReference.length > 500)) throw new CommandError(400, "Invalid product setup note");
+    const reviewReference = typeof raw.reviewReference === "string" && raw.reviewReference.trim() ? raw.reviewReference.trim() : "Product setup recorded";
     if (approveForSale) {
-      const canReview = req.user?.role === "root" || (await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true)).has("MANAGE_ORGANIZATION");
-      if (!canReview) return reply.code(403).send(errorResponse("Administrator permission is required to approve products for counter checkout"));
-      if (!genuineDetail(reviewReference)) throw new CommandError(409, "Enter a genuine classification review reference (3+ characters) to approve for counter sale");
+      const canReview = await pharmacyRequestAllows(req, "manageSettings");
+      if (!canReview) return reply.code(403).send(errorResponse("Pharmacy settings or administrator permission is required to approve products for counter checkout"));
     }
     const billingSupply = raw.billingSupply !== undefined ? normalizeBillingSupply(raw.billingSupply) : undefined;
     if (billingSupply) {
@@ -237,7 +228,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       unitSellingPaiseInclTax: Math.max(pricePaise, billingSupply?.mrpPaise ?? 0),
       gstRatePercent: gstRate,
     });
-    const retailNonLot = raw.retailNonLot === true;
+    const retailNonLot = withoutBatch === true;
     if (raw.retailNonLot !== undefined && typeof raw.retailNonLot !== "boolean") throw new CommandError(400, "Invalid merchandise classification");
     if (retailNonLot && (branch.mode !== "billing_only" || billingSupply || hasInitialBatch)) throw new CommandError(409, "General merchandise without lot details requires billing-only mode and no stock or batch evidence");
     if (retailNonLot && (typeof raw.hsnCode !== "string" || raw.hsnCode.trim() !== hsnCode || typeof raw.gstRate !== "number" || !raw.taxTreatment)) throw new CommandError(400, "Enter explicit tax details for this merchandise");
@@ -295,7 +286,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       const created = await createWithSession<InstanceType<typeof Medicine>>(Medicine, {
         locationId,
         ...metadata,
-        ...(retailNonLot ? { retailNonLot: true } : {}),
+        ...(retailNonLot || raw.retailNonLot === false ? { retailNonLot } : {}),
         ...(billingSupply ? { billingSupply } : {}),
         stockQuantity: 0,
         price: raw.price,
@@ -329,6 +320,7 @@ export async function quickCreateCounterProduct(req: FastifyRequest, reply: Fast
       }
 
       const location = await pinActivePharmacyLocation(locationId, session, true, Boolean(batchSpec));
+      if (raw.retailNonLot === undefined && Boolean(location.pharmacyCapability?.generalMerchandiseWithoutBatch) !== branch.generalMerchandiseWithoutBatch) throw new CommandError(409, "Branch billing defaults changed; reload before creating this product");
       if (retailNonLot && location.pharmacyCapability?.inventoryMode !== "billing_only") throw new CommandError(409, "Branch inventory mode changed; reload before creating merchandise");
       const latestDoc = await Medicine.findById(created._id).session(session);
       const latestCounter = await Medicine.findById(created._id).select(COUNTER_PRODUCT_FIELDS).session(session).lean();

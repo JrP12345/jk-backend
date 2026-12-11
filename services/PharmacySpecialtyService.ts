@@ -13,7 +13,7 @@ import { createWithSession, withTransaction } from "../utilities/transaction.ts"
 import { requireStockTransaction } from "../utilities/pharmacyInventory.ts";
 import { identifier, object, text, whole } from "../schemas/pharmacyPurchases.ts";
 import { pinActivePharmacyLocation } from "../utilities/pharmacyCapability.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
 
 export async function configureMedicineSpecialtyProfile(req: FastifyRequest, reply: FastifyReply) {
   const { id } = req.params as { id: string };
@@ -40,11 +40,8 @@ export async function configureMedicineSpecialtyProfile(req: FastifyRequest, rep
   }
   const validated = input.validated === true;
   if (validated) {
-    if (req.user?.role !== "root") {
-      const perms = await getEffectivePermissions(req.user!.role, req.user!.organization_id, req.user!.authVersion, true);
-      if (!perms.has("MANAGE_ORGANIZATION")) {
-        throw new CommandError(403, "Administrator review permission (MANAGE_ORGANIZATION) is required to validate specialty dispensing");
-      }
+    if (!(await pharmacyRequestAllows(req, "manageSettings"))) {
+      throw new CommandError(403, "Pharmacy settings or administrator review permission is required to validate specialty dispensing");
     }
     if (typeof input.validatedByRef !== "string" || input.validatedByRef.trim().length < 3) {
       throw new CommandError(400, "Professional validation requires a signer/licence reference");

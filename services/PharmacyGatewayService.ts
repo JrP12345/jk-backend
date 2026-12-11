@@ -13,7 +13,8 @@ import { recordPharmacyCollection } from "./PharmacyCollectionService.ts";
 import { identifier, object, text, whole, calendarDate } from "../schemas/pharmacyPurchases.ts";
 import { withTransaction, createWithSession } from "../utilities/transaction.ts";
 import { encryptField, decryptField } from "../utilities/cryptoEnvelope.ts";
-import { getEffectivePermissions } from "../utilities/permissions.ts";
+import { pharmacyRequestAllows } from "./PharmacyCapabilityService.ts";
+import { hasAllOrganizationBranchAccess } from "./LocationAccessService.ts";
 import { resilientHttpClient } from "../utilities/resilientHttpClient.ts";
 type Intent = InstanceType<typeof PharmacyPaymentIntent>;
 const secretFields = "+secretCiphertext +webhookCiphertext";
@@ -21,11 +22,14 @@ async function merchantRequest<T>(keyId: string, secretCiphertext: string, path:
   return (await resilientHttpClient.request<T>(`https://api.razorpay.com/v1/${path}`, { provider: "razorpay", method: body ? "POST" : "GET", headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${decryptField(secretCiphertext)}`).toString("base64")}`, ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body } : {}), timeoutMs: 10000, isIdempotent: !body })).data;
 }
 async function requireOwner(req: FastifyRequest) {
-  if (!req.user || req.user.role !== "root" && !(await getEffectivePermissions(req.user.role, req.user.organization_id, req.user.authVersion, true)).has("MANAGE_ORGANIZATION")) throw new CommandError(403, "Only the organization owner may configure its merchant gateway");
+  if (!await pharmacyRequestAllows(req, "manageSettings")) throw new CommandError(403, "Only the pharmacy owner or organization administrator may configure its merchant gateway");
 }
 export async function merchantGatewaySettings(req: FastifyRequest, write = false) {
   await requireOwner(req);
   const input = object(write ? req.body : req.query, write ? ["locationId", "expectedRevision", "keyId", "keySecret", "webhookSecret", "enabled", "merchantConfirmed", "organizationId", "organization_id"] : ["locationId", "organizationId", "organization_id"]), scope = await purchaseScope(req, input.locationId);
+  if (!(await hasAllOrganizationBranchAccess(scope.actorId, scope.organizationId, req.user!.role))) {
+    throw new CommandError(403, "Organization-wide branch access is required to manage merchant gateway credentials");
+  }
   if (!write) { const row = await PharmacyMerchantGateway.findOne({ organizationId: scope.organizationId }).lean(); return { locationId: scope.locationId, configured: Boolean(row), keyId: row?.keyId || "", enabled: row?.enabled || false, revision: row?.revision || 0, webhookPath: `/api/public/pharmacy/merchant-webhook/${scope.organizationId}` }; }
   if (input.merchantConfirmed !== true || typeof input.enabled !== "boolean" || typeof input.keyId !== "string" || !/^rzp_(test|live)_[a-zA-Z0-9]{4,100}$/.test(input.keyId)) throw new CommandError(400, "Confirm this pharmacy's own merchant account, valid key and enabled state");
   const keySecret = text(input.keySecret, "merchant key secret", 8, 200), webhookSecret = text(input.webhookSecret, "webhook secret", 8, 200), revision = whole(input.expectedRevision, "gateway revision", Number.MAX_SAFE_INTEGER - 1);

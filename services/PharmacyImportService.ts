@@ -20,10 +20,12 @@ import { normalizeMedicineSearch, medicineSearchAnchor } from "../utilities/medi
 import { assertDpcoCeilingCompliance } from "./PharmacyDpcoService.ts";
 import { assertFranchiseCatalogCompliance } from "./PharmacyFranchiseService.ts";
 import { isNonLotRetailProduct } from "../utilities/pharmacyCounterProduct.ts";
+import { catalogueBillingEnablement, importBillingContext } from "./PharmacyImportBillingService.ts";
 
 export async function commitPharmacyImport(req: FastifyRequest, id: string) {
   const input = importCommitInput(req.body), { scope, manifest, payload } = await loadPharmacyImport(req, id, input.locationId);
   if (manifest.digest !== input.expectedDigest) throw new CommandError(409, "Import review changed; reload the manifest before posting");
+  if (payload.enableForBilling) await importBillingContext(req, scope);
   const selected = input.sourceKeys.map(key => payload.units.find(unit => unit.sourceKey === key));
   if (selected.some(unit => !unit || unit.invalid)) throw new CommandError(409, "Choose only valid reviewed source units; invalid rows cannot enter stock or dues");
   if (payload.kind === "opening_stock") {
@@ -35,7 +37,7 @@ export async function commitPharmacyImport(req: FastifyRequest, id: string) {
     const rows = payload.rows.filter(row => unit!.rows.includes(row.sourceLine));
     try {
       await executeRecordedCommand(importOperationScope(scope, payload.kind), unit!.sourceKey, {
-        version: 1, kind: payload.kind, sourceReference: payload.sourceReference, facts: unit!.facts,
+        version: 1, kind: payload.kind, sourceReference: payload.sourceReference, facts: unit!.facts, ...(payload.enableForBilling ? { enableForBilling: true } : {}),
       }, () => withTransaction(async session => {
         requireStockTransaction(session);
         const organization = await Organization.findOneAndUpdate({ _id: scope.organizationId, countryCode: "IN", currency: "INR", isActive: { $ne: false }, status: { $ne: "inactive" } }, { $inc: { __v: 1 } }, { session });
@@ -44,6 +46,9 @@ export async function commitPharmacyImport(req: FastifyRequest, id: string) {
         if (payload.kind === "catalogue") {
           await pinActivePharmacyLocation(scope.locationId, session);
           const fields = rows[0].data!;
+          const billingContext = payload.enableForBilling ? await importBillingContext(req, scope, session) : null;
+          const tax = billingContext ? catalogueBillingEnablement({ ...fields, taxTreatment: fields.billingEnablement?.treatment }, billingContext.minimumHsnDigits) : null;
+          if (tax && tax.unitCode !== fields.billingEnablement?.unitCode) throw new CommandError(409, "Reviewed document unit changed; recover and review this import");
           if (fields.billingSupply || fields.retailNonLot) {
             const branchMode = await pharmacyInventoryMode(scope.locationId, session);
             if (branchMode.mode !== "billing_only") {
@@ -76,8 +81,17 @@ export async function commitPharmacyImport(req: FastifyRequest, id: string) {
               .select("name genericName strength manufacturer marketer category unitDefinition").limit(101).session(session).lean();
             if (candidates.length > 100 || candidates.some(row => catalogueIdentity(row) === catalogueIdentity(fields))) throw new CommandError(409, "Medicine identity and pack already exist; review the existing branch product");
           }
-          const record = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...rows[0].data!, locationId: scope.locationId, stockQuantity: 0 }, session);
-          resultId = record.id; data = { medicineId: resultId, sourceId: rows[0].sourceId, stockQuantity: 0, classificationReviewRequired: true, taxReviewRequired: true };
+          const { billingEnablement: _enablement, ...productFields } = fields;
+          const now = new Date(), reviewReference = `${payload.reviewReference} / ${rows[0].sourceId}`;
+          const record = await createWithSession<InstanceType<typeof Medicine>>(Medicine, { ...productFields, locationId: scope.locationId, stockQuantity: 0,
+            ...(tax && billingContext ? { dispensingRevision: 1, dispensingReview: { scheduleType: "general", requiresScheduleC: false, reviewReference, confirmedBy: scope.actorId, confirmedAt: now }, taxRevision: 1,
+              taxClassification: { hsnCode: fields.hsnCode, unitCode: tax.unitCode, gstRate: fields.gstRate, treatment: tax.treatment, effectiveFrom: billingContext.today, reviewReference, confirmedBy: scope.actorId, confirmedAt: now } } : {}),
+          }, session);
+          if (tax) {
+            await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_DISPENSING_CLASSIFICATION_REVIEWED", targetId: record._id, targetModel: "Medicine", category: "ADMIN", details: { revision: 1, scheduleType: "general", sourceId: rows[0].sourceId } }, session);
+            await createWithSession(AuditLog, { organizationId: scope.organizationId, userId: scope.actorId, action: "PHARMACY_MEDICINE_TAX_REVIEWED", targetId: record._id, targetModel: "Medicine", category: "ADMIN", details: { revision: 1, sourceId: rows[0].sourceId } }, session);
+          }
+          resultId = record.id; data = { medicineId: resultId, sourceId: rows[0].sourceId, stockQuantity: 0, classificationReviewRequired: !tax, taxReviewRequired: !tax, enabledForBilling: Boolean(tax) };
         } else if (payload.kind === "opening_stock") {
           const receipts = rows.sort((a, b) => a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0).map(row => {
             const { quantity: _quantity, unit: _unit, ...receipt } = row.data!;
